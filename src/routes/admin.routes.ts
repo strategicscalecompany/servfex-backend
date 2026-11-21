@@ -48,11 +48,13 @@ import {
   createManager,
   getManagers,
   updateManagerHubs,
+  deleteManager,
   listEmployeesQuerySchema,
   createEmployeeSchema,
   assignVendorSchema,
   createManagerSchema,
   updateManagerHubsSchema,
+  deleteManagerSchema,
 } from '../controllers/employee.controller';
 import {
   getCategories,
@@ -225,6 +227,7 @@ router.delete('/employees/:id', deleteEmployee);
 router.get('/managers', getManagers);
 router.post('/managers', validate(createManagerSchema), createManager);
 router.patch('/managers/:id/hubs', validate(updateManagerHubsSchema), updateManagerHubs);
+router.delete('/managers/:id', validate(deleteManagerSchema), deleteManager);
 
 // ==========================================
 // MANAGEMENT - CATEGORIES

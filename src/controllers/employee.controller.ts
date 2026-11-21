@@ -503,6 +503,10 @@ export const updateManagerHubsSchema = z.object({
   }),
 });
 
+export const deleteManagerSchema = z.object({
+  params: z.object({ id: z.string().uuid() }),
+});
+
 export const createManager = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
     const { name, email, phone, password, zone, city, shiftHours, kind, vendorId, hubIds } = req.body;
@@ -680,6 +684,64 @@ export const updateManagerHubs = async (req: Request, res: Response, next: NextF
       assignedHubIds: assignment.hubIds,
       assignedHubs: assignment.zoneLabel.split(',').map((s) => s.trim()).filter(Boolean),
     });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/** Hard-delete a Business Operation Manager (or BD manager) account + profile. */
+export const deleteManager = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  try {
+    const id = String(req.params.id);
+
+    const manager = await prisma.user.findFirst({
+      where: { id, role: 'OPERATIONS_MANAGER', deletedAt: null },
+      include: { managerProfile: true },
+    });
+
+    if (!manager || !manager.managerProfile) {
+      sendError(res, 'NOT_FOUND', 'Business Operation Manager not found', 404);
+      return;
+    }
+
+    if (manager.firebaseUid) {
+      try {
+        await getFirebaseAuth().deleteUser(manager.firebaseUid);
+      } catch (fbErr: any) {
+        console.warn('[Admin Delete Manager] Notice deleting firebase user:', fbErr?.message || fbErr);
+      }
+    }
+
+    await prisma.$transaction(async (tx) => {
+      await tx.session.deleteMany({ where: { userId: manager.id } });
+      await tx.devicePushToken.deleteMany({ where: { userId: manager.id } });
+      await tx.document.deleteMany({ where: { userId: manager.id } });
+
+      await tx.managerProfile.delete({ where: { id: manager.managerProfile!.id } });
+
+      await tx.user.delete({ where: { id: manager.id } });
+
+      await logAuditEvent({
+        superAdminId: req.user!.userId,
+        action: 'MANAGER_DELETED',
+        entityType: 'User',
+        entityId: manager.id,
+        before: {
+          id: manager.id,
+          name: manager.name,
+          email: manager.email,
+          kind: manager.managerProfile!.kind,
+          zone: manager.managerProfile!.zone,
+          vendorId: manager.managerProfile!.vendorId,
+        },
+        reason: 'Manager deleted by Super Admin',
+        ipAddress: req.ip,
+        userAgent: req.headers['user-agent'],
+        tx,
+      });
+    });
+
+    sendSuccess(res, { message: 'Business Operation Manager deleted successfully' });
   } catch (error) {
     next(error);
   }
