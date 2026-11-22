@@ -6,20 +6,21 @@ export const BOOKING_TIMEZONE = 'Asia/Kolkata';
 const IST_OFFSET_MS = (5 * 60 + 30) * 60 * 1000;
 
 export const DAY_START_HOUR = 9; // 09:00 IST
-/** Nominal hub / bookable day ends at 18:00 IST (09:00–18:00). */
+/** Hub / bookable day ends at 18:00 IST sharp (09:00–18:00). Jobs must finish by 18:00. */
 export const DAY_END_HOUR = 18;
-/** After 18:00, jobs may still finish until 18:30 IST (last start must end by this). */
-export const DAY_END_GRACE_MINUTES = 30;
+/** No finish grace past 18:00 — last start must end by day end. */
+export const DAY_END_GRACE_MINUTES = 0;
 export const SHIFT_HOURS = DAY_END_HOUR - DAY_START_HOUR; // 9
 export const CHECK_IN_GRACE_MINUTES = 30; // check-in allowed until 09:30 IST
 /**
  * Customer-facing slot start grid: every 15 minutes (09:00, 09:15, 09:30, …).
- * A 1h booking at 09:15 occupies 09:15–10:15; with TRAVEL_BUFFER the next free start is 10:30.
+ * A 1h booking at 09:15 occupies 09:15–10:15; next start may be 10:15 (no travel buffer).
  */
 export const SLOT_STEP_MINUTES = 15;
-/** Travel / turnaround buffer after a job before the next booking may start. */
+/** Used for visit-chain adjacency / book-lead snap — not a travel buffer between jobs. */
 export const SLOT_GAP_MINUTES = 15;
-export const TRAVEL_BUFFER_MINUTES = 15;
+/** No travel/turnaround buffer between consecutive jobs. */
+export const TRAVEL_BUFFER_MINUTES = 0;
 export const SLOT_HOLD_TTL_SECONDS = 180; // 3 minutes
 export const EXPRESS_LOOKAHEAD_HOURS = 2;
 export const MAX_REQUIRED_PROFESSIONALS = 4;

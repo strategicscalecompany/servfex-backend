@@ -1,6 +1,7 @@
 import { BookingStatus } from '@prisma/client';
 import { prisma } from '../config/prisma';
 import { env } from '../config/env';
+import { logger } from '../config/logger';
 import { atLocalTime, ymdInBookingTz } from '../config/scheduling';
 import { DispatchError } from './dispatch.errors';
 import {
@@ -1288,7 +1289,7 @@ export async function hubCheckOut(userId: string, latitude: number, longitude: n
   if (!timing.canCheckOut) {
     throw new DispatchError(
       'SHIFT_NOT_ENDED',
-      'Check-out opens at 18:00 IST when your shift ends (return by 21:00 IST). Stay online until then — even if you are at the hub.',
+      'Check-out opens at 18:00 IST when your shift ends. Stay online until then — even if you are at the hub.',
       409
     );
   }
@@ -1361,30 +1362,8 @@ export async function forceCheckoutAndSuspend(employeeProfileId: string, reason:
     }),
   ]);
 
-  const name = profile.user?.name?.trim() || 'Working Professional';
-  const bomIds = [
-    profile.vendor.userId,
-    ...profile.vendor.managers.map((m) => m.userId),
-  ].filter(Boolean) as string[];
-
-  void notifyUsers(
-    [profile.userId],
-    'Account suspended — missed hub checkout',
-    `${reason} Contact your Business Operation Manager to clear the red flag.`,
-    { type: 'attendance:force_checkout_suspended' }
-  );
-  if (bomIds.length) {
-    void notifyUsers(
-      bomIds,
-      'Red flag · missed hub checkout',
-      `${name} was force checked out and suspended at ${profile.vendor.companyName}. ${reason} Please call them.`,
-      {
-        type: 'attendance:red_flag_missed_checkout',
-        employeeUserId: profile.userId,
-        employeeProfileId: profile.id,
-      }
-    );
-  }
+  // Silent by product rule: no push/info — status is SUSPENDED and hub session cleared.
+  logger.info({ employeeProfileId, reason }, 'Force checkout + suspend (silent)');
   return true;
 }
 

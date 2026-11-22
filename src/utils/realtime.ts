@@ -30,6 +30,46 @@ export function hubRoom(hubId: string): string {
   return `hub:${hubId}`;
 }
 
+/** Desk create sheet watches this room while waiting for a customer to save an address. */
+export function deskWatchPhoneRoom(clean10: string): string {
+  return `desk-watch:phone:${clean10}`;
+}
+
+export function deskWatchEmailRoom(email: string): string {
+  return `desk-watch:email:${email.toLowerCase().trim()}`;
+}
+
+/**
+ * Signal-only: BOM/SM desk sheets listening for a customer address save.
+ * No address PII on the wire — clients refetch via authenticated lookup.
+ */
+export const emitDeskCustomerAddressSaved = (payload: {
+  userId: string;
+  phone?: string | null;
+  email?: string | null;
+}): void => {
+  if (!ioInstance || !payload.userId) return;
+  const safe = {
+    userId: payload.userId,
+    phoneHint: payload.phone ? String(payload.phone).replace(/\D/g, '').slice(-4) : null,
+    at: Date.now(),
+  };
+  try {
+    ioInstance.to(`user:${payload.userId}`).emit('desk:customer-address', safe);
+    const digits = String(payload.phone || '').replace(/\D/g, '');
+    const clean10 = digits.length >= 10 ? digits.slice(-10) : '';
+    if (clean10) {
+      ioInstance.to(deskWatchPhoneRoom(clean10)).emit('desk:customer-address', safe);
+    }
+    const email = (payload.email || '').toLowerCase().trim();
+    if (email && !email.endsWith('@hub.servfex.local') && !email.endsWith('@phone.servfex.com')) {
+      ioInstance.to(deskWatchEmailRoom(email)).emit('desk:customer-address', safe);
+    }
+  } catch (err) {
+    logger.warn({ err, userId: payload.userId }, 'Failed to emit desk:customer-address');
+  }
+};
+
 /** Light-weight hub catalog / availability fan-out (no PII). */
 export const emitHubCatalogUpdated = (
   hubId: string,

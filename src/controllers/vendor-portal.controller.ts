@@ -194,12 +194,15 @@ export const createHubBookingSchema = z
     serviceName: z.string().min(2).optional(),
     scheduledDate: z.string().min(1).optional(),
     scheduledTimeSlot: z.string().min(1).optional(),
-    addressLine1: z.string().min(3),
+    /** Existing saved address from desk lookup — preferred over creating a duplicate. */
+    addressId: z.union([z.string().uuid(), z.literal('')]).optional(),
+    addressLine1: z.string().optional(),
     city: z.string().optional(),
     landmark: z.string().optional(),
     mapsUrl: z.string().optional(),
-    latitude: z.number(),
-    longitude: z.number(),
+    /** Optional: typed manual addresses stamp hub coords when missing. */
+    latitude: z.number().optional(),
+    longitude: z.number().optional(),
     notes: z.string().optional(),
     source: z.enum(['PHONE_HUB', 'EXPERT_TEAM', 'SALES_MANAGER']).optional(),
     vendorId: z.string().uuid().optional(),
@@ -219,6 +222,17 @@ export const createHubBookingSchema = z
     {
       message: 'Enter customer mobile number or email (at least one is required)',
       path: ['customerPhone'],
+    }
+  )
+  .refine(
+    (data) => {
+      const hasAddressId = Boolean(String(data.addressId || '').trim());
+      const hasLine = String(data.addressLine1 || '').trim().length >= 3;
+      return hasAddressId || hasLine;
+    },
+    {
+      message: 'Select a saved address or enter plot / location details',
+      path: ['addressLine1'],
     }
   );
 
@@ -1145,11 +1159,144 @@ export const getVendorWorkflowConfig = async (_req: Request, res: Response): Pro
   sendSuccess(res, { workflow: getTestingWorkflowSnapshot() }, 200);
 };
 
+export const lookupDeskCustomer = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const actor = await resolvePortalActor(req.user!.userId);
+    if (!actor.user || !(actor.isManager || actor.isSalesManager)) {
+      sendError(res, 'FORBIDDEN', 'Only a Business Operation Manager or Sales Manager can look up customers', 403);
+      return;
+    }
+
+    const phoneRaw = String(req.query.phone || '').trim();
+    const emailRaw = String(req.query.email || '').trim().toLowerCase();
+    const phoneNorm = phoneRaw ? normalizeIndianMobile(phoneRaw) : null;
+    const clean10 = phoneNorm?.valid ? phoneNorm.clean10Digit! : '';
+    const realEmail =
+      emailRaw && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailRaw) && !emailRaw.endsWith('@hub.servfex.local')
+        ? emailRaw
+        : '';
+
+    if (!clean10 && !realEmail) {
+      sendSuccess(res, { found: false }, 200);
+      return;
+    }
+
+    const addressSelect = {
+      id: true,
+      label: true,
+      addressLine1: true,
+      addressLine2: true,
+      city: true,
+      landmark: true,
+      latitude: true,
+      longitude: true,
+      source: true,
+      isDefault: true,
+    } as const;
+
+    let customer: {
+      id: string;
+      name: string;
+      phone: string | null;
+      email: string;
+      addresses: Array<{
+        id: string;
+        label: string;
+        addressLine1: string;
+        addressLine2: string | null;
+        city: string;
+        landmark: string | null;
+        latitude: number | null;
+        longitude: number | null;
+        source: string;
+        isDefault: boolean;
+      }>;
+    } | null = null;
+
+    if (clean10) {
+      customer = await prisma.user.findFirst({
+        where: {
+          deletedAt: null,
+          role: 'CUSTOMER',
+          OR: [{ phone: clean10 }, { phone: `91${clean10}` }, { phone: `+91${clean10}` }],
+        },
+        select: {
+          id: true,
+          name: true,
+          phone: true,
+          email: true,
+          addresses: {
+            select: addressSelect,
+            orderBy: [{ isDefault: 'desc' }, { createdAt: 'desc' }],
+          },
+        },
+      });
+    }
+
+    if (!customer && realEmail) {
+      customer = await prisma.user.findFirst({
+        where: {
+          deletedAt: null,
+          role: 'CUSTOMER',
+          email: realEmail,
+        },
+        select: {
+          id: true,
+          name: true,
+          phone: true,
+          email: true,
+          addresses: {
+            select: addressSelect,
+            orderBy: [{ isDefault: 'desc' }, { createdAt: 'desc' }],
+          },
+        },
+      });
+    }
+
+    if (!customer) {
+      sendSuccess(res, { found: false }, 200);
+      return;
+    }
+
+    sendSuccess(
+      res,
+      {
+        found: true,
+        userId: customer.id,
+        name: customer.name,
+        phone: customer.phone,
+        email: customer.email,
+        addresses: customer.addresses.map((a) => ({
+          id: a.id,
+          label: a.label,
+          addressLine1: a.addressLine1,
+          addressLine2: a.addressLine2,
+          city: a.city,
+          landmark: a.landmark,
+          latitude: a.latitude,
+          longitude: a.longitude,
+          source: a.source,
+          isDefault: a.isDefault,
+        })),
+      },
+      200
+    );
+  } catch (err: any) {
+    sendError(res, 'INTERNAL_SERVER_ERROR', err.message, 500);
+  }
+};
+
 export const getDeskContext = async (req: Request, res: Response): Promise<void> => {
   try {
     const actor = await resolvePortalActor(req.user!.userId);
-    if (!actor.user || (!actor.isManager && !actor.isVendor && !actor.user.employeeProfile)) {
-      sendError(res, 'FORBIDDEN', 'Only a hub manager, provider, or expert can open the desk order form', 403);
+    const canOpenDesk = actor.isManager || actor.isSalesManager;
+    if (!actor.user || !canOpenDesk) {
+      sendError(
+        res,
+        'FORBIDDEN',
+        'Only a Business Operation Manager or Sales Manager can open the desk order form',
+        403
+      );
       return;
     }
 
@@ -1165,7 +1312,7 @@ export const getDeskContext = async (req: Request, res: Response): Promise<void>
       acceptingRequests: boolean;
     }> = [];
 
-    if ((actor.isSalesManager || actor.isManager || actor.isVendor) && actor.vendorId) {
+    if ((actor.isSalesManager || actor.isManager) && actor.vendorId) {
       const technicianHubIds = actor.isManager ? hubs.map((h) => h.id) : [actor.vendorId];
       const employees = await prisma.employeeProfile.findMany({
         where: {
@@ -1239,7 +1386,11 @@ export const getDeskContext = async (req: Request, res: Response): Promise<void>
     }
 
     sendSuccess(res, {
-      role: actor.isSalesManager ? 'SALES_MANAGER' : actor.isManager ? 'OPERATIONS_MANAGER' : 'VENDOR',
+      role: actor.isSalesManager
+        ? 'SALES_MANAGER'
+        : actor.isManager
+          ? 'OPERATIONS_MANAGER'
+          : 'EMPLOYEE',
       hubs,
       technicians,
       canAssignHub: actor.isManager,
@@ -3862,6 +4013,7 @@ export const createHubBooking = async (req: Request, res: Response): Promise<voi
       serviceName,
       scheduledDate,
       scheduledTimeSlot,
+      addressId: requestedAddressId,
       addressLine1,
       city,
       landmark,
@@ -3875,13 +4027,20 @@ export const createHubBooking = async (req: Request, res: Response): Promise<voi
     } = req.body;
 
     const actor = await resolvePortalActor(userId);
-    const { user, isManager, isVendor, isSalesManager } = actor;
-    if (!actor.user || (!isManager && !isVendor && !user?.employeeProfile)) {
-      sendError(res, 'FORBIDDEN', 'Only a hub manager, provider, or expert can create a desk booking', 403);
+    const { user, isManager, isSalesManager } = actor;
+    // Desk/hub orders: BOM + Sales Manager only (not Partner Vendor, BD, or Pros).
+    const canCreateDesk = isManager || isSalesManager;
+    if (!actor.user || !canCreateDesk) {
+      sendError(
+        res,
+        'FORBIDDEN',
+        'Only a Business Operation Manager or Sales Manager can create a desk booking',
+        403
+      );
       return;
     }
 
-    if (source === 'SALES_MANAGER' && !isSalesManager && !isVendor && !isManager) {
+    if (source === 'SALES_MANAGER' && !isSalesManager && !isManager) {
       sendError(res, 'FORBIDDEN', 'Only a Sales Manager can create Sales Manager bookings', 403);
       return;
     }
@@ -3905,11 +4064,6 @@ export const createHubBooking = async (req: Request, res: Response): Promise<voi
       }
     } else if (requestedVendorId && requestedVendorId !== actor.vendorId) {
       sendError(res, 'FORBIDDEN', 'You can only create orders for your own hub', 403);
-      return;
-    }
-
-    if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) {
-      sendError(res, 'BAD_REQUEST', 'Pinpoint the customer location from a Google Maps URL first', 400);
       return;
     }
 
@@ -3953,7 +4107,6 @@ export const createHubBooking = async (req: Request, res: Response): Promise<voi
       technicianToAssign = { id: technician.id, userId: technician.userId };
     }
 
-    const resolvedCity = cityFromAddress(addressLine1, city);
     const today = new Date().toISOString().slice(0, 10);
     const slotDate = scheduledDate || today;
     const slotTime = scheduledTimeSlot || '10:00 AM - 12:00 PM';
@@ -4049,28 +4202,87 @@ export const createHubBooking = async (req: Request, res: Response): Promise<voi
       return;
     }
 
-    const address = await prisma.userAddress.create({
-      data: {
-        userId: customerUser.id,
-        label: 'Service Address',
-        addressLine1,
-        city: resolvedCity,
-        state: resolvedCity,
-        postalCode: '000000',
-        landmark: landmark || mapsUrl || null,
-        latitude,
-        longitude,
-        isDefault: customerUser.addresses.length === 0,
-      },
-    });
-
-    const bookingNumber = `SFX-${Date.now().toString().slice(-6)}-${Math.floor(100 + Math.random() * 900)}`;
     const bookingSource =
       isSalesManager || source === 'SALES_MANAGER'
         ? 'SALES_MANAGER'
         : source === 'EXPERT_TEAM'
           ? 'EXPERT_TEAM'
           : 'PHONE_HUB';
+    const addressSource = bookingSource === 'SALES_MANAGER' ? 'DESK_SALES' : 'DESK_BOM';
+
+    // Desk bookings are always treated as in-radius — never fail for coverage / pinpoint.
+    const hubCoords = await prisma.vendorProfile.findUnique({
+      where: { id: targetVendorId },
+      select: { latitude: true, longitude: true },
+    });
+    const stampLat =
+      Number.isFinite(Number(latitude)) && Number(latitude) !== 0
+        ? Number(latitude)
+        : Number.isFinite(Number(hubCoords?.latitude))
+          ? Number(hubCoords!.latitude)
+          : 17.385;
+    const stampLng =
+      Number.isFinite(Number(longitude)) && Number(longitude) !== 0
+        ? Number(longitude)
+        : Number.isFinite(Number(hubCoords?.longitude))
+          ? Number(hubCoords!.longitude)
+          : 78.4867;
+
+    let address: {
+      id: string;
+      addressLine1: string;
+      city: string;
+      latitude: number | null;
+      longitude: number | null;
+    };
+
+    const existingAddressId = String(requestedAddressId || '').trim();
+    if (existingAddressId) {
+      const linked = await prisma.userAddress.findFirst({
+        where: { id: existingAddressId, userId: customerUser.id },
+        select: { id: true, addressLine1: true, city: true, latitude: true, longitude: true },
+      });
+      if (!linked) {
+        sendError(res, 'BAD_REQUEST', 'Selected address was not found for this customer', 400);
+        return;
+      }
+      address = linked;
+    } else {
+      const line = String(addressLine1 || '').trim();
+      if (line.length < 3) {
+        sendError(res, 'BAD_REQUEST', 'Enter plot / location details for the customer address', 400);
+        return;
+      }
+      const resolvedCity = cityFromAddress(line, city);
+      address = await prisma.userAddress.create({
+        data: {
+          userId: customerUser.id,
+          label: 'Service Address',
+          addressLine1: line,
+          city: resolvedCity,
+          state: resolvedCity,
+          postalCode: '000000',
+          landmark: landmark || mapsUrl || null,
+          latitude: stampLat,
+          longitude: stampLng,
+          isDefault: customerUser.addresses.length === 0,
+          source: addressSource as any,
+        },
+      });
+    }
+
+    const serviceLat =
+      Number.isFinite(Number(address.latitude)) && Number(address.latitude) !== 0
+        ? Number(address.latitude)
+        : stampLat;
+    const serviceLng =
+      Number.isFinite(Number(address.longitude)) && Number(address.longitude) !== 0
+        ? Number(address.longitude)
+        : stampLng;
+    const serviceFormatted =
+      String(address.addressLine1 || addressLine1 || '').trim() || 'Desk service address';
+
+    const bookingNumber = `SFX-${Date.now().toString().slice(-6)}-${Math.floor(100 + Math.random() * 900)}`;
 
     const booking = await prisma.booking.create({
       data: {
@@ -4089,9 +4301,11 @@ export const createHubBooking = async (req: Request, res: Response): Promise<voi
         bookingSource,
         assignmentStrategy: 'DIRECT_EXPERT',
         dispatchDueAt: null,
-        serviceLatitude: latitude,
-        serviceLongitude: longitude,
-        serviceFormattedAddress: addressLine1,
+        // Desk / SM: always in-radius — never divert to out-of-radius nearest-expert search.
+        outOfRadiusDispatch: false,
+        serviceLatitude: serviceLat,
+        serviceLongitude: serviceLng,
+        serviceFormattedAddress: serviceFormatted,
         serviceLocationNote: mapsUrl || null,
         serviceLocationConfirmedAt: new Date(),
         qrChallengeToken: generateStartOtp(),

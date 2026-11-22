@@ -164,7 +164,7 @@ export async function countFreeEligiblePros(params: {
 
   const dateYmd = ymdInBookingTz(params.startAt);
   const windowStart = atLocalTime(dateYmd, DAY_START_HOUR);
-  const windowEnd = atLocalTime(dateYmd, DAY_END_HOUR, DAY_END_GRACE_MINUTES);
+  const windowEnd = atLocalTime(dateYmd, DAY_END_HOUR);
   const busy = await loadBusyIntervals(eligibleIds, windowStart, windowEnd);
   let free = 0;
   for (const id of eligibleIds) {
@@ -253,8 +253,8 @@ export async function generateAvailableSlots(params: {
   const now = params.now ?? new Date();
   const dayStart = atLocalTime(params.dateYmd, DAY_START_HOUR);
   const dayEnd = atLocalTime(params.dateYmd, DAY_END_HOUR);
-  /** Last moment a job may finish (18:30 IST grace after 18:00 close). */
-  const graceEnd = atLocalTime(params.dateYmd, DAY_END_HOUR, DAY_END_GRACE_MINUTES);
+  /** Jobs must finish by 18:00 IST (no post-close grace). */
+  const finishBy = atLocalTime(params.dateYmd, DAY_END_HOUR, DAY_END_GRACE_MINUTES);
   const durationMs = Math.max(1, params.durationMinutes) * 60 * 1000;
 
   // Compare against India calendar day — not the EC2/UTC machine clock's local date.
@@ -265,8 +265,8 @@ export async function generateAvailableSlots(params: {
   // Capacity = hub pros assigned to the catalog (not check-in / not user.status gated).
   // BOM unavailable (isAvailable/acceptingRequests false) drops a pro until restore or check-in.
   const busyHorizon = isToday
-    ? new Date(Math.max(graceEnd.getTime(), now.getTime()) + SHIFT_HOURS * 60 * 60 * 1000)
-    : graceEnd;
+    ? new Date(Math.max(finishBy.getTime(), now.getTime()) + SHIFT_HOURS * 60 * 60 * 1000)
+    : finishBy;
 
   const eligibleIds =
     params.eligibleIds ??
@@ -332,20 +332,19 @@ export async function generateAvailableSlots(params: {
   // Fixed 15-minute start grid (09:00, 09:15, 09:30, …), not duration-spaced packing.
   const stepMs = SLOT_STEP_MINUTES * 60 * 1000;
   const alignMs = stepMs;
-  // Last start that still finishes by grace end (18:30).
-  const lastStartMs = graceEnd.getTime() - durationMs;
+  // Last start that still finishes by 18:00.
+  const lastStartMs = finishBy.getTime() - durationMs;
   let loopStartMs = dayStart.getTime();
   if (isToday) {
     const snapped = Math.ceil(earliestStartMs / alignMs) * alignMs;
     loopStartMs = Math.max(dayStart.getTime(), snapped);
   }
-  // Also never start after nominal day end (18:00) — grace is for finishing only.
   const lastStartCapMs = Math.min(lastStartMs, dayEnd.getTime());
 
   for (let t = loopStartMs; t <= lastStartCapMs; t += stepMs) {
     const startAt = new Date(t);
     const endAt = new Date(t + durationMs);
-    if (endAt.getTime() > graceEnd.getTime()) continue;
+    if (endAt.getTime() > finishBy.getTime()) continue;
     if (isToday && (startAt.getTime() < earliestStartMs || endAt.getTime() <= now.getTime())) {
       continue;
     }
@@ -379,7 +378,7 @@ export async function generateAvailableSlots(params: {
       );
       const endAt = new Date(startAt.getTime() + durationMs);
       if (endAt > freeEnd) continue;
-      if (endAt.getTime() > graceEnd.getTime()) continue;
+      if (endAt.getTime() > finishBy.getTime()) continue;
       if (startAt.getTime() > dayEnd.getTime()) continue;
 
       const freeCount = countFreeForWindow(startAt, endAt);

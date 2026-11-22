@@ -18,7 +18,13 @@ import { corsMiddleware } from './middleware/cors';
 import { timingMiddleware } from './middleware/timing.middleware';
 import { verifyAccessToken } from './utils/token';
 import { getFirebaseAuth, isFirebaseConfigured } from './config/firebase';
-import { bookingRoom, hubRoom, setRealtimeServer } from './utils/realtime';
+import {
+  bookingRoom,
+  deskWatchEmailRoom,
+  deskWatchPhoneRoom,
+  hubRoom,
+  setRealtimeServer,
+} from './utils/realtime';
 
 // Route Handlers
 import authRoutes from './routes/auth.routes';
@@ -259,6 +265,52 @@ io.on('connection', (socket) => {
 
   socket.on('hub:leave', (payload: { hubId?: string }) => {
     if (payload?.hubId) socket.leave(hubRoom(payload.hubId));
+  });
+
+  /**
+   * Desk create: BOM / Sales Manager watch a phone or email room so a customer
+   * address save fans out instantly (signal only — clients refetch via REST).
+   */
+  socket.on(
+    'desk-watch:join',
+    async (
+      payload: { phone?: string; email?: string },
+      ack?: (result: { ok: boolean }) => void
+    ) => {
+      try {
+        const role = socket.data.role as string;
+        const userId = socket.data.userId as string;
+        let allowed =
+          role === 'OPERATIONS_MANAGER' || role === 'SUPER_ADMIN';
+        if (!allowed && role === 'EMPLOYEE') {
+          const emp = await prisma.employeeProfile.findFirst({
+            where: { userId, expertKind: 'SALES_MANAGER' },
+            select: { id: true },
+          });
+          allowed = Boolean(emp);
+        }
+        if (!allowed) {
+          ack?.({ ok: false });
+          return;
+        }
+        const digits = String(payload?.phone || '').replace(/\D/g, '');
+        const clean10 = digits.length >= 10 ? digits.slice(-10) : '';
+        const email = String(payload?.email || '').toLowerCase().trim();
+        if (clean10) socket.join(deskWatchPhoneRoom(clean10));
+        if (email && email.includes('@')) socket.join(deskWatchEmailRoom(email));
+        ack?.({ ok: Boolean(clean10 || (email && email.includes('@'))) });
+      } catch {
+        ack?.({ ok: false });
+      }
+    }
+  );
+
+  socket.on('desk-watch:leave', (payload: { phone?: string; email?: string }) => {
+    const digits = String(payload?.phone || '').replace(/\D/g, '');
+    const clean10 = digits.length >= 10 ? digits.slice(-10) : '';
+    const email = String(payload?.email || '').toLowerCase().trim();
+    if (clean10) socket.leave(deskWatchPhoneRoom(clean10));
+    if (email && email.includes('@')) socket.leave(deskWatchEmailRoom(email));
   });
 
   socket.on('disconnect', (reason) => {

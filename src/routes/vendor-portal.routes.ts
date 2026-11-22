@@ -19,6 +19,7 @@ import {
   verifyOrderOtp,
   createHubBooking,
   getDeskContext,
+  lookupDeskCustomer,
   getManagerDashboard,
   getManagerHubBoard,
   getManagerChatInbox,
@@ -139,6 +140,7 @@ router.get('/profile', getVendorProfile);
 router.patch('/profile', validate(updateVendorProfileSchema), updateVendorProfile);
 router.get('/workflow-config', getVendorWorkflowConfig);
 router.get('/desk/context', getDeskContext);
+router.get('/desk/customer-lookup', lookupDeskCustomer);
 router.get('/desk/services', searchDeskServices);
 router.get('/manager/dashboard', getManagerDashboard);
 router.get('/manager/hub-board', getManagerHubBoard);

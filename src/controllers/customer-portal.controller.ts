@@ -3,9 +3,8 @@ import { z } from 'zod';
 import { prisma } from '../config/prisma';
 import { generateStartOtp, customerStartOtpPayload, customerCompletionOtpPayload } from '../utils/start-otp';
 import { sendSuccess, sendError } from '../utils/response';
-import { emitBookingRefresh } from '../utils/realtime';
+import { emitBookingRefresh, emitBookingEvent, emitDeskCustomerAddressSaved } from '../utils/realtime';
 import { AssignmentMethod, Prisma, BookingStatus } from '@prisma/client';
-import { emitBookingEvent } from '../utils/realtime';
 import { env } from '../config/env';
 import {
   addSeconds,
@@ -503,8 +502,9 @@ export const updateCustomerProfile = async (req: Request, res: Response): Promis
 export const getCustomerAddresses = async (req: Request, res: Response): Promise<void> => {
   try {
     const userId = req.user!.userId;
+    // Hide BOM desk-seeded addresses until the customer saves their own (which replaces them).
     const addresses = await prisma.userAddress.findMany({
-      where: { userId },
+      where: { userId, NOT: { source: 'DESK_BOM' } },
       orderBy: [{ isDefault: 'desc' }, { createdAt: 'desc' }],
     });
     sendSuccess(res, { addresses }, 200);
@@ -518,14 +518,11 @@ export const addCustomerAddress = async (req: Request, res: Response): Promise<v
     const userId = req.user!.userId;
     const data = req.body;
 
-    // Rule: Maximum 2 saved locations per user (Home & Work)
-    const existingCount = await prisma.userAddress.count({ where: { userId } });
-    if (existingCount >= 2) {
-      sendError(res, 'LIMIT_EXCEEDED', 'A customer can save a maximum of 2 locations (Home & Work). Please delete an existing address to save a new one.', 400);
-      return;
-    }
-
     const newAddress = await prisma.$transaction(async (tx) => {
+      // Customer's first self-save replaces any BOM desk-seeded addresses.
+      await tx.userAddress.deleteMany({
+        where: { userId, source: 'DESK_BOM' },
+      });
       if (data.isDefault) {
         await tx.userAddress.updateMany({
           where: { userId },
@@ -536,8 +533,19 @@ export const addCustomerAddress = async (req: Request, res: Response): Promise<v
         data: {
           ...data,
           userId,
+          source: 'CUSTOMER_APP',
         },
       });
+    });
+
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { phone: true, email: true },
+    });
+    emitDeskCustomerAddressSaved({
+      userId,
+      phone: user?.phone,
+      email: user?.email,
     });
 
     sendSuccess(res, { address: newAddress }, 201);

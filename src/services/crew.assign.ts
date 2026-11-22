@@ -49,7 +49,7 @@ async function employeeBusy(
   });
   for (const r of rows) {
     if (r.scheduledStartAt && r.scheduledEndAt) {
-      if (intervalsOverlap(startAt, endAt, r.scheduledStartAt, r.scheduledEndAt, TRAVEL_BUFFER_MINUTES)) {
+      if (intervalsOverlap(startAt, endAt, r.scheduledStartAt, r.scheduledEndAt, TRAVEL_BUFFER_MINUTES /* 0 */)) {
         return true;
       }
     } else if (r.scheduledDate === startAt.toISOString().slice(0, 10)) {

@@ -20,8 +20,8 @@ let isSweeping = false;
 
 /**
  * Sweep (self check-in and BOM force check-in are treated the same):
- * - After hub day end 18:00 IST with no active job: return window until 21:00 IST.
- * - Miss 21:00 → force checkout + suspend + BOM warning.
+ * - After hub day end 18:00 IST with no active job: silent until 21:00 IST.
+ * - Miss 21:00 → force checkout + suspend (no advance warnings).
  * - Active field jobs: wait until job ends; if already past 21:00, short late-return window, then same punish.
  * - After 09:30 IST: flag multi-pro bookings where an assigned crew member never checked in.
  */
@@ -61,12 +61,6 @@ export async function sweepHubAttendance(clock: () => Date = () => new Date()): 
       const timing = computeShiftTiming(emp.hubCheckedInAt, now, emp.postShiftReturnDeadlineAt);
       if (!timing.isShiftOverdue) continue;
 
-      const name = emp.user?.name?.trim() || 'Working Professional';
-      const bomIds = [
-        emp.vendor.userId,
-        ...emp.vendor.managers.map((m) => m.userId),
-      ].filter(Boolean) as string[];
-
       try {
         const activeJob = await prisma.booking.findFirst({
           where: {
@@ -76,34 +70,13 @@ export async function sweepHubAttendance(clock: () => Date = () => new Date()): 
           select: { id: true, bookingNumber: true },
         });
 
-        // Still on a field job — notify once, never punish yet.
+        // Still on a field job — wait; punish only at/after 21:00 once idle (no advance warnings).
         if (activeJob) {
-          if (!emp.shiftOverdueNotifiedAt) {
-            await prisma.employeeProfile.update({
-              where: { id: emp.id },
-              data: { shiftOverdueNotifiedAt: now },
-            });
-            await notifyUsers(
-              [emp.userId],
-              'Shift ended — finish current job',
-              `Your hub day (09:00–18:00 IST) ended. Finish booking #${activeJob.bookingNumber}, then return to the hub and check out by 21:00 IST.`,
-              { type: 'attendance:shift_overdue_on_job' }
-            );
-            if (bomIds.length) {
-              await notifyUsers(
-                bomIds,
-                'Professional past shift on active job',
-                `${name} is past 18:00 IST but still on #${activeJob.bookingNumber} at ${emp.vendor.companyName}. Force checkout / suspend is at 21:00 IST.`,
-                { type: 'attendance:shift_overdue_on_job', employeeUserId: emp.userId }
-              );
-            }
-            processed++;
-          }
           continue;
         }
 
-        // Idle overdue: ensure return deadline exists (fixed 21:00 IST).
-        // If already past 21:00 with no deadline (e.g. overnight stuck session), punish immediately.
+        // Idle overdue: silent return deadline until 21:00 IST, then force checkout + suspend.
+        // No push/info to the pro or BOM before the cutoff.
         const alreadyPastReturnWindow = Boolean(
           timing.shiftEndsAt &&
             now.getTime() >=
@@ -116,27 +89,6 @@ export async function sweepHubAttendance(clock: () => Date = () => new Date()): 
           : null;
         if (!deadline && !alreadyPastReturnWindow) {
           deadline = (await maybeStartPostShiftReturnGrace(emp.id, now)) || null;
-          if (!emp.shiftOverdueNotifiedAt) {
-            await prisma.employeeProfile.update({
-              where: { id: emp.id },
-              data: { shiftOverdueNotifiedAt: now },
-            });
-            await notifyUsers(
-              [emp.userId],
-              'Return to hub and check out',
-              'Your hub day ended at 18:00 IST. Return to the hub and check out by 21:00 IST, or you will be force checked out and suspended.',
-              { type: 'attendance:shift_overdue' }
-            );
-            if (bomIds.length) {
-              await notifyUsers(
-                bomIds,
-                'Warning · checkout grace started',
-                `${name} is past 18:00 IST at ${emp.vendor.companyName}. They have until 21:00 IST to return and check out, or they will be force checked out and suspended.`,
-                { type: 'attendance:missing_checkout', employeeUserId: emp.userId }
-              );
-            }
-            processed++;
-          }
         }
 
         const deadlineElapsed = deadline != null && now.getTime() >= deadline.getTime();
@@ -224,7 +176,7 @@ export function startAttendanceWorker() {
   attendanceTimer = setInterval(() => {
     void sweepHubAttendance();
   }, ATTENDANCE_SWEEP_INTERVAL_MS);
-  logger.info('Hub attendance sweeper started (09:00–18:00 IST + 30m return + force suspend)');
+  logger.info('Hub attendance sweeper started (09:00–18:00 IST, silent force checkout+suspend at 21:00)');
 }
 
 export function stopAttendanceWorker() {

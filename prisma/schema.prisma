@@ -41,6 +41,14 @@ enum ExpertKind {
   SALES_MANAGER
 }
 
+/// Who created a saved customer address. DESK_BOM rows are hidden from the customer app
+/// until the customer saves their own address (which replaces them).
+enum AddressSource {
+  CUSTOMER_APP
+  DESK_BOM
+  DESK_SALES
+}
+
 /// BOM catalog assignment priority for a professional (at most one PRIMARY across all catalog rows).
 enum CatalogAssignmentPriority {
   PRIMARY
@@ -377,10 +385,10 @@ model ManagerProfile {
 }
 
 model UserAddress {
-  id           String    @id @default(uuid()) @map("_id")
+  id           String         @id @default(uuid()) @map("_id")
   userId       String
-  user         User      @relation(fields: [userId], references: [id], onDelete: Cascade)
-  label        String    @default("Home")
+  user         User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  label        String         @default("Home")
   addressLine1 String
   addressLine2 String?
   landmark     String?
@@ -389,14 +397,16 @@ model UserAddress {
   postalCode   String
   latitude     Float?
   longitude    Float?
-  isDefault    Boolean   @default(false)
-  createdAt    DateTime  @default(now())
-  updatedAt    DateTime  @updatedAt
+  isDefault    Boolean        @default(false)
+  source       AddressSource  @default(CUSTOMER_APP)
+  createdAt    DateTime       @default(now())
+  updatedAt    DateTime       @updatedAt
 
   bookings     Booking[]
 
   @@index([userId])
   @@index([userId, isDefault, createdAt(sort: Desc)])
+  @@index([userId, source])
 }
 
 // ==========================================
