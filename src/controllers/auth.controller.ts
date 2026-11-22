@@ -88,6 +88,23 @@ export const login = async (
       return;
     }
 
+    // Unified workforce app login (no role in body): Partner / Expert / BOM only.
+    if (!targetRole) {
+      const workforceOk =
+        user.role === 'VENDOR' ||
+        user.role === 'EMPLOYEE' ||
+        user.role === 'OPERATIONS_MANAGER';
+      if (!workforceOk) {
+        sendError(
+          res,
+          'FORBIDDEN',
+          'This account cannot use the ServFex workforce app.',
+          403
+        );
+        return;
+      }
+    }
+
     if (user.status === 'SUSPENDED') {
       sendError(res, 'ACCOUNT_SUSPENDED', 'Your ServFex account has been suspended.', 403);
       return;
@@ -333,7 +350,9 @@ export const googleLogin = async (
     let firebaseUid: string | undefined;
     let photoUrl: string | undefined;
     let tokenVerified = !isFirebaseConfigured();
-    const targetRole = normalizePortalRole(role) || 'VENDOR';
+    const roleProvided = role !== undefined && role !== null && String(role).trim() !== '';
+    // When role is omitted (unified ServFex workforce login), do not default to VENDOR.
+    const targetRole = roleProvided ? normalizePortalRole(role) : undefined;
 
     if (isFirebaseConfigured()) {
       try {
@@ -425,16 +444,25 @@ export const googleLogin = async (
       return;
     }
 
-    // Super Admin stays on the admin website. Managers use the vendor-app Manager portal only.
-    const isAuthorized =
-      targetRole === 'OPERATIONS_MANAGER'
+    // Unified workforce Google login (no role): Partner / Expert / BOM only.
+    // Portal-scoped Google login (role provided): keep previous authorization rules.
+    const isAuthorized = !roleProvided
+      ? user.role === 'VENDOR' ||
+        user.role === 'EMPLOYEE' ||
+        user.role === 'OPERATIONS_MANAGER'
+      : targetRole === 'OPERATIONS_MANAGER'
         ? user.role === 'OPERATIONS_MANAGER'
-        : user.role === targetRole || (user.role === 'SUPER_ADMIN' && targetRole !== 'OPERATIONS_MANAGER' && targetRole !== 'CUSTOMER');
+        : user.role === targetRole ||
+          (user.role === 'SUPER_ADMIN' &&
+            targetRole !== 'OPERATIONS_MANAGER' &&
+            targetRole !== 'CUSTOMER');
     if (!isAuthorized) {
       sendError(
         res,
         'FORBIDDEN',
-        `Login failed. Your account (${user.role}) is not authorized for the ${role || 'this'} portal.`,
+        !roleProvided
+          ? 'This account cannot use the ServFex workforce app.'
+          : `Login failed. Your account (${user.role}) is not authorized for the ${role || 'this'} portal.`,
         403
       );
       return;
@@ -828,6 +856,24 @@ async function validateUserForPasswordReset(
         statusCode: 403,
       },
     };
+  }
+
+  // Unified workforce forgot-password (no role): Partner / Expert / BOM only.
+  if (!role) {
+    const workforceOk =
+      user.role === 'VENDOR' ||
+      user.role === 'EMPLOYEE' ||
+      user.role === 'OPERATIONS_MANAGER';
+    if (!workforceOk) {
+      return {
+        valid: false,
+        error: {
+          code: 'FORBIDDEN',
+          message: 'This account cannot use the ServFex workforce app.',
+          statusCode: 403,
+        },
+      };
+    }
   }
 
   // Role & portal hierarchy verification
