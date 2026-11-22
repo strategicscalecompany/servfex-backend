@@ -45,7 +45,8 @@ async function loadBusyIntervals(
   if (employeeIds.length === 0) return map;
   for (const id of employeeIds) map.set(id, []);
 
-  const dayYmd = dayStart.toISOString().slice(0, 10);
+  // Use booking TZ (IST), not UTC from toISOString — otherwise overnight/edge dates miss busy rows.
+  const dayYmd = ymdInBookingTz(dayStart);
   const overlapOr = [
     {
       scheduledStartAt: { lt: dayEnd },
@@ -245,6 +246,9 @@ export async function generateAvailableSlots(params: {
   now?: Date;
   /** When rescheduling, ignore this booking so its current slot does not block capacity. */
   excludeBookingId?: string | null;
+  /** Preloaded by the HTTP handler to avoid a second eligibility round-trip. */
+  eligibleIds?: string[];
+  requiredProfessionals?: number;
 }): Promise<SlotCandidate[]> {
   const now = params.now ?? new Date();
   const dayStart = atLocalTime(params.dateYmd, DAY_START_HOUR);
@@ -264,19 +268,25 @@ export async function generateAvailableSlots(params: {
     ? new Date(Math.max(graceEnd.getTime(), now.getTime()) + SHIFT_HOURS * 60 * 60 * 1000)
     : graceEnd;
 
-  const [required, eligibleIds] = await Promise.all([
-    resolveRequiredProfessionals({
-      vendorId: params.vendorId,
-      packageId: params.packageId,
-    }),
-    findEligibleEmployeeIds({
+  const eligibleIds =
+    params.eligibleIds ??
+    (await findEligibleEmployeeIds({
       vendorId: params.vendorId,
       categoryId: params.categoryId,
       subCategoryId: params.subCategoryId,
       packageId: params.packageId,
       requireCheckedIn: false,
-    }),
-  ]);
+    }));
+  const required = Math.max(
+    1,
+    typeof params.requiredProfessionals === 'number'
+      ? params.requiredProfessionals
+      : await resolveRequiredProfessionals({
+          vendorId: params.vendorId,
+          packageId: params.packageId,
+          assignedCount: eligibleIds.length,
+        })
+  );
 
   // Capacity = pros already assigned to timed jobs. No unassigned ACCEPTED seats —
   // Book auto-assigns a pro (checked-in or not); see createBooking claimFreeCrewOrThrow.
@@ -409,22 +419,43 @@ export async function listAvailableDates(params: {
   days?: number;
 }): Promise<string[]> {
   const days = params.days ?? 7;
-  const dates: string[] = [];
   const [y, m, d] = params.fromDateYmd.split('-').map(Number);
+  const eligibleIds = await findEligibleEmployeeIds({
+    vendorId: params.vendorId,
+    categoryId: params.categoryId,
+    subCategoryId: params.subCategoryId,
+    packageId: params.packageId,
+    requireCheckedIn: false,
+  });
+  const requiredProfessionals = await resolveRequiredProfessionals({
+    vendorId: params.vendorId,
+    packageId: params.packageId,
+    assignedCount: eligibleIds.length,
+  });
+
+  const ymds: string[] = [];
   for (let i = 0; i < days; i++) {
     const dt = new Date(y, m - 1, d + i);
-    const ymd = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
-    const slots = await generateAvailableSlots({
-      vendorId: params.vendorId,
-      categoryId: params.categoryId,
-      subCategoryId: params.subCategoryId,
-      packageId: params.packageId,
-      durationMinutes: params.durationMinutes,
-      dateYmd: ymd,
-    });
-    if (slots.length > 0) dates.push(ymd);
+    ymds.push(
+      `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`
+    );
   }
-  return dates;
+
+  const perDay = await Promise.all(
+    ymds.map((ymd) =>
+      generateAvailableSlots({
+        vendorId: params.vendorId,
+        categoryId: params.categoryId,
+        subCategoryId: params.subCategoryId,
+        packageId: params.packageId,
+        durationMinutes: params.durationMinutes,
+        dateYmd: ymd,
+        eligibleIds,
+        requiredProfessionals,
+      })
+    )
+  );
+  return ymds.filter((_, i) => perDay[i].length > 0);
 }
 
 export { parseDurationMinutes, resolveBookingDurationMinutes };

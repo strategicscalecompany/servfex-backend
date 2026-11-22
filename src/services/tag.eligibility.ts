@@ -21,6 +21,11 @@ type EmployeeWhereBase = {
   hubCheckedInAt?: { not: null };
 };
 
+/** Short TTL — slot browse hammers eligibility on every date tap. */
+const ELIGIBLE_IDS_TTL_MS = 15_000;
+const eligibleIdsCache = new Map<string, { at: number; ids: string[] }>();
+const hubCatalogPresenceCache = new Map<string, { at: number; has: boolean }>();
+
 export type EligibleEmployeeMatch = {
   employeeId: string;
   /** Best match priority for this booking catalog (PRIMARY preferred over SECONDARY). */
@@ -44,6 +49,9 @@ function buildEmployeeWhereBase(params: {
 }
 
 async function hubHasAnyCatalogAssignments(vendorId: string): Promise<boolean> {
+  const hit = hubCatalogPresenceCache.get(vendorId);
+  if (hit && Date.now() - hit.at < ELIGIBLE_IDS_TTL_MS) return hit.has;
+
   const [anyCat, anySub, anyPkg] = await Promise.all([
     prisma.employeeCategory.findFirst({
       where: { employee: { vendorId } },
@@ -58,7 +66,9 @@ async function hubHasAnyCatalogAssignments(vendorId: string): Promise<boolean> {
       select: { id: true },
     }),
   ]);
-  return !!anyCat || !!anySub || !!anyPkg;
+  const has = !!anyCat || !!anySub || !!anyPkg;
+  hubCatalogPresenceCache.set(vendorId, { at: Date.now(), has });
+  return has;
 }
 
 async function listAllHubPros(employeeWhereBase: EmployeeWhereBase): Promise<EligibleEmployeeMatch[]> {
@@ -205,8 +215,26 @@ export async function findEligibleEmployeeIds(params: {
   packageId?: string | null;
   requireCheckedIn?: boolean;
 }): Promise<string[]> {
+  const key = [
+    params.vendorId,
+    params.categoryId || '',
+    params.subCategoryId || '',
+    params.packageId || '',
+    params.requireCheckedIn ? '1' : '0',
+  ].join('|');
+  const hit = eligibleIdsCache.get(key);
+  if (hit && Date.now() - hit.at < ELIGIBLE_IDS_TTL_MS) return hit.ids;
+
   const matches = await findEligibleEmployeesWithPriority(params);
-  return matches.map((m) => m.employeeId);
+  const ids = matches.map((m) => m.employeeId);
+  eligibleIdsCache.set(key, { at: Date.now(), ids });
+  if (eligibleIdsCache.size > 400) {
+    const cutoff = Date.now() - ELIGIBLE_IDS_TTL_MS;
+    for (const [k, v] of eligibleIdsCache) {
+      if (v.at < cutoff) eligibleIdsCache.delete(k);
+    }
+  }
+  return ids;
 }
 
 export async function isEmployeeEligibleForCatalog(params: {
@@ -312,25 +340,28 @@ export async function clampHubPackageCrewToAssigned(vendorId: string): Promise<v
 export async function resolveRequiredProfessionals(params: {
   vendorId: string;
   packageId: string | null | undefined;
+  /** When callers already loaded eligible pros, skip the heavy assigned-count scan. */
+  assignedCount?: number;
 }): Promise<number> {
   if (!params.packageId) return 1;
-  const [cfg, assigned] = await Promise.all([
-    prisma.hubPackageConfig.findUnique({
-      where: {
-        vendorId_packageId: {
-          vendorId: params.vendorId,
-          packageId: params.packageId,
-        },
+  const cfg = await prisma.hubPackageConfig.findUnique({
+    where: {
+      vendorId_packageId: {
+        vendorId: params.vendorId,
+        packageId: params.packageId,
       },
-      select: { requiredProfessionals: true, isActive: true },
-    }),
-    countHubProsAssignedToPackage({
-      vendorId: params.vendorId,
-      packageId: params.packageId,
-    }),
-  ]);
+    },
+    select: { requiredProfessionals: true, isActive: true },
+  });
   if (!cfg?.isActive) return 1;
   const wanted = Math.min(4, Math.max(1, cfg.requiredProfessionals || 1));
+  const assigned =
+    typeof params.assignedCount === 'number'
+      ? params.assignedCount
+      : await countHubProsAssignedToPackage({
+          vendorId: params.vendorId,
+          packageId: params.packageId,
+        });
   // Never demand more bodies than are catalog-assigned to this package.
   if (assigned <= 0) return wanted;
   return Math.min(wanted, assigned);

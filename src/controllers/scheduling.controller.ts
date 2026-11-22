@@ -204,27 +204,29 @@ export const getAvailableSlots = async (req: Request, res: Response): Promise<vo
       packageDurationText: pkg?.duration,
       serviceDurationText: resolved.service.durationText,
     });
-    const [requiredProfessionals, eligiblePros, slots] = await Promise.all([
-      resolveRequiredProfessionals({
-        vendorId: resolved.vendorId,
-        packageId: pkg?.id,
-      }),
-      findEligibleEmployeeIds({
-        vendorId: resolved.vendorId,
-        categoryId: resolved.service.categoryId,
-        subCategoryId: resolved.service.subCategoryId,
-        packageId: pkg?.id,
-        requireCheckedIn: false,
-      }),
-      generateAvailableSlots({
-        vendorId: resolved.vendorId,
-        categoryId: resolved.service.categoryId,
-        subCategoryId: resolved.service.subCategoryId,
-        packageId: pkg?.id,
-        durationMinutes: duration,
-        dateYmd: date,
-      }),
-    ]);
+    // Eligibility once, then capacity — never parallelize generate with a second eligibility scan.
+    const eligiblePros = await findEligibleEmployeeIds({
+      vendorId: resolved.vendorId,
+      categoryId: resolved.service.categoryId,
+      subCategoryId: resolved.service.subCategoryId,
+      packageId: pkg?.id,
+      requireCheckedIn: false,
+    });
+    const requiredProfessionals = await resolveRequiredProfessionals({
+      vendorId: resolved.vendorId,
+      packageId: pkg?.id,
+      assignedCount: eligiblePros.length,
+    });
+    const slots = await generateAvailableSlots({
+      vendorId: resolved.vendorId,
+      categoryId: resolved.service.categoryId,
+      subCategoryId: resolved.service.subCategoryId,
+      packageId: pkg?.id,
+      durationMinutes: duration,
+      dateYmd: date,
+      eligibleIds: eligiblePros,
+      requiredProfessionals,
+    });
     console.log(
       `[slots] date=${date} hub=${tHub - t0}ms gen=${Date.now() - tHub}ms total=${Date.now() - t0}ms n=${slots.length} eligible=${eligiblePros.length} required=${requiredProfessionals}`
     );
