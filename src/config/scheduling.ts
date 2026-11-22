@@ -6,13 +6,18 @@ export const BOOKING_TIMEZONE = 'Asia/Kolkata';
 const IST_OFFSET_MS = (5 * 60 + 30) * 60 * 1000;
 
 export const DAY_START_HOUR = 9; // 09:00 IST
-/** Hub / bookable day ends at 18:00 IST (09:00–18:00). */
+/** Nominal hub / bookable day ends at 18:00 IST (09:00–18:00). */
 export const DAY_END_HOUR = 18;
+/** After 18:00, jobs may still finish until 18:30 IST (last start must end by this). */
+export const DAY_END_GRACE_MINUTES = 30;
 export const SHIFT_HOURS = DAY_END_HOUR - DAY_START_HOUR; // 9
 export const CHECK_IN_GRACE_MINUTES = 30; // check-in allowed until 09:30 IST
-/** Express-slot start rounding only; normal offers step by duration + SLOT_GAP_MINUTES. */
+/**
+ * Customer-facing slot start grid: every 15 minutes (09:00, 09:15, 09:30, …).
+ * A 1h booking at 09:15 occupies 09:15–10:15; with TRAVEL_BUFFER the next free start is 10:30.
+ */
 export const SLOT_STEP_MINUTES = 15;
-/** Gap between consecutive duration-based slot offers (and travel buffer after a job). */
+/** Travel / turnaround buffer after a job before the next booking may start. */
 export const SLOT_GAP_MINUTES = 15;
 export const TRAVEL_BUFFER_MINUTES = 15;
 export const SLOT_HOLD_TTL_SECONDS = 180; // 3 minutes

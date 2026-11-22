@@ -1,6 +1,7 @@
 import { BookingStatus, SlotHoldStatus, SlotType } from '@prisma/client';
 import { prisma } from '../config/prisma';
 import {
+  DAY_END_GRACE_MINUTES,
   DAY_END_HOUR,
   DAY_START_HOUR,
   EXPRESS_LOOKAHEAD_HOURS,
@@ -162,7 +163,7 @@ export async function countFreeEligiblePros(params: {
 
   const dateYmd = ymdInBookingTz(params.startAt);
   const windowStart = atLocalTime(dateYmd, DAY_START_HOUR);
-  const windowEnd = atLocalTime(dateYmd, DAY_END_HOUR + 3);
+  const windowEnd = atLocalTime(dateYmd, DAY_END_HOUR, DAY_END_GRACE_MINUTES);
   const busy = await loadBusyIntervals(eligibleIds, windowStart, windowEnd);
   let free = 0;
   for (const id of eligibleIds) {
@@ -248,7 +249,9 @@ export async function generateAvailableSlots(params: {
   const now = params.now ?? new Date();
   const dayStart = atLocalTime(params.dateYmd, DAY_START_HOUR);
   const dayEnd = atLocalTime(params.dateYmd, DAY_END_HOUR);
-  const durationMs = params.durationMinutes * 60 * 1000;
+  /** Last moment a job may finish (18:30 IST grace after 18:00 close). */
+  const graceEnd = atLocalTime(params.dateYmd, DAY_END_HOUR, DAY_END_GRACE_MINUTES);
+  const durationMs = Math.max(1, params.durationMinutes) * 60 * 1000;
 
   // Compare against India calendar day — not the EC2/UTC machine clock's local date.
   const isToday = ymdInBookingTz(now) === params.dateYmd;
@@ -257,11 +260,9 @@ export async function generateAvailableSlots(params: {
 
   // Capacity = hub pros assigned to the catalog (not check-in / not user.status gated).
   // BOM unavailable (isAvailable/acceptingRequests false) drops a pro until restore or check-in.
-  const MIN_EXTRA_REMAINING_MS = 45 * 60 * 1000;
-  const lateClose = atLocalTime(params.dateYmd, DAY_END_HOUR + 3); // 22:00 IST
   const busyHorizon = isToday
-    ? new Date(Math.max(dayEnd.getTime(), now.getTime()) + SHIFT_HOURS * 60 * 60 * 1000)
-    : lateClose;
+    ? new Date(Math.max(graceEnd.getTime(), now.getTime()) + SHIFT_HOURS * 60 * 60 * 1000)
+    : graceEnd;
 
   const [required, eligibleIds] = await Promise.all([
     resolveRequiredProfessionals({
@@ -301,14 +302,6 @@ export async function generateAvailableSlots(params: {
         ),
   ]);
 
-  // Duration-based packing: next start = previous end + 15m (e.g. 3h → 6:15 then 9:30).
-  let loopEndMs = dayEnd.getTime();
-  const remainingPastDayEnd = lateClose.getTime() - dayEnd.getTime();
-  if (remainingPastDayEnd >= MIN_EXTRA_REMAINING_MS) {
-    const lastStart = lateClose.getTime() - durationMs;
-    if (lastStart + 1 > loopEndMs) loopEndMs = lastStart + 1;
-  }
-
   const countFreeForWindow = (startAt: Date, endAt: Date): number => {
     let freeCount = 0;
     for (const id of eligibleIds) {
@@ -326,16 +319,23 @@ export async function generateAvailableSlots(params: {
   };
 
   const slots: SlotCandidate[] = [];
-  const stepMs = durationMs + SLOT_GAP_MINUTES * 60 * 1000;
-  const alignMs = SLOT_STEP_MINUTES * 60 * 1000;
+  // Fixed 15-minute start grid (09:00, 09:15, 09:30, …), not duration-spaced packing.
+  const stepMs = SLOT_STEP_MINUTES * 60 * 1000;
+  const alignMs = stepMs;
+  // Last start that still finishes by grace end (18:30).
+  const lastStartMs = graceEnd.getTime() - durationMs;
   let loopStartMs = dayStart.getTime();
   if (isToday) {
     const snapped = Math.ceil(earliestStartMs / alignMs) * alignMs;
     loopStartMs = Math.max(dayStart.getTime(), snapped);
   }
-  for (let t = loopStartMs; t < loopEndMs; t += stepMs) {
+  // Also never start after nominal day end (18:00) — grace is for finishing only.
+  const lastStartCapMs = Math.min(lastStartMs, dayEnd.getTime());
+
+  for (let t = loopStartMs; t <= lastStartCapMs; t += stepMs) {
     const startAt = new Date(t);
     const endAt = new Date(t + durationMs);
+    if (endAt.getTime() > graceEnd.getTime()) continue;
     if (isToday && (startAt.getTime() < earliestStartMs || endAt.getTime() <= now.getTime())) {
       continue;
     }
@@ -369,6 +369,8 @@ export async function generateAvailableSlots(params: {
       );
       const endAt = new Date(startAt.getTime() + durationMs);
       if (endAt > freeEnd) continue;
+      if (endAt.getTime() > graceEnd.getTime()) continue;
+      if (startAt.getTime() > dayEnd.getTime()) continue;
 
       const freeCount = countFreeForWindow(startAt, endAt);
       if (freeCount >= required) {

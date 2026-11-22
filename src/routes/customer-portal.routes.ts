@@ -54,10 +54,11 @@ router.post(
 );
 
 // -------------------------------------------------------------
-// Protected Customer Endpoints (Role: CUSTOMER)
+// Protected Customer Endpoints
+// CUSTOMER + partner workforce (EMPLOYEE/VENDOR) with dual CustomerProfile
 // -------------------------------------------------------------
 router.use(authenticate);
-router.use(requireRole('CUSTOMER'));
+router.use(requireRole('CUSTOMER', 'EMPLOYEE', 'VENDOR'));
 
 // Profile
 router.get('/profile', getCustomerProfile);

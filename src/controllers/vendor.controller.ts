@@ -1109,17 +1109,30 @@ export const deleteVendor = async (req: Request, res: Response, next: NextFuncti
           }),
         ]);
 
-        // 2. Delete VendorProfile (Postgres/Prisma cascades automatically delete VendorServices, EmployeeProfiles, EmployeeFeedbacks)
+        // 2. Explicitly wipe sessions / tokens / profiles so mobile apps get ACCOUNT_DELETED on next API call
+        if (allUserIdsToDelete.length > 0) {
+          await tx.session.deleteMany({ where: { userId: { in: allUserIdsToDelete } } });
+          await tx.devicePushToken.deleteMany({ where: { userId: { in: allUserIdsToDelete } } });
+          await tx.document.deleteMany({ where: { userId: { in: allUserIdsToDelete } } });
+        }
+        if (employeeIds.length > 0) {
+          await tx.employeeFeedback.deleteMany({ where: { employeeId: { in: employeeIds } } });
+          await tx.employeePackage.deleteMany({ where: { employeeId: { in: employeeIds } } });
+          await tx.employeeSubCategory.deleteMany({ where: { employeeId: { in: employeeIds } } });
+          await tx.employeeProfile.deleteMany({ where: { id: { in: employeeIds } } });
+        }
+
+        // 3. Delete VendorProfile (hub services / configs cascade or cleaned by prior steps)
         await tx.vendorProfile.delete({
           where: { id },
         });
 
-        // 3. Delete all associated user accounts (cascades to Sessions and Documents)
+        // 4. Delete all associated user accounts
         await tx.user.deleteMany({
           where: { id: { in: allUserIdsToDelete } },
         });
 
-        // 4. Audit log
+        // 5. Audit log
         await logAuditEvent({
           superAdminId: req.user!.userId,
           action: 'VENDOR_DELETED',

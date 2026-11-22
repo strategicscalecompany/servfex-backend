@@ -167,11 +167,20 @@ function suspended(): ServiceError {
 
 type CustomerUser = Awaited<ReturnType<typeof prisma.user.findFirst>>;
 
+/** Partner workforce may also use the customer app via a dual CustomerProfile (role stays EMPLOYEE/VENDOR). */
+function isPartnerWorkforceRole(role: string): boolean {
+  return role === 'EMPLOYEE' || role === 'VENDOR';
+}
+
+function canUseCustomerApp(role: string): boolean {
+  return role === 'CUSTOMER' || isPartnerWorkforceRole(role);
+}
+
 function assertCustomerAccount(
   user: NonNullable<CustomerUser>,
   opts?: { allowDeleted?: boolean }
 ): ServiceError | null {
-  if (user.role !== 'CUSTOMER') return forbiddenRole();
+  if (!canUseCustomerApp(user.role)) return forbiddenRole();
   if (user.status === 'SUSPENDED') return suspended();
   if (opts?.allowDeleted && user.deletedAt) return null;
   if (user.status === 'INACTIVE' || user.status === 'PENDING_APPROVAL') {
@@ -880,8 +889,12 @@ export async function completeCustomerProfile(params: {
     (user, index, arr) => arr.findIndex((other) => other.id === user.id) === index
   );
 
-  const recoverable = uniqueCandidates.filter((user) => user.role === 'CUSTOMER' && user.status !== 'SUSPENDED');
-  const blocking = uniqueCandidates.find((user) => user.role !== 'CUSTOMER' || user.status === 'SUSPENDED');
+  const recoverable = uniqueCandidates.filter(
+    (user) => canUseCustomerApp(user.role) && user.status !== 'SUSPENDED'
+  );
+  const blocking = uniqueCandidates.find(
+    (user) => !canUseCustomerApp(user.role) || user.status === 'SUSPENDED'
+  );
   if (blocking && recoverable.length === 0) {
     const roleErr = assertCustomerAccount(blocking, { allowDeleted: Boolean(blocking.deletedAt) });
     return roleErr || identityInUse('mobile number');
@@ -926,7 +939,9 @@ export async function completeCustomerProfile(params: {
           role: 'CUSTOMER',
           status: 'ACTIVE',
           isVerified: true,
-          firebaseUid: claims.googleUid || null,
+          // Omit firebaseUid when unset — Mongo sparse unique indexes treat explicit null
+          // as a value, so a second phone-only signup would 409 IDENTITY_IN_USE.
+          ...(claims.googleUid ? { firebaseUid: claims.googleUid } : {}),
           profilePhotoUrl: photoUrl,
           lastLoginAt: new Date(),
           customerProfile: {
@@ -944,6 +959,10 @@ export async function completeCustomerProfile(params: {
     return issueSession(created);
   } catch (err: any) {
     if (err?.code === 'P2002') {
+      logger.warn(
+        { target: err?.meta?.target, phone: claims.phone, email: accountEmail },
+        'Unique constraint on customer profile create'
+      );
       const leftover = await findUserByIdentities([
         ...phoneIdentityOr({
           phone: claims.phone,

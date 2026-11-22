@@ -99,21 +99,31 @@ export const authenticate = async (
         select: AUTH_LOOKUP_SELECT,
       });
 
-      if (user && !isSoftDeleted(user)) {
-        if (user.status === 'SUSPENDED') {
-          sendError(res, 'ACCOUNT_SUSPENDED', 'Your ServFex account has been suspended.', 403);
-          return;
-        }
-
-        req.user = {
-          userId: user.id,
-          firebaseUid: user.firebaseUid || '',
-          role: user.role,
-          email: user.email,
-        };
-
-        return next();
+      // Valid session JWT but account removed (e.g. hub delete cascades pros) → force re-login.
+      // Do not fall through to Firebase or the client keeps a zombie local session.
+      if (!user || isSoftDeleted(user)) {
+        sendError(
+          res,
+          'ACCOUNT_DELETED',
+          'Your ServFex account has been deleted. Please log in again.',
+          401
+        );
+        return;
       }
+
+      if (user.status === 'SUSPENDED') {
+        sendError(res, 'ACCOUNT_SUSPENDED', 'Your ServFex account has been suspended.', 403);
+        return;
+      }
+
+      req.user = {
+        userId: user.id,
+        firebaseUid: user.firebaseUid || '',
+        role: user.role,
+        email: user.email,
+      };
+
+      return next();
     } catch (err: any) {
       if (err?.name === 'TokenExpiredError') {
         sendError(res, 'TOKEN_EXPIRED', 'Access token has expired. Please log in again.', 401);

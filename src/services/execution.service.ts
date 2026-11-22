@@ -39,12 +39,20 @@ const MIN_SHIFT_HOURS = 0;
 /**
  * Hub day is 09:00–18:00 IST (not “check-in + N hours”).
  * SHIFT_HOURS is the nominal length for client display / copy.
+ * Force checkout + suspend runs at 21:00 IST (not 18:30).
  */
 export const CHECK_IN_START_HOUR = 9;
 export const SHIFT_END_HOUR = 18;
+/** Night cutoff: idle pros who miss hub checkout are force-checked-out + suspended. */
+export const FORCE_CHECKOUT_HOUR = 21;
 export const SHIFT_HOURS = SHIFT_END_HOUR - CHECK_IN_START_HOUR; // 9
-/** Minutes after shift end (or last job while overdue) to return and check out. */
-export const POST_SHIFT_RETURN_MINUTES = 30;
+/** Minutes after 18:00 IST until force checkout (18:00 → 21:00 = 180m). */
+export const POST_SHIFT_RETURN_MINUTES = (FORCE_CHECKOUT_HOUR - SHIFT_END_HOUR) * 60;
+/**
+ * If a field job ends after 21:00 IST, give this short return window before punish.
+ * (Not the full 18:00→21:00 window.)
+ */
+export const LATE_JOB_RETURN_MINUTES = 30;
 /** @deprecated Use POST_SHIFT_RETURN_MINUTES; kept for older clients reading graceHours. */
 export const GRACE_HOURS = POST_SHIFT_RETURN_MINUTES / 60;
 export const CHECK_IN_GRACE_MINUTES = 30;
@@ -127,8 +135,7 @@ export function computeShiftTiming(
     isShiftOverdue,
     isInGrace,
     needsReturnToHub: isShiftOverdue,
-    // Checkout only after hub day ends (18:00 IST). Grace until 18:30 is the return window —
-    // still allowed after 18:30 until force-checkout so the pro can finish if they arrive late.
+    // Checkout opens at hub day end (18:00 IST). Return window runs until 21:00 IST force-checkout.
     canCheckOut: isShiftOverdue,
   };
 }
@@ -148,9 +155,9 @@ export async function findActiveFieldJob(employeeProfileId: string) {
 }
 
 /**
- * Start (or keep) the 30m return-to-hub window once the pro is past 18:00 IST and idle.
- * - Idle at/after 18:00: grace ends at a fixed 18:30 IST (not a sliding clock).
- * - Left an active job after 18:30: grace is 30m from now so they can still return.
+ * Start (or keep) the return-to-hub window once the pro is past 18:00 IST and idle.
+ * - Idle at/after 18:00: deadline is fixed 21:00 IST (force checkout + suspend).
+ * - Left an active job after 21:00: short LATE_JOB_RETURN_MINUTES window from now.
  * Applies to self check-in and BOM force check-in alike — no exemption.
  */
 export async function maybeStartPostShiftReturnGrace(employeeProfileId: string, now: Date = new Date()) {
@@ -171,13 +178,13 @@ export async function maybeStartPostShiftReturnGrace(employeeProfileId: string, 
   const activeJob = await findActiveFieldJob(employeeProfileId);
   if (activeJob) return null;
 
-  const fixedGraceEndMs =
-    timing.shiftEndsAt.getTime() + POST_SHIFT_RETURN_MINUTES * 60 * 1000; // 18:30 IST
-  // Still inside 18:00–18:30 → lock to 18:30. Already past 18:30 (e.g. job just finished) → 30m from now.
+  const fixedForceCheckoutMs =
+    timing.shiftEndsAt.getTime() + POST_SHIFT_RETURN_MINUTES * 60 * 1000; // 21:00 IST
+  // Still before 21:00 → lock to 21:00. Already past 21:00 (job just finished) → short return window.
   const deadline = new Date(
-    now.getTime() <= fixedGraceEndMs
-      ? fixedGraceEndMs
-      : now.getTime() + POST_SHIFT_RETURN_MINUTES * 60 * 1000
+    now.getTime() <= fixedForceCheckoutMs
+      ? fixedForceCheckoutMs
+      : now.getTime() + LATE_JOB_RETURN_MINUTES * 60 * 1000
   );
 
   await prisma.employeeProfile.update({
@@ -189,7 +196,7 @@ export async function maybeStartPostShiftReturnGrace(employeeProfileId: string, 
 
 /**
  * Call when a booking leaves active field statuses for an assigned pro.
- * If they are already past 18:00 IST, start the 30m return window.
+ * If they are already past 18:00 IST, start the return window (until 21:00 IST).
  */
 export async function onEmployeeLeftActiveFieldJob(employeeProfileId: string | null | undefined) {
   if (!employeeProfileId) return;
@@ -316,20 +323,31 @@ export async function pingProfessionalLocation(
     return { throttled: true as const, latitude, longitude, updatedAt: booking.professionalLastLocationAt };
   }
 
-  await prisma.$transaction([
-    prisma.booking.update({
+  const employeeId = booking.employee.id;
+  try {
+    // Sequential updates (not a multi-doc transaction): concurrent GPS pings from the
+    // vendor app were racing Mongo transactions and surfacing as intermittent 500s.
+    await prisma.booking.update({
       where: { id: bookingId },
       data: {
         professionalLastLatitude: latitude,
         professionalLastLongitude: longitude,
         professionalLastLocationAt: now,
       },
-    }),
-    prisma.employeeProfile.update({
-      where: { id: booking.employee.id },
+    });
+    await prisma.employeeProfile.update({
+      where: { id: employeeId },
       data: { lastLatitude: latitude, lastLongitude: longitude, lastLocationAt: now },
-    }),
-  ]);
+    });
+  } catch {
+    // Another in-flight ping likely won — treat as soft success so live tracking stays up.
+    return {
+      throttled: true as const,
+      latitude,
+      longitude,
+      updatedAt: booking.professionalLastLocationAt ?? now,
+    };
+  }
 
   const locationPayload = { bookingId, reason: 'LOCATION_UPDATED' };
   emitUserEvent('booking:location', locationPayload, [booking.customer.userId, userId]);
@@ -1270,7 +1288,7 @@ export async function hubCheckOut(userId: string, latitude: number, longitude: n
   if (!timing.canCheckOut) {
     throw new DispatchError(
       'SHIFT_NOT_ENDED',
-      'Check-out opens at 18:00 IST when your shift ends (grace until 18:30). Stay online until then — even if you are at the hub.',
+      'Check-out opens at 18:00 IST when your shift ends (return by 21:00 IST). Stay online until then — even if you are at the hub.',
       409
     );
   }

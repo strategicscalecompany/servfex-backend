@@ -250,16 +250,38 @@ export const registerCustomer = async (req: Request, res: Response): Promise<voi
     });
 
     if (existing) {
-      if (!existing.firebaseUid) {
-        const updated = await prisma.user.update({
-          where: { id: existing.id },
-          data: { firebaseUid: firebaseUser.uid, isVerified: true },
-          include: { customerProfile: true },
-        });
-        sendSuccess(res, { user: updated }, 200);
+      // Super Admin / BOM cannot use the customer app via this identity.
+      if (existing.role === 'SUPER_ADMIN' || existing.role === 'OPERATIONS_MANAGER') {
+        sendError(
+          res,
+          'FORBIDDEN',
+          'This identity is registered with a partner account and cannot be used for the customer app.',
+          403
+        );
         return;
       }
-      sendSuccess(res, { user: existing }, 200);
+
+      // CUSTOMER + partner workforce (EMPLOYEE/VENDOR): link Firebase and ensure CustomerProfile.
+      // Never demote EMPLOYEE/VENDOR role — partner app auth depends on it.
+      const updated = await prisma.user.update({
+        where: { id: existing.id },
+        data: {
+          firebaseUid: existing.firebaseUid || firebaseUser.uid,
+          isVerified: true,
+          name: existing.name || finalName,
+          phone: existing.phone || finalPhone,
+          profilePhotoUrl: existing.profilePhotoUrl || profilePhotoUrl || firebaseUser.picture || null,
+          lastLoginAt: new Date(),
+          customerProfile: {
+            upsert: {
+              create: { totalBookings: 0, totalSpent: '0.00' },
+              update: {},
+            },
+          },
+        },
+        include: { customerProfile: true },
+      });
+      sendSuccess(res, { user: updated }, 200);
       return;
     }
 

@@ -20,9 +20,9 @@ let isSweeping = false;
 
 /**
  * Sweep (self check-in and BOM force check-in are treated the same):
- * - After hub day end 18:00 IST with no active job: 30m return grace (until 18:30).
- * - Miss that grace → force checkout + suspend + BOM warning.
- * - Active field jobs: wait until job ends, then 30m grace, then same punish.
+ * - After hub day end 18:00 IST with no active job: return window until 21:00 IST.
+ * - Miss 21:00 → force checkout + suspend + BOM warning.
+ * - Active field jobs: wait until job ends; if already past 21:00, short late-return window, then same punish.
  * - After 09:30 IST: flag multi-pro bookings where an assigned crew member never checked in.
  */
 export async function sweepHubAttendance(clock: () => Date = () => new Date()): Promise<number> {
@@ -86,14 +86,14 @@ export async function sweepHubAttendance(clock: () => Date = () => new Date()): 
             await notifyUsers(
               [emp.userId],
               'Shift ended — finish current job',
-              `Your hub day (09:00–18:00 IST) ended. Finish booking #${activeJob.bookingNumber}, then return to the hub within ${POST_SHIFT_RETURN_MINUTES} minutes to check out.`,
+              `Your hub day (09:00–18:00 IST) ended. Finish booking #${activeJob.bookingNumber}, then return to the hub and check out by 21:00 IST.`,
               { type: 'attendance:shift_overdue_on_job' }
             );
             if (bomIds.length) {
               await notifyUsers(
                 bomIds,
                 'Professional past shift on active job',
-                `${name} is past 18:00 IST but still on #${activeJob.bookingNumber} at ${emp.vendor.companyName}.`,
+                `${name} is past 18:00 IST but still on #${activeJob.bookingNumber} at ${emp.vendor.companyName}. Force checkout / suspend is at 21:00 IST.`,
                 { type: 'attendance:shift_overdue_on_job', employeeUserId: emp.userId }
               );
             }
@@ -102,8 +102,8 @@ export async function sweepHubAttendance(clock: () => Date = () => new Date()): 
           continue;
         }
 
-        // Idle overdue: ensure 30m return deadline exists.
-        // If already past 18:00+30m (e.g. overnight stuck session), punish immediately.
+        // Idle overdue: ensure return deadline exists (fixed 21:00 IST).
+        // If already past 21:00 with no deadline (e.g. overnight stuck session), punish immediately.
         const alreadyPastReturnWindow = Boolean(
           timing.shiftEndsAt &&
             now.getTime() >=
@@ -124,14 +124,14 @@ export async function sweepHubAttendance(clock: () => Date = () => new Date()): 
             await notifyUsers(
               [emp.userId],
               'Return to hub and check out',
-              `Your hub day ended at 18:00 IST. You have ${POST_SHIFT_RETURN_MINUTES} minutes to return to the hub and check out.`,
+              'Your hub day ended at 18:00 IST. Return to the hub and check out by 21:00 IST, or you will be force checked out and suspended.',
               { type: 'attendance:shift_overdue' }
             );
             if (bomIds.length) {
               await notifyUsers(
                 bomIds,
                 'Warning · checkout grace started',
-                `${name} is past 18:00 IST at ${emp.vendor.companyName}. They have until 18:30 IST to return and check out, or they will be force checked out and suspended.`,
+                `${name} is past 18:00 IST at ${emp.vendor.companyName}. They have until 21:00 IST to return and check out, or they will be force checked out and suspended.`,
                 { type: 'attendance:missing_checkout', employeeUserId: emp.userId }
               );
             }
@@ -144,8 +144,8 @@ export async function sweepHubAttendance(clock: () => Date = () => new Date()): 
           const ok = await forceCheckoutAndSuspend(
             emp.id,
             alreadyPastReturnWindow
-              ? `Stayed checked in past 18:00 IST + ${POST_SHIFT_RETURN_MINUTES}m return window.`
-              : `Missed ${POST_SHIFT_RETURN_MINUTES}-minute return window after hub day (ends 18:00 IST).`
+              ? 'Stayed checked in past the 21:00 IST force-checkout cutoff.'
+              : 'Missed hub checkout by the 21:00 IST force-checkout cutoff.'
           );
           if (ok) processed++;
         }

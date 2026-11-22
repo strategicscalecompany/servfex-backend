@@ -53,9 +53,15 @@ export const login = async (
     const cleanEmail = email.toLowerCase().trim();
 
     const targetRole = normalizePortalRole(role);
+    const isCustomerPortal = targetRole === 'CUSTOMER';
 
     // Super Admin never shares the Manager / Vendor / Expert portals.
-    const roleFilter = targetRole ? { role: targetRole as any } : {};
+    // Customer app also accepts partner workforce (EMPLOYEE/VENDOR) via dual CustomerProfile.
+    const roleFilter = isCustomerPortal
+      ? { role: { in: ['CUSTOMER', 'EMPLOYEE', 'VENDOR'] as const } }
+      : targetRole
+        ? { role: targetRole as any }
+        : {};
 
     const user = await prisma.user.findFirst({
       where: {
@@ -101,42 +107,57 @@ export const login = async (
     }
 
     // Partner / expert / manager portals need their operational profile after auth.
-    if (user.role === 'VENDOR' && !user.vendorProfile) {
-      sendError(
-        res,
-        'PROFILE_NOT_FOUND',
-        'Partner hub profile is missing. Ask Super Admin to re-onboard this partner.',
-        403
-      );
-      return;
-    }
-    if (user.role === 'EMPLOYEE' && !user.employeeProfile) {
-      sendError(
-        res,
-        'PROFILE_NOT_FOUND',
-        'Expert profile is missing. Ask your Partner or Super Admin to re-onboard this account.',
-        403
-      );
-      return;
-    }
-    if (user.role === 'OPERATIONS_MANAGER' && !user.managerProfile) {
-      sendError(
-        res,
-        'PROFILE_NOT_FOUND',
-        'Manager profile is missing. Ask Super Admin to provision this manager again.',
-        403
-      );
-      return;
-    }
-    if (user.role === 'VENDOR' && user.vendorProfile && !user.vendorProfile.isActive) {
-      sendError(res, 'VENDOR_INACTIVE', 'Your Provider business profile is inactive. Please contact Super Admin.', 403);
-      return;
+    // Skip these when signing into the customer app with a dual-profile workforce account.
+    if (!isCustomerPortal) {
+      if (user.role === 'VENDOR' && !user.vendorProfile) {
+        sendError(
+          res,
+          'PROFILE_NOT_FOUND',
+          'Partner hub profile is missing. Ask Super Admin to re-onboard this partner.',
+          403
+        );
+        return;
+      }
+      if (user.role === 'EMPLOYEE' && !user.employeeProfile) {
+        sendError(
+          res,
+          'PROFILE_NOT_FOUND',
+          'Expert profile is missing. Ask your Partner or Super Admin to re-onboard this account.',
+          403
+        );
+        return;
+      }
+      if (user.role === 'OPERATIONS_MANAGER' && !user.managerProfile) {
+        sendError(
+          res,
+          'PROFILE_NOT_FOUND',
+          'Manager profile is missing. Ask Super Admin to provision this manager again.',
+          403
+        );
+        return;
+      }
+      if (user.role === 'VENDOR' && user.vendorProfile && !user.vendorProfile.isActive) {
+        sendError(res, 'VENDOR_INACTIVE', 'Your Provider business profile is inactive. Please contact Super Admin.', 403);
+        return;
+      }
     }
 
-    // Update lastLoginAt
+    // Update lastLoginAt; ensure CustomerProfile for customer-app dual access.
     await prisma.user.update({
       where: { id: user.id },
-      data: { lastLoginAt: new Date() },
+      data: {
+        lastLoginAt: new Date(),
+        ...(isCustomerPortal
+          ? {
+              customerProfile: {
+                upsert: {
+                  create: { totalBookings: 0, totalSpent: '0.00' },
+                  update: {},
+                },
+              },
+            }
+          : {}),
+      },
     });
 
     const token = generateAccessToken({
@@ -155,7 +176,7 @@ export const login = async (
       email: user.email,
       phone: user.phone || '',
       name: user.name,
-      role: toClientRole(user.role),
+      role: isCustomerPortal ? 'CUSTOMER' : toClientRole(user.role),
       actualRole: user.role,
       status: user.status,
       profilePhotoUrl: user.profilePhotoUrl,
@@ -385,7 +406,11 @@ export const googleLogin = async (
       return;
     }
 
-    if (targetRole === 'CUSTOMER' && user.role === 'CUSTOMER') {
+    // Customer app: CUSTOMER plus partner workforce (EMPLOYEE/VENDOR) via dual CustomerProfile.
+    if (
+      targetRole === 'CUSTOMER' &&
+      (user.role === 'CUSTOMER' || user.role === 'EMPLOYEE' || user.role === 'VENDOR')
+    ) {
       const googleResult = await resolveGoogleCustomer({
         email: cleanEmail,
         name: decodedName,
