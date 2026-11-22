@@ -20,6 +20,9 @@ import {
   createHubBooking,
   getDeskContext,
   lookupDeskCustomer,
+  getOrderPackageOptions,
+  proposeOrderPackageChange,
+  proposePackageChangeSchema,
   getManagerDashboard,
   getManagerHubBoard,
   getManagerChatInbox,
@@ -60,6 +63,10 @@ import {
   feedbackSchema,
   sendCustomerOffer,
   sendCustomerOfferSchema,
+  getVendorExpertShares,
+  upsertVendorExpertShare,
+  upsertExpertShareSchema,
+  getOrderSuggestedExpertPayout,
 } from '../controllers/vendor-portal.controller';
 import {
   availabilitySchema,
@@ -138,6 +145,11 @@ router.use(requireRole('VENDOR', 'EMPLOYEE', 'OPERATIONS_MANAGER', 'BUSINESS_DEV
 // Profile
 router.get('/profile', getVendorProfile);
 router.patch('/profile', validate(updateVendorProfileSchema), updateVendorProfile);
+
+// Partner Vendor Account — expert payout shares (VENDOR only; enforced in controller)
+router.get('/account/expert-shares', getVendorExpertShares);
+router.put('/account/expert-shares', validate(upsertExpertShareSchema), upsertVendorExpertShare);
+router.get('/orders/:id/suggested-expert-payout', getOrderSuggestedExpertPayout);
 router.get('/workflow-config', getVendorWorkflowConfig);
 router.get('/desk/context', getDeskContext);
 router.get('/desk/customer-lookup', lookupDeskCustomer);
@@ -168,6 +180,8 @@ router.post('/orders/:id/status', validate(updateOrderStatusSchema), updateOrder
 router.post('/orders/:id/verify-otp', validate(verifyOrderQrSchema), verifyOrderOtp);
 router.post('/orders/:id/verify-qr', validate(verifyOrderQrSchema), verifyOrderQr);
 router.post('/orders/:id/complete', completeOrder);
+router.get('/orders/:id/package-options', getOrderPackageOptions);
+router.post('/orders/:id/package-change', validate(proposePackageChangeSchema), proposeOrderPackageChange);
 router.post('/orders/:id/before-photos', validate(uploadBeforePhotosSchema), uploadOrderBeforePhotos);
 router.post('/orders/:id/completion-photos', validate(uploadCompletionPhotosSchema), uploadOrderCompletionPhotos);
 router.post('/orders/:id/call-token', generateCallToken);

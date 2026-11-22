@@ -1343,19 +1343,60 @@ export const getCustomerBookingById = async (req: Request, res: Response): Promi
         : booking;
     const startOtp = customerStartOtpPayload(otpSource);
     const completionOtp = customerCompletionOtpPayload(otpSource);
-    sendSuccess(res, {
-      booking: {
-        ...booking,
-        employee: publicProfessional(booking.employee),
-        startOtp,
-        completionOtp,
-        qrChallengeToken: startOtp || completionOtp,
-        pinType: startOtp ? 'START' : completionOtp ? 'COMPLETION' : null,
-        ...visitChainDto(chain),
-      },
-    }, 200);
+    const { attachPackageChangeFields } = await import('../services/booking-package-change.service');
+    const bookingDto = await attachPackageChangeFields(booking.id, {
+      ...booking,
+      employee: publicProfessional(booking.employee),
+      startOtp,
+      completionOtp,
+      qrChallengeToken: startOtp || completionOtp,
+      pinType: startOtp ? 'START' : completionOtp ? 'COMPLETION' : null,
+      ...visitChainDto(chain),
+    });
+    sendSuccess(res, { booking: bookingDto }, 200);
   } catch (err: any) {
     sendError(res, 'INTERNAL_SERVER_ERROR', err.message, 500);
+  }
+};
+
+export const respondPackageChangeSchema = z.object({
+  accept: z.boolean(),
+});
+
+export const getBookingPackageChange = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const userId = req.user!.userId;
+    const id = req.params.id as string;
+    const booking = await prisma.booking.findFirst({
+      where: { id, customer: { userId } },
+      select: { id: true },
+    });
+    if (!booking) {
+      sendError(res, 'NOT_FOUND', 'Booking not found', 404);
+      return;
+    }
+    const { getPendingPackageChange } = await import('../services/booking-package-change.service');
+    const pending = await getPendingPackageChange(id);
+    sendSuccess(res, { pendingPackageChange: pending }, 200);
+  } catch (err: any) {
+    sendError(res, 'INTERNAL_SERVER_ERROR', err.message, 500);
+  }
+};
+
+export const respondBookingPackageChange = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const userId = req.user!.userId;
+    const id = req.params.id as string;
+    const { accept } = req.body as { accept: boolean };
+    const { respondToPackageChange } = await import('../services/booking-package-change.service');
+    const result = await respondToPackageChange({
+      bookingId: id,
+      customerUserId: userId,
+      accept,
+    });
+    sendSuccess(res, result, 200);
+  } catch (err: any) {
+    sendError(res, err.code || 'INTERNAL_SERVER_ERROR', err.message, err.status || 500);
   }
 };
 

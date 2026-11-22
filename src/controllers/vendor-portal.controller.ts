@@ -272,6 +272,15 @@ export const assignEmployeeOrderSchema = z.object({
   ),
 });
 
+export const upsertExpertShareSchema = z.object({
+  scopeType: z.enum(['CATEGORY', 'SUBCATEGORY', 'PACKAGE']),
+  scopeId: z.string().min(1, 'scopeId is required'),
+  expertPercent: z
+    .union([z.string(), z.number(), z.null()])
+    .optional()
+    .nullable(),
+});
+
 const expertKindSchema = z
   .enum(['SALES_MANAGER', 'SERVICE_PROFESSIONAL', 'SALES', 'SERVICE', 'SALES MANAGER', 'SERVICE PROFESSIONAL'])
   .optional();
@@ -2270,20 +2279,84 @@ export const getVendorOrderById = async (req: Request, res: Response): Promise<v
       };
     }
 
-    sendSuccess(
-      res,
-      {
-        order: {
-          ...sanitizedOrder,
-          ...visitChainDto(chain),
-          visitChainTotalAmount: chain.length >= 2 ? sumChainAmount(chain) : sanitizedOrder.totalAmount,
-          ...managerPins,
-        },
-      },
-      200
-    );
+    const { attachPackageChangeFields } = await import('../services/booking-package-change.service');
+    const orderWithPackages = await attachPackageChangeFields(order.id, {
+      ...sanitizedOrder,
+      ...visitChainDto(chain),
+      visitChainTotalAmount: chain.length >= 2 ? sumChainAmount(chain) : sanitizedOrder.totalAmount,
+      ...managerPins,
+    });
+
+    sendSuccess(res, { order: orderWithPackages }, 200);
   } catch (err: any) {
     sendError(res, 'INTERNAL_SERVER_ERROR', err.message, 500);
+  }
+};
+
+export const proposePackageChangeSchema = z.object({
+  mode: z.enum(['REPLACE', 'ADD']),
+  packageIds: z.array(z.string().uuid()).min(1).max(8),
+});
+
+export const getOrderPackageOptions = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const userId = req.user!.userId;
+    const id = req.params.id as string;
+    const actor = await resolvePortalActor(userId);
+    if (!actor.employeeId && !actor.isManager && !actor.isVendor) {
+      sendError(res, 'FORBIDDEN', 'Only hub staff can list package options', 403);
+      return;
+    }
+    const booking = await prisma.booking.findFirst({
+      where: {
+        id,
+        ...(actor.employeeId
+          ? {
+              OR: [
+                { employeeId: actor.employeeId },
+                { helperEmployeeId: actor.employeeId },
+                ...(actor.vendorId ? [{ vendorId: actor.vendorId }] : []),
+              ],
+            }
+          : actor.vendorId
+            ? { vendorId: actor.vendorId }
+            : {}),
+      },
+      select: { id: true },
+    });
+    if (!booking) {
+      sendError(res, 'NOT_FOUND', 'Order not found', 404);
+      return;
+    }
+    const { listPackageOptionsForBooking } = await import('../services/booking-package-change.service');
+    const packages = await listPackageOptionsForBooking(id);
+    sendSuccess(res, { packages }, 200);
+  } catch (err: any) {
+    sendError(res, err.code || 'INTERNAL_SERVER_ERROR', err.message, err.status || 500);
+  }
+};
+
+export const proposeOrderPackageChange = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const userId = req.user!.userId;
+    const id = req.params.id as string;
+    const { mode, packageIds } = req.body as { mode: 'REPLACE' | 'ADD'; packageIds: string[] };
+    const actor = await resolvePortalActor(userId);
+    if (!actor.employeeId || actor.isSalesManager) {
+      sendError(res, 'FORBIDDEN', 'Only the assigned service professional can propose a package change', 403);
+      return;
+    }
+    const { proposePackageChange } = await import('../services/booking-package-change.service');
+    const result = await proposePackageChange({
+      bookingId: id,
+      actorUserId: userId,
+      employeeId: actor.employeeId,
+      mode,
+      packageIds,
+    });
+    sendSuccess(res, result, 200);
+  } catch (err: any) {
+    sendError(res, err.code || 'INTERNAL_SERVER_ERROR', err.message, err.status || 500);
   }
 };
 
@@ -3175,7 +3248,26 @@ export const assignEmployeeToOrder = async (req: Request, res: Response): Promis
       }
     }
 
-    const resolvedPayout = expertPayout || payout || null;
+    let resolvedPayout: number | null =
+      expertPayout != null && Number(expertPayout) > 0
+        ? Number(expertPayout)
+        : payout != null && Number(payout) > 0
+          ? Number(payout)
+          : null;
+
+    // When partner omits payout, derive from Account expert-share cascade (if configured).
+    if (resolvedPayout == null && booking.packageId) {
+      const { resolveExpertPercent, computeExpertPayoutFromPercent } = await import(
+        '../services/vendor-expert-share.service'
+      );
+      const resolved = await resolveExpertPercent(vendorProfile.id, booking.packageId);
+      if (resolved.expertPercent != null) {
+        resolvedPayout = Number(
+          computeExpertPayoutFromPercent(booking.totalAmount, resolved.expertPercent)
+        );
+      }
+    }
+
     const resolvedInstructions = (instructions || note || '').trim();
 
     if (employeeId) {
@@ -3197,7 +3289,7 @@ export const assignEmployeeToOrder = async (req: Request, res: Response): Promis
         vendorId: vendorProfile.id,
         vendorUserId: userId,
         employeeIdOrUserId: employeeId,
-        expertPayout: resolvedPayout ? Number(resolvedPayout) : null,
+        expertPayout: resolvedPayout != null && resolvedPayout > 0 ? resolvedPayout : null,
         note: resolvedInstructions || null,
         etaMinutes: resolvedEta,
       });
@@ -5033,5 +5125,106 @@ export const rescheduleHubOrder = async (req: Request, res: Response): Promise<v
     );
   } catch (err: any) {
     sendError(res, 'INTERNAL_SERVER_ERROR', err.message, 500);
+  }
+};
+
+// -------------------------------------------------------------
+// Partner Vendor Account — expert payout shares
+// -------------------------------------------------------------
+
+export const getVendorExpertShares = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const actor = await resolvePortalActor(req.user!.userId);
+    if (!actor.isVendor || !actor.vendorId) {
+      sendError(res, 'FORBIDDEN', 'Only the hub partner can manage expert payout shares', 403);
+      return;
+    }
+    const { getExpertShareTree } = await import('../services/vendor-expert-share.service');
+    const tree = await getExpertShareTree(actor.vendorId);
+    sendSuccess(res, tree, 200);
+  } catch (err: any) {
+    sendError(res, err.code || 'INTERNAL_SERVER_ERROR', err.message, err.status || 500);
+  }
+};
+
+export const upsertVendorExpertShare = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const actor = await resolvePortalActor(req.user!.userId);
+    if (!actor.isVendor || !actor.vendorId) {
+      sendError(res, 'FORBIDDEN', 'Only the hub partner can manage expert payout shares', 403);
+      return;
+    }
+    const { scopeType, scopeId, expertPercent } = req.body as {
+      scopeType: 'CATEGORY' | 'SUBCATEGORY' | 'PACKAGE';
+      scopeId: string;
+      expertPercent?: string | number | null;
+    };
+    const { upsertExpertShare } = await import('../services/vendor-expert-share.service');
+    const result = await upsertExpertShare({
+      vendorId: actor.vendorId,
+      scopeType,
+      scopeId,
+      expertPercent,
+    });
+    const { getExpertShareTree } = await import('../services/vendor-expert-share.service');
+    const tree = await getExpertShareTree(actor.vendorId);
+    sendSuccess(res, { ...result, ...tree }, 200);
+  } catch (err: any) {
+    sendError(res, err.code || 'INTERNAL_SERVER_ERROR', err.message, err.status || 500);
+  }
+};
+
+/** Resolve suggested expert payout for an order from Account share cascade (for assign UI prefill). */
+export const getOrderSuggestedExpertPayout = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const actor = await resolvePortalActor(req.user!.userId);
+    const vendorId = actor.vendorId;
+    if (!vendorId || (!actor.isVendor && !actor.isManager)) {
+      sendError(res, 'FORBIDDEN', 'Only the hub partner or operations manager can view payout suggestions', 403);
+      return;
+    }
+    const id = req.params.id as string;
+    const booking = await prisma.booking.findFirst({
+      where: { id, vendorId },
+      select: { id: true, packageId: true, totalAmount: true },
+    });
+    if (!booking) {
+      sendError(res, 'NOT_FOUND', 'Order not found', 404);
+      return;
+    }
+    const {
+      resolveExpertPercent,
+      computeExpertPayoutFromPercent,
+    } = await import('../services/vendor-expert-share.service');
+    const resolved = await resolveExpertPercent(vendorId, booking.packageId);
+    if (resolved.expertPercent == null) {
+      sendSuccess(
+        res,
+        {
+          expertPercent: null,
+          inheritedFrom: null,
+          suggestedPayout: null,
+          totalAmount: toMoney(booking.totalAmount),
+        },
+        200
+      );
+      return;
+    }
+    const suggestedPayout = computeExpertPayoutFromPercent(
+      booking.totalAmount,
+      resolved.expertPercent
+    );
+    sendSuccess(
+      res,
+      {
+        expertPercent: resolved.expertPercent,
+        inheritedFrom: resolved.inheritedFrom,
+        suggestedPayout,
+        totalAmount: toMoney(booking.totalAmount),
+      },
+      200
+    );
+  } catch (err: any) {
+    sendError(res, err.code || 'INTERNAL_SERVER_ERROR', err.message, err.status || 500);
   }
 };

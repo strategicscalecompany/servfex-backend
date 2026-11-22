@@ -49,6 +49,29 @@ enum AddressSource {
   DESK_SALES
 }
 
+/// Partner Vendor Account: expert payout % scope (cascade PACKAGE > SUBCATEGORY > CATEGORY).
+enum ExpertShareScope {
+  CATEGORY
+  SUBCATEGORY
+  PACKAGE
+}
+
+enum BookingLineItemKind {
+  PRIMARY
+  ADDON
+}
+
+enum PackageChangeMode {
+  REPLACE
+  ADD
+}
+
+enum PackageChangeStatus {
+  PENDING
+  ACCEPTED
+  REJECTED
+}
+
 /// BOM catalog assignment priority for a professional (at most one PRIMARY across all catalog rows).
 enum CatalogAssignmentPriority {
   PRIMARY
@@ -306,9 +329,26 @@ model VendorProfile {
   salesVisits        SalesVisit[]
   hubPackageConfigs  HubPackageConfig[]
   slotHolds          SlotHold[]
+  expertShares       VendorExpertShare[]
 
   @@index([kycStatus])
   @@index([isActive])
+}
+
+/// Partner-set expert share of order price for a category / subcategory / package.
+model VendorExpertShare {
+  id            String           @id @default(uuid()) @map("_id")
+  vendorId      String
+  vendor        VendorProfile    @relation(fields: [vendorId], references: [id], onDelete: Cascade)
+  scopeType     ExpertShareScope
+  scopeId       String
+  expertPercent String           // "0.00"–"100.00" canonical 2-decimal percent
+  createdAt     DateTime         @default(now())
+  updatedAt     DateTime         @updatedAt
+
+  @@unique([vendorId, scopeType, scopeId])
+  @@index([vendorId])
+  @@index([vendorId, scopeType])
 }
 
 model EmployeeProfile {
@@ -706,6 +746,8 @@ model Booking {
   photos             BookingPhoto[]
   escalations        EscalationTicket[]
   crewMembers        BookingCrewMember[]
+  lineItems          BookingLineItem[]
+  packageChangeRequests BookingPackageChangeRequest[]
 
   @@index([customerId])
   @@index([vendorId])
@@ -733,6 +775,43 @@ model Booking {
   @@index([slotHoldId])
   @@index([cartGroupId])
   @@index([visitChainPrimaryId])
+}
+
+/// Packages attached to a single booking (PRIMARY + optional ADDON after mid-job change).
+model BookingLineItem {
+  id         String             @id @default(uuid()) @map("_id")
+  bookingId  String
+  booking    Booking            @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  packageId  String
+  serviceId  String
+  name       String
+  unitPrice  String
+  kind       BookingLineItemKind @default(PRIMARY)
+  createdAt  DateTime           @default(now())
+
+  @@index([bookingId])
+  @@index([bookingId, kind])
+  @@index([packageId])
+}
+
+/// Mid-job package replace/add proposed by the assigned pro; customer must accept or reject.
+model BookingPackageChangeRequest {
+  id               String              @id @default(uuid()) @map("_id")
+  bookingId        String
+  booking          Booking             @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  proposedByUserId String
+  mode             PackageChangeMode
+  status           PackageChangeStatus @default(PENDING)
+  oldTotal         String
+  newTotal         String
+  oldSnapshot      Json
+  proposedItems    Json
+  respondedAt      DateTime?
+  createdAt        DateTime            @default(now())
+  updatedAt        DateTime            @updatedAt
+
+  @@index([bookingId, status])
+  @@index([bookingId, createdAt(sort: Desc)])
 }
 
 /// Lead-generation visit captured by a Sales Manager at a warehouse, hub, or business location.

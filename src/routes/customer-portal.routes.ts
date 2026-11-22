@@ -23,6 +23,9 @@ import {
   reportBookingIssue,
   getCustomerSupport,
   createCustomerSupport,
+  getBookingPackageChange,
+  respondBookingPackageChange,
+  respondPackageChangeSchema,
   registerCustomerSchema,
   updateCustomerProfileSchema,
   addressSchema,
@@ -95,6 +98,8 @@ router.get('/bookings/:id/start-otp', getBookingStartOtp);
 router.get('/bookings/:id/qr-token', getBookingQrToken);
 router.post('/bookings/:id/call-token', generateCallToken);
 router.post('/bookings/:id/confirm-completion', confirmBookingCompletion);
+router.get('/bookings/:id/package-change', getBookingPackageChange);
+router.post('/bookings/:id/package-change/respond', validate(respondPackageChangeSchema), respondBookingPackageChange);
 router.post('/bookings/:id/report-issue', validate(reportIssueSchema), reportBookingIssue);
 router.post('/bookings/:id/cancel', validate(cancelBookingSchema), cancelBooking);
 router.post('/bookings/:id/reschedule', validate(rescheduleBookingSchema), rescheduleBooking);
