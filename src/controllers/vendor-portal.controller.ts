@@ -3767,16 +3767,29 @@ export const createVendorEmployee = async (req: Request, res: Response): Promise
     }
 
     const cleanEmail = email.toLowerCase().trim();
+    const phoneNorm = normalizeIndianMobile(String(phone || '').trim());
+    // Customer-app login stores / matches the 10-digit local mobile (not 91…).
+    const cleanPhone =
+      phoneNorm.valid && phoneNorm.clean10Digit
+        ? phoneNorm.clean10Digit
+        : String(phone || '').replace(/\D/g, '').slice(-10) || String(phone || '').trim();
+
+    const phoneOr: Array<{ phone: string }> = [{ phone: cleanPhone }];
+    if (cleanPhone.length === 10) {
+      phoneOr.push({ phone: `91${cleanPhone}` }, { phone: `+91${cleanPhone}` });
+    }
+
     const existingUser = await prisma.user.findFirst({
       where: {
-        OR: [{ email: cleanEmail }, { phone }],
+        OR: [{ email: cleanEmail }, ...phoneOr],
+      },
+      include: {
+        employeeProfile: true,
+        vendorProfile: true,
+        managerProfile: true,
+        customerProfile: true,
       },
     });
-
-    if (existingUser) {
-      sendError(res, 'BAD_REQUEST', 'A user with this email or phone already exists', 400);
-      return;
-    }
 
     const assignedPassword = password || `Expert@${Math.floor(1000 + Math.random() * 9000)}`;
     const passwordHash = await hashPassword(assignedPassword);
@@ -3784,12 +3797,141 @@ export const createVendorEmployee = async (req: Request, res: Response): Promise
       ('companyName' in vendorProfile && vendorProfile.companyName) || 'ServFex Hub';
     const hubLocation = ('location' in vendorProfile && vendorProfile.location) || '';
 
+    const sendWelcome = (toEmail: string, toName: string, toPhone: string) => {
+      sendExpertWelcomeEmail({
+        toEmail,
+        name: toName,
+        providerName: hubCompanyName,
+        providerCompany: hubCompanyName,
+        location: hubLocation,
+        specialization,
+        phone: toPhone,
+        password: assignedPassword,
+      }).catch((emailErr) => {
+        console.warn('[Expert] Notice sending expert welcome email:', emailErr?.message || emailErr);
+      });
+    };
+
+    // Convert an existing CUSTOMER (same phone/email) into a Working Professional.
+    // Keeps CustomerProfile so they can still use the customer app (dual identity).
+    if (existingUser) {
+      if (existingUser.employeeProfile) {
+        sendError(
+          res,
+          'USER_EXISTS',
+          existingUser.employeeProfile.vendorId === actor.vendorId
+            ? 'This person is already onboarded as a professional on your hub'
+            : 'This email or phone is already registered as a professional on another hub',
+          409,
+        );
+        return;
+      }
+
+      if (
+        existingUser.vendorProfile ||
+        existingUser.managerProfile ||
+        existingUser.role === 'VENDOR' ||
+        existingUser.role === 'OPERATIONS_MANAGER' ||
+        existingUser.role === 'SUPER_ADMIN'
+      ) {
+        sendError(
+          res,
+          'USER_EXISTS',
+          'This email or phone belongs to a partner or manager account and cannot be onboarded as a professional',
+          409,
+        );
+        return;
+      }
+
+      if (existingUser.role !== 'CUSTOMER' && existingUser.role !== 'EMPLOYEE') {
+        sendError(res, 'USER_EXISTS', 'A user with this email or phone already exists', 409);
+        return;
+      }
+
+      const isPlaceholderEmail =
+        !existingUser.email ||
+        existingUser.email.endsWith('@hub.servfex.local') ||
+        existingUser.email.endsWith('@phone.servfex.com') ||
+        existingUser.email.includes('@servfex.phone');
+
+      if (!isPlaceholderEmail && existingUser.email !== cleanEmail) {
+        sendError(
+          res,
+          'USER_EXISTS',
+          `This phone is already registered to customer account ${existingUser.email}. Use that email to onboard, or contact support.`,
+          409,
+        );
+        return;
+      }
+
+      if (existingUser.email !== cleanEmail) {
+        const emailTaken = await prisma.user.findFirst({
+          where: { email: cleanEmail, id: { not: existingUser.id } },
+        });
+        if (emailTaken) {
+          sendError(res, 'USER_EXISTS', 'This email is already used by another account', 409);
+          return;
+        }
+      }
+
+      const phoneTaken = await prisma.user.findFirst({
+        where: {
+          id: { not: existingUser.id },
+          OR: phoneOr,
+        },
+      });
+      if (phoneTaken) {
+        sendError(res, 'USER_EXISTS', 'This phone is already used by another account', 409);
+        return;
+      }
+
+      const nextEmail = isPlaceholderEmail || existingUser.email === cleanEmail ? cleanEmail : existingUser.email;
+
+      const employee = await prisma.$transaction(async (tx) => {
+        await tx.user.update({
+          where: { id: existingUser.id },
+          data: {
+            name: name || existingUser.name,
+            email: nextEmail,
+            phone: cleanPhone,
+            passwordHash,
+            role: 'EMPLOYEE',
+            status: 'ACTIVE',
+            isVerified: true,
+            deletedAt: null,
+          },
+        });
+
+        await tx.employeeProfile.create({
+          data: {
+            userId: existingUser.id,
+            vendorId: actor.vendorId!,
+            specialization,
+            expertKind: resolvedExpertKind,
+            rating: 5.0,
+            completedJobs: 0,
+            phone: cleanPhone,
+            isAvailable: true,
+          },
+        });
+
+        return tx.user.findUniqueOrThrow({
+          where: { id: existingUser.id },
+          include: { employeeProfile: true },
+        });
+      });
+
+      sendWelcome(nextEmail, name || existingUser.name, cleanPhone);
+      sendSuccess(res, { employee, convertedFromCustomer: true }, 201);
+      return;
+    }
+
     const employee = await prisma.$transaction(async (tx) => {
       const user = await tx.user.create({
         data: {
           name,
           email: cleanEmail,
-          phone,
+          phone: cleanPhone,
           passwordHash,
           role: 'EMPLOYEE',
           status: 'ACTIVE',
@@ -3801,7 +3943,7 @@ export const createVendorEmployee = async (req: Request, res: Response): Promise
               expertKind: resolvedExpertKind,
               rating: 5.0,
               completedJobs: 0,
-              phone,
+              phone: cleanPhone,
               isAvailable: true,
             },
           },
@@ -3814,18 +3956,7 @@ export const createVendorEmployee = async (req: Request, res: Response): Promise
     });
 
     // Send ServFex Expert Welcome Email with Provider details & credentials
-    sendExpertWelcomeEmail({
-      toEmail: cleanEmail,
-      name,
-      providerName: hubCompanyName,
-      providerCompany: hubCompanyName,
-      location: hubLocation,
-      specialization,
-      phone,
-      password: assignedPassword,
-    }).catch((emailErr) => {
-      console.warn('[Expert] Notice sending expert welcome email:', emailErr?.message || emailErr);
-    });
+    sendWelcome(cleanEmail, name, cleanPhone);
 
     sendSuccess(res, { employee }, 201);
   } catch (err: any) {
