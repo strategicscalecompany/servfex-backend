@@ -6,7 +6,6 @@ import {
   DAY_START_HOUR,
   EXPRESS_LOOKAHEAD_HOURS,
   SHIFT_HOURS,
-  SLOT_GAP_MINUTES,
   SLOT_STEP_MINUTES,
   TRAVEL_BUFFER_MINUTES,
   atLocalTime,
@@ -259,8 +258,6 @@ export async function generateAvailableSlots(params: {
 
   // Compare against India calendar day — not the EC2/UTC machine clock's local date.
   const isToday = ymdInBookingTz(now) === params.dateYmd;
-  // Earliest bookable start: now + lead time (never offer a slot that already started).
-  const earliestStartMs = now.getTime() + SLOT_GAP_MINUTES * 60 * 1000;
 
   // Capacity = hub pros assigned to the catalog (not check-in / not user.status gated).
   // BOM unavailable (isAvailable/acceptingRequests false) drops a pro until restore or check-in.
@@ -331,13 +328,15 @@ export async function generateAvailableSlots(params: {
   const slots: SlotCandidate[] = [];
   // Fixed 15-minute start grid (09:00, 09:15, 09:30, …), not duration-spaced packing.
   const stepMs = SLOT_STEP_MINUTES * 60 * 1000;
-  const alignMs = stepMs;
   // Last start that still finishes by 18:00.
   const lastStartMs = finishBy.getTime() - durationMs;
   let loopStartMs = dayStart.getTime();
   if (isToday) {
-    const snapped = Math.ceil(earliestStartMs / alignMs) * alignMs;
-    loopStartMs = Math.max(dayStart.getTime(), snapped);
+    // Next 15-minute clock start after now.
+    // 1:00 or 1:01 → 1:15. Exactly 1:15 → 1:30 (that start has already begun).
+    let next = Math.ceil(now.getTime() / stepMs) * stepMs;
+    if (next <= now.getTime()) next += stepMs;
+    loopStartMs = Math.max(dayStart.getTime(), next);
   }
   const lastStartCapMs = Math.min(lastStartMs, dayEnd.getTime());
 
@@ -345,9 +344,7 @@ export async function generateAvailableSlots(params: {
     const startAt = new Date(t);
     const endAt = new Date(t + durationMs);
     if (endAt.getTime() > finishBy.getTime()) continue;
-    if (isToday && (startAt.getTime() < earliestStartMs || endAt.getTime() <= now.getTime())) {
-      continue;
-    }
+    if (isToday && startAt.getTime() <= now.getTime()) continue;
     const freeCount = countFreeForWindow(startAt, endAt);
     if (freeCount >= required) {
       slots.push({
