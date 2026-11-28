@@ -192,6 +192,8 @@ export const createHubBookingSchema = z
     customerEmail: z.union([z.string().email(), z.literal('')]).optional(),
     serviceId: z.union([z.string().uuid(), z.literal('')]).optional(),
     serviceName: z.string().min(2).optional(),
+    /** Package chosen from this hub's enabled catalog. */
+    packageId: z.union([z.string().uuid(), z.literal('')]).optional(),
     scheduledDate: z.string().min(1).optional(),
     scheduledTimeSlot: z.string().min(1).optional(),
     /** Existing saved address from desk lookup — preferred over creating a duplicate. */
@@ -4234,6 +4236,7 @@ export const createHubBooking = async (req: Request, res: Response): Promise<voi
       customerEmail,
       serviceId,
       serviceName,
+      packageId,
       scheduledDate,
       scheduledTimeSlot,
       addressId: requestedAddressId,
@@ -4301,6 +4304,37 @@ export const createHubBooking = async (req: Request, res: Response): Promise<voi
       return;
     }
     const { service, price: hubSellPrice } = assigned;
+
+    let bookedPackageId: string | null = null;
+    let bookedPrice = hubSellPrice;
+    const requestedPackageId = String(packageId || '').trim();
+    if (requestedPackageId) {
+      const pkg = await prisma.servicePackage.findFirst({
+        where: {
+          id: requestedPackageId,
+          serviceId: service.id,
+          isActive: true,
+          hubPackageConfigs: { some: { vendorId: targetVendorId, isActive: true } },
+        },
+        select: {
+          id: true,
+          discountedPrice: true,
+          originalPrice: true,
+          price: true,
+        },
+      });
+      if (!pkg) {
+        sendError(
+          res,
+          'SERVICE_NOT_ASSIGNED',
+          'That package is not enabled for this hub',
+          400
+        );
+        return;
+      }
+      bookedPackageId = pkg.id;
+      bookedPrice = toMoney(pkg.discountedPrice || pkg.price || pkg.originalPrice || hubSellPrice);
+    }
 
     // Desk bookings (Sales Manager / Hub OM) go to the hub Provider first.
     // The Provider assigns a Working Professional and sets the expert payout.
@@ -4512,14 +4546,15 @@ export const createHubBooking = async (req: Request, res: Response): Promise<voi
         bookingNumber,
         customerId: customerUser.customerProfile!.id,
         serviceId: service.id,
+        packageId: bookedPackageId,
         addressId: address.id,
         vendorId: targetVendorId,
         scheduledDate: slotDate,
         scheduledTimeSlot: slotTime,
         status: 'PENDING',
-        basePrice: hubSellPrice,
+        basePrice: bookedPrice,
         taxes: toMoney(0),
-        totalAmount: hubSellPrice,
+        totalAmount: bookedPrice,
         notes: notes || null,
         bookingSource,
         assignmentStrategy: 'DIRECT_EXPERT',
