@@ -934,11 +934,13 @@ export const vendorListHubPackages = async (req: Request, res: Response): Promis
       const maxCrew = maxCrewForAssignedCount(employeeCount);
       const rawRequired = cfgMap.get(pkg.id)?.requiredProfessionals ?? 1;
       const enabled = cfgMap.get(pkg.id)?.isActive === true;
+      // Prefer admin subcategory label so Assign packages matches Super Admin.
+      const adminLabel = service.subCategory?.name || service.name;
       return {
         packageId: pkg.id,
         packageName: pkg.name || pkg.title || 'Package',
         serviceId: service.id,
-        serviceName: service.name,
+        serviceName: adminLabel,
         vendorServiceId: vs?.id || '',
         categoryId: service.categoryId,
         categoryName: service.category?.name || null,

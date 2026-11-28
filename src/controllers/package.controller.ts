@@ -525,6 +525,15 @@ export const createSubCategoryPackage = async (req: Request, res: Response, next
           isActive: true,
         },
       });
+    } else if (service.name !== subCategory.name) {
+      // Admin subcategory rename may leave a stale Service.name — heal on write.
+      service = await prisma.service.update({
+        where: { id: service.id },
+        data: {
+          name: subCategory.name,
+          description: `Services under ${subCategory.name}`,
+        },
+      });
     }
 
     // Assign serviceId to req.params and delegate

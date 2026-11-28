@@ -4,6 +4,7 @@ import { prisma } from '../config/prisma';
 import { sendError, sendSuccess } from '../utils/response';
 import { logAuditEvent } from '../utils/audit';
 import { uploadToCloudinary } from '../utils/cloudinary';
+import { invalidateCatalogCache } from './catalog.controller';
 
 export const createSubCategorySchema = z.object({
   body: z.object({
@@ -224,11 +225,14 @@ export const updateSubCategory = async (req: Request, res: Response, next: NextF
       }
     }
 
+    const nextName = name !== undefined ? name.trim() : undefined;
+    const renamed = nextName !== undefined && nextName !== existing.name;
+
     const updated = await prisma.$transaction(async (tx) => {
       const sc = await tx.serviceSubCategory.update({
         where: { id },
         data: {
-          ...(name !== undefined ? { name: name.trim() } : {}),
+          ...(nextName !== undefined ? { name: nextName } : {}),
           ...(finalIconUrl !== undefined ? { iconUrl: finalIconUrl } : {}),
           ...(uploadedBanners !== undefined ? { bannerImages: uploadedBanners } : {}),
           ...(uploadedBannerVideo !== undefined ? { bannerVideo: uploadedBannerVideo } : {}),
@@ -236,6 +240,18 @@ export const updateSubCategory = async (req: Request, res: Response, next: NextF
           ...(isActive !== undefined ? { isActive } : {}),
         },
       });
+
+      // Keep backing Service.name in sync with the admin subcategory label.
+      // Assign packages / hub APIs expose serviceName from Service, not SubCategory.
+      if (renamed && nextName) {
+        await tx.service.updateMany({
+          where: { subCategoryId: id },
+          data: {
+            name: nextName,
+            description: `Services under ${nextName}`,
+          },
+        });
+      }
 
       await logAuditEvent({
         superAdminId: req.user!.userId,
@@ -252,6 +268,10 @@ export const updateSubCategory = async (req: Request, res: Response, next: NextF
 
       return sc;
     });
+
+    if (renamed) {
+      invalidateCatalogCache();
+    }
 
     sendSuccess(res, updated);
   } catch (error) {
