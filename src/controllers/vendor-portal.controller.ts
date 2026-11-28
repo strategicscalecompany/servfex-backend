@@ -196,6 +196,12 @@ export const createHubBookingSchema = z
     packageId: z.union([z.string().uuid(), z.literal('')]).optional(),
     scheduledDate: z.string().min(1).optional(),
     scheduledTimeSlot: z.string().min(1).optional(),
+    scheduledStartAt: z.string().optional(),
+    scheduledEndAt: z.string().optional(),
+    slotType: z.enum(['NORMAL', 'EXPRESS']).optional(),
+    /** Same id on every package in one desk checkout so they group as one visit chain. */
+    cartGroupId: z.string().uuid().optional(),
+    cartGroupIndex: z.number().int().min(0).optional(),
     /** Existing saved address from desk lookup — preferred over creating a duplicate. */
     addressId: z.union([z.string().uuid(), z.literal('')]).optional(),
     addressLine1: z.string().optional(),
@@ -1944,6 +1950,106 @@ export const searchDeskServices = async (req: Request, res: Response): Promise<v
       });
 
     sendSuccess(res, { services });
+  } catch (err: any) {
+    sendError(res, 'INTERNAL_SERVER_ERROR', err.message, 500);
+  }
+};
+
+/** Free slots for one hub-enabled package before a desk booking exists. */
+export const getDeskPackageSlots = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const actor = await resolvePortalActor(req.user!.userId);
+    if (!actor.user || (!actor.isManager && !actor.isSalesManager && !actor.isVendor)) {
+      sendError(res, 'FORBIDDEN', 'Only a hub manager or sales manager can load desk slots', 403);
+      return;
+    }
+
+    const packageId = String(req.query.packageId || '').trim();
+    const date = String(req.query.date || '').trim();
+    if (!packageId) {
+      sendError(res, 'BAD_REQUEST', 'packageId is required', 400);
+      return;
+    }
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+      sendError(res, 'BAD_REQUEST', 'date must be YYYY-MM-DD', 400);
+      return;
+    }
+
+    const hubs = await assignedHubsForActor(actor);
+    const requestedVendorId = String(req.query.vendorId || '').trim();
+    let vendorId = actor.vendorId as string | undefined;
+    if (actor.isManager) {
+      if (requestedVendorId) {
+        if (!hubs.some((hub) => hub.id === requestedVendorId)) {
+          sendError(res, 'FORBIDDEN', 'You can only load slots for a hub you are assigned to', 403);
+          return;
+        }
+        vendorId = requestedVendorId;
+      } else {
+        vendorId = hubs[0]?.id;
+      }
+    }
+    if (!vendorId) {
+      sendError(res, 'HUB_NOT_ASSIGNED', 'You are not assigned to a fulfillment hub', 403);
+      return;
+    }
+
+    const pkg = await prisma.servicePackage.findFirst({
+      where: {
+        id: packageId,
+        isActive: true,
+        hubPackageConfigs: { some: { vendorId, isActive: true } },
+        service: {
+          isActive: true,
+          OR: [{ deletedAt: null }, { deletedAt: { isSet: false } }],
+        },
+      },
+      select: {
+        id: true,
+        durationMinutes: true,
+        duration: true,
+        service: {
+          select: {
+            categoryId: true,
+            subCategoryId: true,
+            durationText: true,
+          },
+        },
+      },
+    });
+    if (!pkg?.service?.categoryId) {
+      sendError(res, 'SERVICE_NOT_ASSIGNED', 'That package is not enabled for this hub', 400);
+      return;
+    }
+
+    const durationMinutes = resolveBookingDurationMinutes({
+      packageDurationMinutes: pkg.durationMinutes,
+      packageDurationText: pkg.duration,
+      serviceDurationText: pkg.service.durationText,
+    });
+    const slots = await generateAvailableSlots({
+      vendorId,
+      categoryId: pkg.service.categoryId,
+      subCategoryId: pkg.service.subCategoryId,
+      packageId: pkg.id,
+      durationMinutes,
+      dateYmd: date,
+    });
+
+    sendSuccess(res, {
+      slots: slots.map((s) => ({
+        scheduledDate: s.scheduledDate,
+        scheduledStartAt: s.startAt.toISOString(),
+        scheduledEndAt: s.endAt.toISOString(),
+        scheduledTimeSlot: s.label,
+        slotType: s.slotType,
+        requiredProfessionals: s.requiredProfessionals,
+        availablePros: s.availablePros,
+      })),
+      vendorId,
+      packageId: pkg.id,
+      durationMinutes,
+    });
   } catch (err: any) {
     sendError(res, 'INTERNAL_SERVER_ERROR', err.message, 500);
   }
@@ -4239,6 +4345,11 @@ export const createHubBooking = async (req: Request, res: Response): Promise<voi
       packageId,
       scheduledDate,
       scheduledTimeSlot,
+      scheduledStartAt,
+      scheduledEndAt,
+      slotType,
+      cartGroupId,
+      cartGroupIndex,
       addressId: requestedAddressId,
       addressLine1,
       city,
@@ -4541,6 +4652,17 @@ export const createHubBooking = async (req: Request, res: Response): Promise<voi
 
     const bookingNumber = `SFX-${Date.now().toString().slice(-6)}-${Math.floor(100 + Math.random() * 900)}`;
 
+    let timedStart: Date | null = null;
+    let timedEnd: Date | null = null;
+    if (scheduledStartAt && scheduledEndAt) {
+      timedStart = new Date(String(scheduledStartAt));
+      timedEnd = new Date(String(scheduledEndAt));
+      if (Number.isNaN(timedStart.getTime()) || Number.isNaN(timedEnd.getTime()) || !(timedEnd > timedStart)) {
+        sendError(res, 'BAD_REQUEST', 'Selected slot window is invalid', 400);
+        return;
+      }
+    }
+
     const booking = await prisma.booking.create({
       data: {
         bookingNumber,
@@ -4551,6 +4673,11 @@ export const createHubBooking = async (req: Request, res: Response): Promise<voi
         vendorId: targetVendorId,
         scheduledDate: slotDate,
         scheduledTimeSlot: slotTime,
+        scheduledStartAt: timedStart,
+        scheduledEndAt: timedEnd,
+        slotType: slotType === 'EXPRESS' ? 'EXPRESS' : 'NORMAL',
+        ...(cartGroupId ? { cartGroupId: String(cartGroupId) } : {}),
+        ...(typeof cartGroupIndex === 'number' ? { cartGroupIndex } : {}),
         status: 'PENDING',
         basePrice: bookedPrice,
         taxes: toMoney(0),

@@ -27,6 +27,7 @@ import {
   getManagerHubBoard,
   getManagerChatInbox,
   searchDeskServices,
+  getDeskPackageSlots,
   completeOrder,
   uploadOrderBeforePhotos,
   uploadOrderCompletionPhotos,
@@ -154,6 +155,7 @@ router.get('/workflow-config', getVendorWorkflowConfig);
 router.get('/desk/context', getDeskContext);
 router.get('/desk/customer-lookup', lookupDeskCustomer);
 router.get('/desk/services', searchDeskServices);
+router.get('/desk/package-slots', getDeskPackageSlots);
 router.get('/manager/dashboard', getManagerDashboard);
 router.get('/manager/hub-board', getManagerHubBoard);
 router.get('/manager/chat-inbox', getManagerChatInbox);
