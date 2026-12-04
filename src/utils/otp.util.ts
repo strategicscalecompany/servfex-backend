@@ -66,13 +66,30 @@ export function generateNumericOtp(): string {
 }
 
 /**
+ * Deterministic 6-digit OTP for one destination (mobile/email key) and one challenge window.
+ * Same destination + same window seed always yields the same code, so a resend within the
+ * valid window re-sends the identical OTP. Different destinations yield unrelated codes.
+ * Keyed with JWT_SECRET, so it cannot be predicted without the server secret.
+ */
+export function deriveStableOtp(destinationKey: string, windowSeedMs: number): string {
+  const digest = crypto
+    .createHmac('sha256', env.JWT_SECRET)
+    .update(`servfex-otp|${destinationKey}|${windowSeedMs}`)
+    .digest();
+  return (digest.readUInt32BE(0) % 900000 + 100000).toString();
+}
+
+/**
  * Creates a keyed HMAC-SHA256 hash of the OTP using JWT_SECRET.
  * Ensures the plaintext OTP is never stored in the database.
+ * When destinationKey is given, the hash is bound to that destination so an OTP issued
+ * for one number can never verify for another number.
  */
-export function hashOtp(otp: string): string {
+export function hashOtp(otp: string, destinationKey?: string): string {
+  const material = destinationKey ? `${destinationKey}|${otp.trim()}` : otp.trim();
   return crypto
     .createHmac('sha256', env.JWT_SECRET)
-    .update(otp.trim())
+    .update(material)
     .digest('hex');
 }
 
@@ -80,9 +97,9 @@ export function hashOtp(otp: string): string {
  * Compares a submitted OTP against the stored HMAC hash using timingSafeEqual
  * to prevent timing side-channel attacks.
  */
-export function compareOtp(submittedOtp: string, storedHash: string): boolean {
+export function compareOtp(submittedOtp: string, storedHash: string, destinationKey?: string): boolean {
   try {
-    const computedHash = hashOtp(submittedOtp);
+    const computedHash = hashOtp(submittedOtp, destinationKey);
     const bufA = Buffer.from(computedHash, 'hex');
     const bufB = Buffer.from(storedHash, 'hex');
 

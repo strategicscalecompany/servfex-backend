@@ -11,7 +11,7 @@ import {
   verifyOnboardingToken,
   OnboardingTokenPayload,
 } from '../utils/token';
-import { normalizeIndianMobile, generateNumericOtp, hashOtp, compareOtp } from '../utils/otp.util';
+import { normalizeIndianMobile, deriveStableOtp, hashOtp, compareOtp } from '../utils/otp.util';
 
 const PHONE_PLACEHOLDER_DOMAIN = '@phone.servfex.com';
 const EMAIL_CHALLENGE_PREFIX = 'email:';
@@ -408,7 +408,8 @@ async function consumeOtpChallenge(
     };
   }
 
-  const isMatch = compareOtp(cleanOtp, challenge.otpHash);
+  // Hash is bound to the destination: a code issued for another number can never match here.
+  const isMatch = compareOtp(cleanOtp, challenge.otpHash, destinationKey);
   if (!isMatch) {
     const updated = await prisma.otpChallenge.update({
       where: { id: challenge.id },
@@ -467,16 +468,36 @@ async function createHashedChallenge(destinationKey: string, reqMeta: { ip?: str
     };
   }
 
-  const otp = generateNumericOtp();
-  const otpHash = hashOtp(otp);
+  const expiresAt = new Date(now + env.OTP_EXPIRY_MINUTES * 60 * 1000);
+  const resendUnlockAt = new Date(now + env.OTP_RESEND_COOLDOWN_SECONDS * 1000);
+
+  // Resend inside the active window: re-send the SAME OTP (derived from this challenge's start
+  // time) instead of minting a new one. Attempts are kept so resend cannot reset brute-force limits.
+  if (
+    latestChallenge &&
+    now <= latestChallenge.expiresAt.getTime() &&
+    latestChallenge.attempts < latestChallenge.maxAttempts
+  ) {
+    const stableOtp = deriveStableOtp(destinationKey, latestChallenge.createdAt.getTime());
+    // Only reuse when the stored hash proves this is the same code (skips legacy/random challenges).
+    if (compareOtp(stableOtp, latestChallenge.otpHash, destinationKey)) {
+      const challenge = await prisma.otpChallenge.update({
+        where: { id: latestChallenge.id },
+        data: { expiresAt, resendUnlockAt },
+      });
+      return { blocked: false as const, otp: stableOtp, challenge, reused: true as const };
+    }
+  }
+
+  // New window: derive the code from this destination + start time and bind the hash to it.
+  const createdAt = new Date(now);
+  const otp = deriveStableOtp(destinationKey, createdAt.getTime());
+  const otpHash = hashOtp(otp, destinationKey);
 
   await prisma.otpChallenge.updateMany({
     where: { mobile: destinationKey, isConsumed: false },
     data: { isConsumed: true },
   });
-
-  const expiresAt = new Date(now + env.OTP_EXPIRY_MINUTES * 60 * 1000);
-  const resendUnlockAt = new Date(now + env.OTP_RESEND_COOLDOWN_SECONDS * 1000);
 
   const challenge = await prisma.otpChallenge.create({
     data: {
@@ -487,12 +508,13 @@ async function createHashedChallenge(destinationKey: string, reqMeta: { ip?: str
       isConsumed: false,
       expiresAt,
       resendUnlockAt,
+      createdAt,
       ipAddress: reqMeta.ip || null,
       userAgent: reqMeta.userAgent || null,
     },
   });
 
-  return { blocked: false as const, otp, challenge };
+  return { blocked: false as const, otp, challenge, reused: false as const };
 }
 
 export async function sendCustomerEmailOtp(
@@ -513,10 +535,13 @@ export async function sendCustomerEmailOtp(
   try {
     await sendOtpEmail(cleanEmail, issued.otp);
   } catch (err: any) {
-    await prisma.otpChallenge.update({
-      where: { id: issued.challenge.id },
-      data: { isConsumed: true },
-    });
+    // A reused code may already be in the user's inbox — only burn brand-new challenges.
+    if (!issued.reused) {
+      await prisma.otpChallenge.update({
+        where: { id: issued.challenge.id },
+        data: { isConsumed: true },
+      });
+    }
     logger.error({ err: err?.message, email: cleanEmail }, 'Email OTP delivery failed');
     return {
       success: false,
@@ -561,10 +586,13 @@ export async function sendCustomerMobileOtp(
   try {
     await sendOtpSms(mobileVal.normalized, issued.otp);
   } catch (smsError: any) {
-    await prisma.otpChallenge.update({
-      where: { id: issued.challenge.id },
-      data: { isConsumed: true },
-    });
+    // A reused code may already be on the user's phone — only burn brand-new challenges.
+    if (!issued.reused) {
+      await prisma.otpChallenge.update({
+        where: { id: issued.challenge.id },
+        data: { isConsumed: true },
+      });
+    }
     logger.error(
       { err: smsError.message, mobileMasked: maskMobile(mobileVal.normalized) },
       'MSG91 SMS delivery failed'
