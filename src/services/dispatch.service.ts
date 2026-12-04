@@ -1290,19 +1290,8 @@ export async function rejectAssignment(userId: string, bookingId: string, reason
 // Expert travel status (ON_THE_WAY / ARRIVED)
 // ---------------------------------------------------------------------------
 
-const ARRIVE_GEOFENCE_METERS = 50;
-
-/** Precise meters for doorstep geofence (do not use rounded haversineKm). */
-function distanceMetersPrecise(lat1: number, lon1: number, lat2: number, lon2: number): number {
-  const R = 6371000;
-  const toRad = (d: number) => (d * Math.PI) / 180;
-  const dLat = toRad(lat2 - lat1);
-  const dLon = toRad(lon2 - lon1);
-  const a =
-    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
-  return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-}
+// No arrival radius: the expert may mark ARRIVED from anywhere.
+// The customer start PIN is then requested to confirm on-site service.
 
 /** ASSIGNED|ACCEPTED -> ON_THE_WAY -> ARRIVED, only by the assigned expert. Repeats are idempotent. */
 export async function advanceTravelStatus(
@@ -1352,48 +1341,10 @@ export async function advanceTravelStatus(
       );
     }
 
-    // Rapido-style: ARRIVED only when professional GPS is near customer doorstep.
-    // Never skip the geofence when doorstep coords are missing — that used to unlock Arrived from anywhere.
-    if (target === 'ARRIVED') {
-      const serviceLat = booking.serviceLatitude ?? booking.address?.latitude ?? null;
-      const serviceLng = booking.serviceLongitude ?? booking.address?.longitude ?? null;
-      const lat = coords?.latitude;
-      const lng = coords?.longitude;
-      const hasDoorstep =
-        typeof serviceLat === 'number' &&
-        typeof serviceLng === 'number' &&
-        Number.isFinite(serviceLat) &&
-        Number.isFinite(serviceLng) &&
-        !(serviceLat === 0 && serviceLng === 0);
-
-      if (!hasDoorstep) {
-        throw new DispatchError(
-          'CUSTOMER_LOCATION_MISSING',
-          'This booking has no customer doorstep GPS. Ask the hub to update the service address pin before marking arrived.',
-          400
-        );
-      }
-      if (
-        typeof lat !== 'number' ||
-        typeof lng !== 'number' ||
-        !Number.isFinite(lat) ||
-        !Number.isFinite(lng)
-      ) {
-        throw new DispatchError(
-          'LOCATION_REQUIRED',
-          'Enable GPS and move to the customer location before marking arrived',
-          400
-        );
-      }
-      const distanceM = distanceMetersPrecise(lat, lng, serviceLat as number, serviceLng as number);
-      if (distanceM > ARRIVE_GEOFENCE_METERS) {
-        throw new DispatchError(
-          'TOO_FAR_FROM_CUSTOMER',
-          `You must be within ${ARRIVE_GEOFENCE_METERS} m of the customer to mark arrived. You are about ${Math.round(distanceM)} m away.`,
-          409
-        );
-      }
-    }
+    // No arrival radius: expert can mark ARRIVED from anywhere.
+    // coords (if sent) are accepted for tracking but never gate this transition.
+    // After ARRIVED the expert is prompted for the customer's 4-digit start PIN.
+    void coords;
 
     const startingFromAssigned = target === 'ON_THE_WAY' && booking.status === 'ASSIGNED';
     await tx.booking.update({
