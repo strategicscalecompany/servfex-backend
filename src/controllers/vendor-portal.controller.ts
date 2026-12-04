@@ -5175,6 +5175,9 @@ export const getHubOrderAvailableSlots = async (req: Request, res: Response): Pr
       })),
       vendorId: booking.vendorId,
       durationMinutes,
+      /** Same admin package label the customer slot picker shows (e.g. "2 hrs"). */
+      durationLabel:
+        (booking.package?.duration || booking.service.durationText || '').trim() || null,
       bookingId: booking.id,
     });
   } catch (err: any) {
