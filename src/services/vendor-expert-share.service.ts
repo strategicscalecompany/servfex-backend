@@ -140,6 +140,8 @@ export async function getExpertShareTree(vendorId: string) {
             id: true,
             name: true,
             title: true,
+            parentPackageId: true,
+            parentPackage: { select: { name: true, title: true } },
             discountedPrice: true,
             originalPrice: true,
             price: true,
@@ -176,6 +178,8 @@ export async function getExpertShareTree(vendorId: string) {
                 id: true,
                 name: true,
                 title: true,
+                parentPackageId: true,
+                parentPackage: { select: { name: true, title: true } },
                 discountedPrice: true,
                 originalPrice: true,
                 price: true,
@@ -288,13 +292,31 @@ export async function getExpertShareTree(vendorId: string) {
     title?: string | null;
   }) => toMoney(p.discountedPrice || p.originalPrice || p.price || 0);
 
-  const packageName = (p: { name?: string | null; title?: string | null }) =>
-    (p.name || p.title || 'Package').trim();
+  const packageName = (p: {
+    name?: string | null;
+    title?: string | null;
+    parentPackage?: { name?: string | null; title?: string | null } | null;
+  }) => {
+    const base = (p.name || p.title || 'Package').trim();
+    return p.parentPackage ? `${(p.parentPackage.name || p.parentPackage.title || 'Package').trim()} · ${base}` : base;
+  };
+
+  // Packages that hold sub-packages are non-bookable groups: shares are set on the sub-packages.
+  const groupPackageIds = new Set<string>();
+  for (const row of hubConfigs) {
+    if (row.package?.parentPackageId) groupPackageIds.add(row.package.parentPackageId);
+  }
+  for (const vs of vendorServices) {
+    for (const p of vs.service?.packages ?? []) {
+      if (p.parentPackageId) groupPackageIds.add(p.parentPackageId);
+    }
+  }
 
   for (const row of hubConfigs) {
     const pkg = row.package;
     const svc = pkg?.service;
     if (!pkg || !svc?.category) continue;
+    if (groupPackageIds.has(pkg.id)) continue;
     const cat = ensureCategory(svc.category.id, svc.category.name);
     addPackage(cat, svc.subCategory?.id ?? null, svc.subCategory?.name ?? null, {
       id: pkg.id,
@@ -308,6 +330,7 @@ export async function getExpertShareTree(vendorId: string) {
     if (!svc?.category) continue;
     const cat = ensureCategory(svc.category.id, svc.category.name);
     for (const pkg of svc.packages) {
+      if (groupPackageIds.has(pkg.id)) continue;
       addPackage(cat, svc.subCategory?.id ?? null, svc.subCategory?.name ?? null, {
         id: pkg.id,
         name: packageName(pkg),

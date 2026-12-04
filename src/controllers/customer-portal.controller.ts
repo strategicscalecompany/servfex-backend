@@ -805,11 +805,24 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
 
     const assignedVendorId = matchedVendor ? matchedVendor.id : null;
 
+    // A package that has sub-packages is a non-bookable group — only its sub-packages can be booked.
+    const groupPackageIds = new Set(
+      service.packages.map((pkg) => pkg.parentPackageId).filter((id): id is string => !!id)
+    );
     let selectedPackage = packageId
       ? service.packages.find((pkg) => pkg.id === packageId)
       : undefined;
-    if (!selectedPackage && service.packages.length > 0) {
-      selectedPackage = service.packages[0];
+    if (selectedPackage && groupPackageIds.has(selectedPackage.id)) {
+      sendError(
+        res,
+        'SUB_PACKAGE_REQUIRED',
+        'Please choose one of the options (sub-packages) for this service before booking.',
+        400
+      );
+      return;
+    }
+    if (!selectedPackage) {
+      selectedPackage = service.packages.find((pkg) => !groupPackageIds.has(pkg.id));
     }
 
     // Hub-radius package gate: BOM must explicitly enable the package for this hub.

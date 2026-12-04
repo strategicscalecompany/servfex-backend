@@ -160,6 +160,8 @@ export async function listHubCatalogTree(vendorId: string) {
                 id: true,
                 name: true,
                 title: true,
+                parentPackageId: true,
+                parentPackage: { select: { name: true, title: true } },
                 displayOrder: true,
                 discountedPrice: true,
                 originalPrice: true,
@@ -233,13 +235,20 @@ export async function listHubCatalogTree(vendorId: string) {
     if (!svc?.category) continue;
 
     // Services page only shows packages BOM has toggled on for this hub.
+    // Group parents (packages holding sub-packages) are not bookable — only sub-packages are listed.
+    const groupPackageIds = new Set(
+      (svc.packages || []).map((p) => p.parentPackageId).filter((id): id is string => !!id)
+    );
     const packages: PackageNode[] = (svc.packages || [])
-      .filter((pkg) => enabledPackageIds.has(pkg.id))
+      .filter((pkg) => enabledPackageIds.has(pkg.id) && !groupPackageIds.has(pkg.id))
       .map((pkg) => {
         const price = pkg.discountedPrice || pkg.originalPrice || null;
+        const baseName = pkg.name || pkg.title || 'Package';
         return {
           id: pkg.id,
-          name: pkg.name || pkg.title || 'Package',
+          name: pkg.parentPackage
+            ? `${pkg.parentPackage.name || pkg.parentPackage.title || 'Package'} · ${baseName}`
+            : baseName,
           serviceId: svc.id,
           serviceName: svc.name,
           discountedPrice: pkg.discountedPrice ?? null,
@@ -854,7 +863,7 @@ export const vendorListHubPackages = async (req: Request, res: Response): Promis
   try {
     const vendorId = (req as any).hubVendorId as string;
     // Full Super Admin catalog — BOM alone decides which packages this hub offers.
-    const [catalogPackages, vendorServices, configs, employees] = await Promise.all([
+    const [allCatalogPackages, vendorServices, configs, employees] = await Promise.all([
       prisma.servicePackage.findMany({
         where: {
           isActive: true,
@@ -867,6 +876,8 @@ export const vendorListHubPackages = async (req: Request, res: Response): Promis
           id: true,
           name: true,
           title: true,
+          parentPackageId: true,
+          parentPackage: { select: { name: true, title: true } },
           durationMinutes: true,
           duration: true,
           discountedPrice: true,
@@ -903,6 +914,12 @@ export const vendorListHubPackages = async (req: Request, res: Response): Promis
       }),
     ]);
 
+    // Packages that hold sub-packages are non-bookable groups — BOM enables the sub-packages instead.
+    const groupPackageIds = new Set(
+      allCatalogPackages.map((p) => p.parentPackageId).filter((id): id is string => !!id)
+    );
+    const catalogPackages = allCatalogPackages.filter((p) => !groupPackageIds.has(p.id));
+
     const cfgMap = new Map(configs.map((c) => [c.packageId, c]));
     const vsByServiceId = new Map(vendorServices.map((vs) => [vs.serviceId, vs]));
 
@@ -938,7 +955,9 @@ export const vendorListHubPackages = async (req: Request, res: Response): Promis
       const adminLabel = service.subCategory?.name || service.name;
       return {
         packageId: pkg.id,
-        packageName: pkg.name || pkg.title || 'Package',
+        packageName: pkg.parentPackage
+          ? `${pkg.parentPackage.name || pkg.parentPackage.title || 'Package'} · ${pkg.name || pkg.title || 'Option'}`
+          : pkg.name || pkg.title || 'Package',
         serviceId: service.id,
         serviceName: adminLabel,
         vendorServiceId: vs?.id || '',

@@ -65,6 +65,14 @@ async function resolveHubForAddress(serviceId: string, addressId: string, userId
   return value;
 }
 
+/** Default package when none is requested: first one that is not a sub-package group parent. */
+function pickDefaultBookablePackage<T extends { id: string; parentPackageId: string | null }>(
+  packages: T[]
+): T | undefined {
+  const groupIds = new Set(packages.map((p) => p.parentPackageId).filter((id): id is string => !!id));
+  return packages.find((p) => !groupIds.has(p.id));
+}
+
 async function resolveHubForAddressUncached(serviceId: string, addressId: string, userId: string) {
   // Slim queries: only the package we need + vendors that actually offer this service
   // (or have an empty catalog = general partner). Avoid loading every employee row.
@@ -78,7 +86,7 @@ async function resolveHubForAddressUncached(serviceId: string, addressId: string
         durationText: true,
         packages: {
           where: { isActive: true },
-          select: { id: true, durationMinutes: true, duration: true },
+          select: { id: true, parentPackageId: true, durationMinutes: true, duration: true },
         },
       },
     }),
@@ -150,7 +158,7 @@ export const getAvailableDates = async (req: Request, res: Response): Promise<vo
     }
     const pkg = packageId
       ? resolved.service.packages.find((p) => p.id === packageId)
-      : resolved.service.packages[0];
+      : pickDefaultBookablePackage(resolved.service.packages);
     const duration = resolveBookingDurationMinutes({
       packageDurationMinutes: pkg?.durationMinutes,
       packageDurationText: pkg?.duration,
@@ -198,7 +206,7 @@ export const getAvailableSlots = async (req: Request, res: Response): Promise<vo
     }
     const pkg = packageId
       ? resolved.service.packages.find((p) => p.id === packageId)
-      : resolved.service.packages[0];
+      : pickDefaultBookablePackage(resolved.service.packages);
     const duration = resolveBookingDurationMinutes({
       packageDurationMinutes: pkg?.durationMinutes,
       packageDurationText: pkg?.duration,

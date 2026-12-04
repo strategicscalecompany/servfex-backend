@@ -20,11 +20,14 @@ async function syncServiceStartingPriceFromPackages(
   });
   if (!service) return;
 
-  const packages = await tx.servicePackage.findMany({
+  const allPackages = await tx.servicePackage.findMany({
     where: { serviceId, isActive: true },
-    select: { discountedPrice: true, price: true },
+    select: { id: true, parentPackageId: true, discountedPrice: true, price: true },
     orderBy: { displayOrder: 'asc' },
   });
+  // A package that has sub-packages is a non-bookable group: price off the bookable ones only.
+  const groupIds = new Set(allPackages.map((p) => p.parentPackageId).filter((id): id is string => !!id));
+  const packages = allPackages.filter((p) => !groupIds.has(p.id));
   if (packages.length === 0) return;
 
   let minPrice = Number.POSITIVE_INFINITY;
@@ -310,10 +313,14 @@ export const createPackage = async (req: Request, res: Response, next: NextFunct
       uploadRequirementIcons(requirements || []),
     ]);
 
+    // Set only by createSubPackage — never write parentPackageId otherwise (Mongo: missing, not null).
+    const parentPackageId = res.locals.parentPackageId as string | undefined;
+
     const pkg = await prisma.$transaction(async (tx) => {
       const created = await tx.servicePackage.create({
         data: {
           serviceId,
+          ...(parentPackageId ? { parentPackageId } : {}),
           name,
           shortDescription: shortDescription || null,
           badgeText: badgeText || null,
@@ -490,6 +497,36 @@ export const updatePackage = async (req: Request, res: Response, next: NextFunct
 };
 
 /**
+ * POST /admin/packages/:parentId/sub-packages
+ * Create a sub-package inside an existing package (one level only). The parent becomes a
+ * non-bookable group; customers pick a sub-package, which is the bookable package.
+ */
+export const createSubPackage = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  try {
+    const parentId = req.params.parentId as string;
+    const parent = await prisma.servicePackage.findUnique({ where: { id: parentId } });
+    if (!parent) {
+      sendError(res, 'PACKAGE_NOT_FOUND', 'Parent package not found', 404);
+      return;
+    }
+    if (parent.parentPackageId) {
+      sendError(
+        res,
+        'SUB_PACKAGE_NESTING_NOT_ALLOWED',
+        'A sub-package cannot contain its own sub-packages. Add it to the main package instead.',
+        400
+      );
+      return;
+    }
+    req.params.serviceId = parent.serviceId;
+    res.locals.parentPackageId = parent.id;
+    return createPackage(req, res, next);
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
  * POST /admin/sub-categories/:subCategoryId/packages
  * Create a package under a sub-category directly (creates or reuses a default backing service)
  */
@@ -623,13 +660,30 @@ export const deletePackage = async (req: Request, res: Response, next: NextFunct
       return;
     }
 
-    const hasBookings = await prisma.booking.count({ where: { packageId: id } });
+    // Deleting a package also deletes its sub-packages, so check bookings across all of them.
+    const subPackages = await prisma.servicePackage.findMany({
+      where: { parentPackageId: id },
+      select: { id: true },
+    });
+    const subIds = subPackages.map((s) => s.id);
+    const idsToCheck = [id, ...subIds];
+    const hasBookings = await prisma.booking.count({ where: { packageId: { in: idsToCheck } } });
     if (hasBookings > 0) {
-      sendError(res, 'PACKAGE_HAS_BOOKINGS', 'Cannot delete a package that has existing bookings. Deactivate it instead.', 409);
+      sendError(
+        res,
+        'PACKAGE_HAS_BOOKINGS',
+        subIds.length > 0
+          ? 'Cannot delete a package whose sub-packages have existing bookings. Deactivate it instead.'
+          : 'Cannot delete a package that has existing bookings. Deactivate it instead.',
+        409
+      );
       return;
     }
 
     await prisma.$transaction(async (tx) => {
+      if (subIds.length > 0) {
+        await tx.servicePackage.deleteMany({ where: { id: { in: subIds } } });
+      }
       await tx.servicePackage.delete({ where: { id } });
 
       await logAuditEvent({

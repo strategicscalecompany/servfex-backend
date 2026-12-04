@@ -325,6 +325,42 @@ const applyHubSellPrice = (service: any, sellPrice: string | null | undefined) =
   };
 };
 
+/**
+ * Nest sub-packages under their parent. A parent that has sub-packages is a non-bookable group:
+ * it is only listed when at least one sub-package is enabled at the customer's hub, and its price
+ * shows the cheapest sub-package ("Starts at"). Packages without sub-packages are unchanged.
+ */
+const nestSubPackages = (packages: any[], isReachable: (pkg: any) => boolean): any[] => {
+  const childrenByParent = new Map<string, any[]>();
+  for (const pkg of packages) {
+    if (pkg.parentPackageId) {
+      const list = childrenByParent.get(pkg.parentPackageId) ?? [];
+      list.push(pkg);
+      childrenByParent.set(pkg.parentPackageId, list);
+    }
+  }
+
+  const result: any[] = [];
+  for (const pkg of packages) {
+    if (pkg.parentPackageId) continue; // listed inside its parent
+    if (childrenByParent.has(pkg.id)) {
+      const kids = (childrenByParent.get(pkg.id) ?? []).filter(isReachable);
+      if (kids.length === 0) continue; // nothing in this group is available at the hub
+      const price = (k: any) => Number(k.discountedPrice ?? k.originalPrice ?? Number.POSITIVE_INFINITY);
+      const cheapest = kids.reduce((a, b) => (price(b) < price(a) ? b : a));
+      result.push({
+        ...pkg,
+        discountedPrice: cheapest.discountedPrice ?? pkg.discountedPrice,
+        originalPrice: cheapest.originalPrice ?? pkg.originalPrice,
+        subPackages: kids,
+      });
+    } else if (isReachable(pkg)) {
+      result.push({ ...pkg, subPackages: [] });
+    }
+  }
+  return result;
+};
+
 const withHubPricing = (service: any, reachability: CatalogReachability) => {
   const priced = applyHubSellPrice(service, reachability.priceByServiceId.get(service.id));
   if (!Array.isArray(priced.packages) || reachability.packageIds.size === 0) {
@@ -332,7 +368,7 @@ const withHubPricing = (service: any, reachability: CatalogReachability) => {
   }
   return {
     ...priced,
-    packages: priced.packages.filter((pkg: any) => reachability.packageIds.has(pkg.id)),
+    packages: nestSubPackages(priced.packages, (pkg: any) => reachability.packageIds.has(pkg.id)),
   };
 };
 
@@ -793,9 +829,9 @@ export const getPopularServices = async (req: Request, res: Response): Promise<v
       category: {
         select: { id: true, name: true, slug: true, icon: true, iconUrl: true },
       },
+      // No `take: 1` — sub-packages must be loaded so a group parent can be nested/priced.
       packages: {
         where: { isActive: true },
-        take: 1,
         orderBy: { discountedPrice: 'asc' as const },
       },
     } satisfies Prisma.ServiceInclude;

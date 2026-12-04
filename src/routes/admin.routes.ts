@@ -165,6 +165,7 @@ import {
   reorderPackages,
   deletePackage,
   createSubCategoryPackage,
+  createSubPackage,
   getSubCategoryPackages,
   createPackageSchema,
   updatePackageSchema,
@@ -264,6 +265,7 @@ router.get('/services/:serviceId/packages', getPackages);
 router.post('/services/:serviceId/packages', validate(createPackageSchema), createPackage);
 router.get('/sub-categories/:subCategoryId/packages', getSubCategoryPackages);
 router.post('/sub-categories/:subCategoryId/packages', validate(createPackageSchema), createSubCategoryPackage);
+router.post('/packages/:parentId/sub-packages', validate(createPackageSchema), createSubPackage);
 router.patch('/packages/reorder', validate(reorderPackagesSchema), reorderPackages);
 router.get('/packages/:id', getPackageById);
 router.patch('/packages/:id', validate(updatePackageSchema), updatePackage);

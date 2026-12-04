@@ -537,6 +537,14 @@ model ServicePackage {
   serviceId          String
   service            Service  @relation(fields: [serviceId], references: [id], onDelete: Cascade)
 
+  // Sub-packages: a package may hold selectable sub-packages (e.g. "1 bathroom", "2 bathrooms").
+  // A package that has sub-packages is a non-bookable group; its sub-packages are the bookable
+  // packages (cart / booking / hub assignment all keep working off the sub-package's own id).
+  // One level only — a sub-package cannot have its own sub-packages (enforced in the API).
+  parentPackageId    String?
+  parentPackage      ServicePackage?  @relation("PackageSubPackages", fields: [parentPackageId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  subPackages        ServicePackage[] @relation("PackageSubPackages")
+
   // Identity & listing
   name               String?
   shortDescription   String?
