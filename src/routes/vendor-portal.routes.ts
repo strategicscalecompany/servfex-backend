@@ -45,6 +45,7 @@ import {
   getVendorFeedback,
   getHubOrderAvailableSlots,
   rescheduleHubOrder,
+  listRescheduleExperts,
   registerVendorSchema,
   updateVendorProfileSchema,
   uploadDocumentSchema,
@@ -177,6 +178,7 @@ router.post('/hub-bookings', validate(createHubBookingSchema), createHubBooking)
 router.get('/orders/:id', getVendorOrderById);
 router.get('/orders/:id/available-slots', getHubOrderAvailableSlots);
 router.post('/orders/:id/reschedule', validate(hubRescheduleBookingSchema), rescheduleHubOrder);
+router.get('/orders/:id/reschedule-experts', listRescheduleExperts);
 router.patch('/orders/:id/status', validate(updateOrderStatusSchema), updateOrderStatus);
 router.post('/orders/:id/status', validate(updateOrderStatusSchema), updateOrderStatus);
 router.post('/orders/:id/verify-otp', validate(verifyOrderQrSchema), verifyOrderOtp);

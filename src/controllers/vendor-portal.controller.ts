@@ -249,6 +249,8 @@ export const hubRescheduleBookingSchema = z.object({
   scheduledTimeSlot: z.string().min(3, 'Scheduled time slot is required'),
   scheduledStartAt: z.string().min(1, 'scheduledStartAt is required'),
   scheduledEndAt: z.string().min(1, 'scheduledEndAt is required'),
+  /** Optional: BOM-chosen professional (eligible for the booking's package catalog). */
+  employeeId: z.string().min(1).optional(),
 });
 
 export const uploadCompletionPhotosSchema = z.object({
@@ -5184,7 +5186,7 @@ export const rescheduleHubOrder = async (req: Request, res: Response): Promise<v
   try {
     const userId = req.user!.userId;
     const id = req.params.id as string;
-    const { scheduledDate, scheduledTimeSlot, scheduledStartAt, scheduledEndAt } = req.body as z.infer<
+    const { scheduledDate, scheduledTimeSlot, scheduledStartAt, scheduledEndAt, employeeId } = req.body as z.infer<
       typeof hubRescheduleBookingSchema
     >;
 
@@ -5224,6 +5226,61 @@ export const rescheduleHubOrder = async (req: Request, res: Response): Promise<v
       sendError(res, 'BAD_REQUEST', 'Booking is not linked to a hub', 400);
       return;
     }
+
+    // Optional BOM-chosen professional: validate up front so nothing is changed on a bad pick.
+    const REASSIGNABLE_STATUSES = ['PENDING', 'ACCEPTED', 'ASSIGNED'];
+    let chosenEmployee: { id: string; userId: string } | null = null;
+    if (employeeId) {
+      const emp = await prisma.employeeProfile.findFirst({
+        where: {
+          vendorId: booking.vendorId,
+          OR: [{ id: employeeId }, { userId: employeeId }],
+        },
+        include: { user: { select: { name: true, status: true, deletedAt: true } } },
+      });
+      if (!emp) {
+        sendError(res, 'EXPERT_NOT_IN_WAREHOUSE', 'Expert does not belong to this hub', 400);
+        return;
+      }
+      if (emp.id !== booking.employeeId) {
+        if (!REASSIGNABLE_STATUSES.includes(booking.status)) {
+          sendError(
+            res,
+            'CANNOT_REASSIGN',
+            `The professional cannot be changed once the booking is ${booking.status.toLowerCase().replace(/_/g, ' ')}`,
+            400
+          );
+          return;
+        }
+        if (emp.expertKind === 'SALES_MANAGER') {
+          sendError(res, 'EXPERT_NOT_ELIGIBLE', 'A Sales Manager cannot be assigned a service job', 400);
+          return;
+        }
+        if (emp.user.status !== 'ACTIVE' || emp.user.deletedAt) {
+          sendError(res, 'EXPERT_OFFLINE', `${emp.user.name} cannot be assigned right now`, 409);
+          return;
+        }
+        const { isEmployeeEligibleForCatalog } = await import('../services/tag.eligibility');
+        const eligible = await isEmployeeEligibleForCatalog({
+          employeeId: emp.id,
+          vendorId: booking.vendorId,
+          categoryId: booking.service?.categoryId,
+          subCategoryId: booking.service?.subCategoryId,
+          packageId: booking.packageId,
+        });
+        if (!eligible) {
+          sendError(
+            res,
+            'EXPERT_NOT_ELIGIBLE',
+            'This professional is not assigned to this subcategory or package',
+            400
+          );
+          return;
+        }
+      }
+      chosenEmployee = { id: emp.id, userId: emp.userId };
+    }
+    const isExpertChange = Boolean(chosenEmployee && chosenEmployee.id !== booking.employeeId);
 
     // Re-check the chosen window is still free in the slot engine (excluding this booking).
     if (booking.service?.categoryId) {
@@ -5265,7 +5322,8 @@ export const rescheduleHubOrder = async (req: Request, res: Response): Promise<v
       booking.scheduledDate < todayYmd;
 
     // Keep-assignment path only: when we will auto-reassign (stale/missed), skip this check.
-    if (!wasStale && (booking.employeeId || booking.helperEmployeeId)) {
+    // Also skipped when BOM is swapping the professional (the new pro is checked at assign time).
+    if (!wasStale && !isExpertChange && (booking.employeeId || booking.helperEmployeeId)) {
       const conflict = await prisma.booking.findFirst({
         where: {
           id: { not: id },
@@ -5349,7 +5407,34 @@ export const rescheduleHubOrder = async (req: Request, res: Response): Promise<v
     });
 
     let autoAssignNote: string | null = null;
-    if (wasStale && ['PENDING', 'ACCEPTED', 'ASSIGNED'].includes(booking.status)) {
+    // BOM picked a professional: assign them to the new slot (explicit pick wins over auto-assign).
+    const assignChosen =
+      chosenEmployee != null &&
+      REASSIGNABLE_STATUSES.includes(booking.status) &&
+      (isExpertChange || wasStale);
+    let expertReassigned = false;
+    if (assignChosen && chosenEmployee) {
+      try {
+        const etaMinutes = Math.max(
+          60,
+          Math.min(Math.round((startAt.getTime() - Date.now()) / 60000), 43_200)
+        );
+        await assignExpertManually({
+          bookingId: id,
+          vendorId: booking.vendorId,
+          vendorUserId: userId,
+          employeeIdOrUserId: chosenEmployee.id,
+          expertPayout: null,
+          note: null,
+          etaMinutes,
+        });
+        expertReassigned = isExpertChange;
+      } catch (assignErr: any) {
+        if (!(assignErr instanceof DispatchError)) throw assignErr;
+        autoAssignNote = `Rescheduled, but the professional could not be assigned: ${assignErr.message}`;
+      }
+    }
+    if (!chosenEmployee && wasStale && ['PENDING', 'ACCEPTED', 'ASSIGNED'].includes(booking.status)) {
       const result = await autoReassignAfterStaleHubReschedule(id, userId);
       autoAssignNote = result.assigned
         ? 'Previous assignment cleared; a free professional was auto-assigned to the new slot.'
@@ -5386,7 +5471,9 @@ export const rescheduleHubOrder = async (req: Request, res: Response): Promise<v
           orderOut.helperEmployee?.userId,
           ...(booking.crewMembers?.map((c) => c.employee?.userId) ?? []),
           // Also nudge the previous pro when they were unassigned after a stale reschedule.
-          ...(wasStale ? [booking.employee?.userId, booking.helperEmployee?.userId] : []),
+          ...(wasStale || expertReassigned
+            ? [booking.employee?.userId, booking.helperEmployee?.userId]
+            : []),
         ].filter(Boolean) as string[]
       )
     );
@@ -5420,6 +5507,104 @@ export const rescheduleHubOrder = async (req: Request, res: Response): Promise<v
     );
   } catch (err: any) {
     sendError(res, 'INTERNAL_SERVER_ERROR', err.message, 500);
+  }
+};
+
+/**
+ * Experts BOM can pick while rescheduling: hub pros assigned to this booking's package catalog
+ * (direct package / subcategory / category). The currently assigned pro is always listed and
+ * flagged `isCurrent`. Optional `startAt` / `endAt` (ISO) flag pros already busy in that window.
+ */
+export const listRescheduleExperts = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const userId = req.user!.userId;
+    const id = req.params.id as string;
+    const scoped = await findHubScopedBookingForManager({ bookingId: id, userId, req });
+    if ('error' in scoped && scoped.error) {
+      sendError(res, scoped.error.code, scoped.error.message, scoped.error.status);
+      return;
+    }
+    const booking = scoped.booking!;
+    const canChange = ['PENDING', 'ACCEPTED', 'ASSIGNED'].includes(booking.status);
+
+    if (!booking.vendorId) {
+      sendSuccess(res, { experts: [], currentEmployeeId: null, canChange: false }, 200);
+      return;
+    }
+
+    const { findEligibleEmployeeIds } = await import('../services/tag.eligibility');
+    const eligibleIds = booking.service?.categoryId
+      ? await findEligibleEmployeeIds({
+          vendorId: booking.vendorId,
+          categoryId: booking.service.categoryId,
+          subCategoryId: booking.service.subCategoryId,
+          packageId: booking.packageId,
+        })
+      : [];
+    const ids = new Set<string>(eligibleIds);
+    if (booking.employeeId) ids.add(booking.employeeId);
+
+    const employees =
+      ids.size === 0
+        ? []
+        : await prisma.employeeProfile.findMany({
+            where: {
+              id: { in: [...ids] },
+              vendorId: booking.vendorId,
+              expertKind: 'SERVICE_PROFESSIONAL',
+            },
+            include: {
+              user: { select: { name: true, phone: true, profilePhotoUrl: true, status: true, deletedAt: true } },
+            },
+          });
+
+    // Busy flags for the proposed window (other live bookings of the same pro).
+    const startAt = req.query.startAt ? new Date(String(req.query.startAt)) : null;
+    const endAt = req.query.endAt ? new Date(String(req.query.endAt)) : null;
+    const busyByEmployee = new Map<string, string>();
+    if (startAt && endAt && !Number.isNaN(startAt.getTime()) && !Number.isNaN(endAt.getTime()) && employees.length > 0) {
+      const empIds = employees.map((e) => e.id);
+      const clashes = await prisma.booking.findMany({
+        where: {
+          id: { not: id },
+          status: { in: HUB_RESCHEDULE_STATUSES },
+          scheduledStartAt: { lt: endAt },
+          scheduledEndAt: { gt: startAt },
+          OR: [{ employeeId: { in: empIds } }, { helperEmployeeId: { in: empIds } }],
+        },
+        select: { employeeId: true, helperEmployeeId: true, bookingNumber: true },
+      });
+      for (const c of clashes) {
+        for (const eid of [c.employeeId, c.helperEmployeeId]) {
+          if (eid && empIds.includes(eid) && !busyByEmployee.has(eid)) {
+            busyByEmployee.set(eid, c.bookingNumber || 'another booking');
+          }
+        }
+      }
+    }
+
+    const experts = employees
+      .filter((e) => e.id === booking.employeeId || (e.user.status === 'ACTIVE' && !e.user.deletedAt))
+      .map((e) => ({
+        id: e.id,
+        userId: e.userId,
+        name: e.user.name || 'Professional',
+        phone: e.user.phone || '',
+        profilePhotoUrl: e.user.profilePhotoUrl || '',
+        isCurrent: e.id === booking.employeeId,
+        isBusy: busyByEmployee.has(e.id),
+        busyBookingNumber: busyByEmployee.get(e.id) || '',
+        checkedIn: Boolean(e.hubCheckedInAt),
+      }))
+      .sort((a, b) => Number(b.isCurrent) - Number(a.isCurrent) || a.name.localeCompare(b.name));
+
+    sendSuccess(
+      res,
+      { experts, currentEmployeeId: booking.employeeId || null, canChange },
+      200
+    );
+  } catch (err: any) {
+    sendError(res, err.code || 'INTERNAL_SERVER_ERROR', err.message, err.status || 500);
   }
 };
 
