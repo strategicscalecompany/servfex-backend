@@ -264,6 +264,16 @@ export const softDeleteCategory = async (req: Request, res: Response, next: Next
         },
       });
 
+      // Archive the category's services too so their packages leave BOM hub assignment,
+      // providers and customers (soft delete keeps booking history intact).
+      await tx.service.updateMany({
+        where: {
+          categoryId: id,
+          OR: [{ deletedAt: null }, { deletedAt: { isSet: false } }],
+        },
+        data: { deletedAt: new Date(), isActive: false },
+      });
+
       await logAuditEvent({
         superAdminId: req.user!.userId,
         action: 'CATEGORY_ARCHIVED',

@@ -329,7 +329,17 @@ export const deleteSubCategory = async (req: Request, res: Response, next: NextF
     }
 
     await prisma.$transaction(async (tx) => {
-      // Nullify subCategoryId on services that belong to this sub-category
+      // Archive (soft-delete) the sub-category's services so their packages disappear from
+      // BOM hub assignment, providers and customers instead of lingering as orphaned items.
+      // Soft delete keeps booking history intact.
+      await tx.service.updateMany({
+        where: {
+          subCategoryId: id,
+          OR: [{ deletedAt: null }, { deletedAt: { isSet: false } }],
+        },
+        data: { deletedAt: new Date(), isActive: false },
+      });
+      // Nullify subCategoryId on services that belonged to this sub-category
       await tx.service.updateMany({
         where: { subCategoryId: id },
         data: { subCategoryId: null },
@@ -350,6 +360,7 @@ export const deleteSubCategory = async (req: Request, res: Response, next: NextF
       });
     });
 
+    invalidateCatalogCache();
     sendSuccess(res, { message: 'Sub-category deleted successfully' });
   } catch (error) {
     next(error);
