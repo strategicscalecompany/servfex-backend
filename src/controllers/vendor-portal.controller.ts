@@ -1329,7 +1329,9 @@ export const getDeskContext = async (req: Request, res: Response): Promise<void>
       acceptingRequests: boolean;
     }> = [];
 
-    if ((actor.isSalesManager || actor.isManager) && actor.vendorId) {
+    // `?hubsOnly=1` skips the technician + ongoing-booking queries (the booking form only needs hubs).
+    const hubsOnly = String(req.query.hubsOnly || '') === '1';
+    if (!hubsOnly && (actor.isSalesManager || actor.isManager) && actor.vendorId) {
       const technicianHubIds = actor.isManager ? hubs.map((h) => h.id) : [actor.vendorId];
       const employees = await prisma.employeeProfile.findMany({
         where: {
