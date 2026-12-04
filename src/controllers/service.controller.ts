@@ -242,7 +242,8 @@ export const createService = async (req: Request, res: Response, next: NextFunct
           bannerVideo: uploadedBannerVideo,
           isPopular: isPopular || false,
           isActive: isActive !== undefined ? isActive : true,
-          deletedAt: null,
+          // Do NOT write deletedAt: null — list filters match a *missing* field only
+          // (see utils/mongo-filters.ts); an explicit BSON null hides the new service.
         },
         include: {
           category: { select: { id: true, name: true } },

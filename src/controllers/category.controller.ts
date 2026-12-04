@@ -129,7 +129,8 @@ export const createCategory = async (req: Request, res: Response, next: NextFunc
           description: description || null,
           displayOrder: displayOrder || 0,
           isActive: isActive !== undefined ? isActive : true,
-          deletedAt: null,
+          // Do NOT write deletedAt: null — list filters match a *missing* field only
+          // (see utils/mongo-filters.ts); an explicit BSON null hides the new category.
         },
       });
 
