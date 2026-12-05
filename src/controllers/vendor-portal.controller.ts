@@ -345,6 +345,8 @@ const ORDER_LIST_INCLUDE = {
       imageUrl: true,
       categoryId: true,
       subCategoryId: true,
+      category: { select: { id: true, name: true } },
+      subCategory: { select: { id: true, name: true } },
     },
   },
   package: {
