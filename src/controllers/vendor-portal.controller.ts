@@ -3,7 +3,14 @@ import { z } from 'zod';
 import { prisma } from '../config/prisma';
 import { sendSuccess, sendError } from '../utils/response';
 import { emitBookingRefresh, emitBookingEvent, emitUserEvent } from '../utils/realtime';
-import { Prisma, BookingStatus, DocumentType, SlotHoldStatus } from '@prisma/client';
+import {
+  Prisma,
+  BookingStatus,
+  DocumentType,
+  SlotHoldStatus,
+  CrewMemberRole,
+  CrewMemberStatus,
+} from '@prisma/client';
 import { hashPassword } from '../utils/password';
 import { generateAccessToken, generateRefreshToken } from '../utils/token';
 import { sendProviderWelcomeEmail, sendExpertWelcomeEmail } from '../services/email.service';
@@ -15,6 +22,7 @@ import {
   autoReassignAfterStaleHubReschedule,
   DispatchError,
   rejectAssignment,
+  releaseDispatchOnCancel,
 } from '../services/dispatch.service';
 import {
   isBookingScheduleDayExpired,
@@ -73,7 +81,12 @@ import {
   claimFreeCrewOrThrow,
   writeCrewAssignmentInTx,
 } from '../services/crew.assign';
-import { resolveBookingDurationMinutes, ymdInBookingTz } from '../config/scheduling';
+import {
+  formatTimeSlotLabel,
+  resolveBookingDurationMinutes,
+  ymdInBookingTz,
+} from '../config/scheduling';
+import { randomUUID } from 'crypto';
 
 const HUB_RESCHEDULE_STATUSES: BookingStatus[] = [
   'PENDING',
@@ -261,6 +274,30 @@ export const hubRescheduleBookingSchema = z.object({
   /** Optional: BOM-chosen professional (eligible for the booking's package catalog). */
   employeeId: z.string().min(1).optional(),
 });
+
+export const cancelHubOrderSchema = z.object({
+  reason: z.string().trim().min(2).max(500).optional(),
+});
+
+export const hubEditOrderPackagesSchema = z
+  .object({
+    /** Replace the primary booking's package. */
+    replacePackageId: z.string().uuid().optional(),
+    /** Add sibling packages (same customer/address; back-to-back slots; visit chain). */
+    addPackageIds: z.array(z.string().uuid()).max(8).optional(),
+  })
+  .refine(
+    (d) => Boolean(d.replacePackageId) || (Array.isArray(d.addPackageIds) && d.addPackageIds.length > 0),
+    { message: 'Choose a package to replace or add at least one package', path: ['replacePackageId'] }
+  );
+
+const HUB_EDITABLE_STATUSES: BookingStatus[] = ['PENDING', 'ACCEPTED', 'ASSIGNED'];
+const HUB_CANCELABLE_STATUSES: BookingStatus[] = [
+  'PENDING',
+  'ACCEPTED',
+  'ASSIGNED',
+  'ON_THE_WAY',
+];
 
 export const uploadCompletionPhotosSchema = z.object({
   image: z.string().min(8).optional(),
@@ -5299,6 +5336,402 @@ async function findHubScopedBookingForManager(params: {
 
   return { booking, actor };
 }
+
+export const cancelHubOrder = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const userId = req.user!.userId;
+    const id = req.params.id as string;
+    const { reason } = req.body as z.infer<typeof cancelHubOrderSchema>;
+    const scoped = await findHubScopedBookingForManager({ bookingId: id, userId, req });
+    if ('error' in scoped && scoped.error) {
+      sendError(res, scoped.error.code, scoped.error.message, scoped.error.status);
+      return;
+    }
+    const booking = scoped.booking!;
+
+    if (booking.status === 'CANCELLED') {
+      sendSuccess(res, { order: booking, alreadyCancelled: true }, 200);
+      return;
+    }
+    if (booking.status === 'COMPLETED') {
+      sendError(res, 'CANNOT_CANCEL', 'Completed bookings cannot be cancelled', 400);
+      return;
+    }
+    const cancelable = [...HUB_CANCELABLE_STATUSES, 'ARRIVED' as BookingStatus];
+    if (!cancelable.includes(booking.status)) {
+      sendError(
+        res,
+        'CANNOT_CANCEL',
+        `Cannot cancel a booking that is ${booking.status.toLowerCase().replace(/_/g, ' ')}`,
+        400
+      );
+      return;
+    }
+
+    const cancelReason = (reason || 'Cancelled by Operations Manager').trim();
+    const updated = await prisma.$transaction(async (tx) => {
+      const b = await tx.booking.update({
+        where: { id },
+        data: {
+          status: 'CANCELLED',
+          cancellationReason: cancelReason,
+          statusHistory: {
+            create: {
+              oldStatus: booking.status,
+              newStatus: 'CANCELLED',
+              changedBy: userId,
+              changedByRole: (scoped.actor?.user?.role as any) || 'OPERATIONS_MANAGER',
+              reason: cancelReason,
+            },
+          },
+        },
+        include: ORDER_LIST_INCLUDE,
+      });
+      return b;
+    });
+
+    await releaseDispatchOnCancel(id);
+    void emitBookingRefresh(id, { reason: 'CANCELLED' });
+    sendSuccess(
+      res,
+      {
+        order: sanitizeOrderForViewer(updated, {
+          isVendor: !!scoped.actor?.isVendor,
+          isManager: !!scoped.actor?.isManager,
+        }),
+      },
+      200
+    );
+  } catch (err: any) {
+    sendError(res, 'INTERNAL_SERVER_ERROR', err.message, 500);
+  }
+};
+
+export const editHubOrderPackages = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const userId = req.user!.userId;
+    const id = req.params.id as string;
+    const { replacePackageId, addPackageIds } = req.body as z.infer<typeof hubEditOrderPackagesSchema>;
+    const scoped = await findHubScopedBookingForManager({ bookingId: id, userId, req });
+    if ('error' in scoped && scoped.error) {
+      sendError(res, scoped.error.code, scoped.error.message, scoped.error.status);
+      return;
+    }
+    const booking = scoped.booking!;
+    if (!booking.vendorId) {
+      sendError(res, 'BAD_REQUEST', 'Booking is not linked to a hub', 400);
+      return;
+    }
+    if (!HUB_EDITABLE_STATUSES.includes(booking.status)) {
+      sendError(
+        res,
+        'CANNOT_EDIT',
+        `Cannot edit packages once the booking is ${booking.status.toLowerCase().replace(/_/g, ' ')}`,
+        400
+      );
+      return;
+    }
+
+    const vendorId = booking.vendorId;
+    const full = await prisma.booking.findUnique({
+      where: { id },
+      include: {
+        ...ORDER_LIST_INCLUDE,
+        customer: { select: { id: true, userId: true } },
+      },
+    });
+    if (!full) {
+      sendError(res, 'NOT_FOUND', 'Order not found', 404);
+      return;
+    }
+
+    let primary = full;
+    const createdIds: string[] = [];
+
+    if (replacePackageId && replacePackageId !== full.packageId) {
+      const pkg = await prisma.servicePackage.findFirst({
+        where: {
+          id: replacePackageId,
+          isActive: true,
+          hubPackageConfigs: { some: { vendorId, isActive: true } },
+        },
+        select: {
+          id: true,
+          name: true,
+          discountedPrice: true,
+          originalPrice: true,
+          price: true,
+          duration: true,
+          durationMinutes: true,
+          serviceId: true,
+          service: {
+            select: {
+              id: true,
+              name: true,
+              durationText: true,
+              categoryId: true,
+              subCategoryId: true,
+            },
+          },
+        },
+      });
+      if (!pkg?.service) {
+        sendError(res, 'SERVICE_NOT_ASSIGNED', 'That package is not enabled for this hub', 400);
+        return;
+      }
+      const price = toMoney(pkg.discountedPrice || pkg.price || pkg.originalPrice || 0);
+      const durationMinutes = resolveBookingDurationMinutes({
+        packageDurationMinutes: pkg.durationMinutes,
+        packageDurationText: pkg.duration,
+        serviceDurationText: pkg.service.durationText,
+      });
+      const startAt = full.scheduledStartAt ? new Date(full.scheduledStartAt) : null;
+      const endAt =
+        startAt && Number.isFinite(startAt.getTime())
+          ? new Date(startAt.getTime() + durationMinutes * 60_000)
+          : full.scheduledEndAt
+            ? new Date(full.scheduledEndAt)
+            : null;
+      if (startAt && endAt && pkg.service.categoryId) {
+        try {
+          const { resolveRequiredProfessionals } = await import('../services/tag.eligibility');
+          const required = await resolveRequiredProfessionals({
+            vendorId,
+            packageId: pkg.id,
+          });
+          await assertTimedSlotCapacity({
+            vendorId,
+            categoryId: pkg.service.categoryId,
+            subCategoryId: pkg.service.subCategoryId,
+            packageId: pkg.id,
+            startAt,
+            endAt,
+            required,
+            excludeBookingId: id,
+          });
+        } catch (capErr: any) {
+          if (capErr?.code === 'SLOT_TAKEN') {
+            sendError(
+              res,
+              'SLOT_TAKEN',
+              'New package duration does not fit this slot. Reschedule or pick another package.',
+              409
+            );
+            return;
+          }
+          throw capErr;
+        }
+      }
+
+      primary = await prisma.booking.update({
+        where: { id },
+        data: {
+          serviceId: pkg.serviceId,
+          packageId: pkg.id,
+          basePrice: price,
+          totalAmount: price,
+          ...(startAt && endAt
+            ? {
+                scheduledStartAt: startAt,
+                scheduledEndAt: endAt,
+                scheduledTimeSlot: formatTimeSlotLabel(startAt, endAt),
+              }
+            : {}),
+          statusHistory: {
+            create: {
+              oldStatus: full.status,
+              newStatus: full.status,
+              changedBy: userId,
+              changedByRole: (scoped.actor?.user?.role as any) || 'OPERATIONS_MANAGER',
+              reason: `Package replaced with ${pkg.name}`,
+            },
+          },
+        },
+        include: {
+          ...ORDER_LIST_INCLUDE,
+          customer: { select: { id: true, userId: true } },
+        },
+      });
+    }
+
+    const toAdd = [...new Set((addPackageIds || []).filter((pid) => pid && pid !== primary.packageId))];
+    if (toAdd.length > 0) {
+      let cartGroupId = primary.cartGroupId || randomUUID();
+      if (!primary.cartGroupId) {
+        await prisma.booking.update({
+          where: { id: primary.id },
+          data: { cartGroupId, cartGroupIndex: primary.cartGroupIndex ?? 0 },
+        });
+      }
+      const existingSiblings = await prisma.booking.count({
+        where: {
+          cartGroupId,
+          status: { notIn: ['CANCELLED', 'DECLINED'] },
+        },
+      });
+      let nextIndex = Math.max(existingSiblings, (primary.cartGroupIndex ?? 0) + 1);
+      let cursor =
+        primary.scheduledEndAt && Number.isFinite(new Date(primary.scheduledEndAt).getTime())
+          ? new Date(primary.scheduledEndAt)
+          : primary.scheduledStartAt
+            ? new Date(primary.scheduledStartAt)
+            : null;
+
+      for (const packageId of toAdd) {
+        const pkg = await prisma.servicePackage.findFirst({
+          where: {
+            id: packageId,
+            isActive: true,
+            hubPackageConfigs: { some: { vendorId, isActive: true } },
+          },
+          select: {
+            id: true,
+            name: true,
+            discountedPrice: true,
+            originalPrice: true,
+            price: true,
+            duration: true,
+            durationMinutes: true,
+            serviceId: true,
+            service: {
+              select: {
+                id: true,
+                name: true,
+                durationText: true,
+                categoryId: true,
+                subCategoryId: true,
+              },
+            },
+          },
+        });
+        if (!pkg?.service?.categoryId) {
+          sendError(res, 'SERVICE_NOT_ASSIGNED', `Package ${packageId} is not enabled for this hub`, 400);
+          return;
+        }
+        const durationMinutes = resolveBookingDurationMinutes({
+          packageDurationMinutes: pkg.durationMinutes,
+          packageDurationText: pkg.duration,
+          serviceDurationText: pkg.service.durationText,
+        });
+        const startAt = cursor ? new Date(cursor) : null;
+        const endAt = startAt
+          ? new Date(startAt.getTime() + durationMinutes * 60_000)
+          : null;
+        if (!startAt || !endAt) {
+          sendError(res, 'BAD_REQUEST', 'Primary booking has no timed slot to attach packages to', 400);
+          return;
+        }
+        try {
+          const { resolveRequiredProfessionals } = await import('../services/tag.eligibility');
+          const required = await resolveRequiredProfessionals({
+            vendorId,
+            packageId: pkg.id,
+          });
+          await assertTimedSlotCapacity({
+            vendorId,
+            categoryId: pkg.service.categoryId,
+            subCategoryId: pkg.service.subCategoryId,
+            packageId: pkg.id,
+            startAt,
+            endAt,
+            required,
+          });
+        } catch (capErr: any) {
+          if (capErr?.code === 'SLOT_TAKEN') {
+            sendError(
+              res,
+              'SLOT_TAKEN',
+              `No free capacity for ${pkg.name} right after the current job. Reschedule first.`,
+              409
+            );
+            return;
+          }
+          throw capErr;
+        }
+
+        const price = toMoney(pkg.discountedPrice || pkg.price || pkg.originalPrice || 0);
+        const bookingNumber = `SFX-${Date.now().toString().slice(-6)}-${Math.floor(100 + Math.random() * 900)}`;
+        const sibling = await prisma.booking.create({
+          data: {
+            bookingNumber,
+            customerId: primary.customerId,
+            serviceId: pkg.serviceId,
+            packageId: pkg.id,
+            addressId: primary.addressId,
+            vendorId,
+            scheduledDate: primary.scheduledDate,
+            scheduledTimeSlot: formatTimeSlotLabel(startAt, endAt),
+            scheduledStartAt: startAt,
+            scheduledEndAt: endAt,
+            slotType: primary.slotType || 'NORMAL',
+            cartGroupId,
+            cartGroupIndex: nextIndex,
+            status: primary.employeeId ? 'ASSIGNED' : 'PENDING',
+            basePrice: price,
+            taxes: toMoney(0),
+            totalAmount: price,
+            bookingSource: primary.bookingSource || 'PHONE_HUB',
+            assignmentStrategy: 'DIRECT_EXPERT',
+            outOfRadiusDispatch: false,
+            serviceLatitude: primary.serviceLatitude,
+            serviceLongitude: primary.serviceLongitude,
+            serviceFormattedAddress: primary.serviceFormattedAddress,
+            serviceLocationNote: primary.serviceLocationNote,
+            serviceLocationConfirmedAt: primary.serviceLocationConfirmedAt || new Date(),
+            qrChallengeToken: generateStartOtp(),
+            qrChallengeExpiresAt: new Date(Date.now() + env.START_OTP_EXPIRY_MINUTES * 60 * 1000),
+            employeeId: primary.employeeId || null,
+            assignedAt: primary.employeeId ? new Date() : null,
+            statusHistory: {
+              create: {
+                newStatus: primary.employeeId ? 'ASSIGNED' : 'PENDING',
+                changedBy: userId,
+                changedByRole: (scoped.actor?.user?.role as any) || 'OPERATIONS_MANAGER',
+                reason: `Added package ${pkg.name} to visit chain by Operations`,
+              },
+            },
+          },
+        });
+        if (primary.employeeId) {
+          await prisma.bookingCrewMember.create({
+            data: {
+              bookingId: sibling.id,
+              employeeId: primary.employeeId,
+              role: CrewMemberRole.LEAD,
+              status: CrewMemberStatus.ASSIGNED,
+            },
+          });
+        }
+        createdIds.push(sibling.id);
+        nextIndex += 1;
+        cursor = endAt;
+      }
+    }
+
+    void emitBookingRefresh(id, { reason: 'HUB_EDIT_PACKAGES' });
+    for (const sid of createdIds) {
+      void emitBookingRefresh(sid, { reason: 'HUB_EDIT_PACKAGES' });
+    }
+
+    const fresh = await prisma.booking.findUnique({
+      where: { id },
+      include: ORDER_LIST_INCLUDE,
+    });
+    sendSuccess(
+      res,
+      {
+        order: sanitizeOrderForViewer(fresh || primary, {
+          isVendor: !!scoped.actor?.isVendor,
+          isManager: !!scoped.actor?.isManager,
+        }),
+        createdBookingIds: createdIds,
+      },
+      200
+    );
+  } catch (err: any) {
+    sendError(res, 'INTERNAL_SERVER_ERROR', err.message, 500);
+  }
+};
 
 export const getHubOrderAvailableSlots = async (req: Request, res: Response): Promise<void> => {
   try {

@@ -46,6 +46,10 @@ import {
   getHubOrderAvailableSlots,
   rescheduleHubOrder,
   listRescheduleExperts,
+  cancelHubOrder,
+  cancelHubOrderSchema,
+  editHubOrderPackages,
+  hubEditOrderPackagesSchema,
   registerVendorSchema,
   updateVendorProfileSchema,
   uploadDocumentSchema,
@@ -179,6 +183,8 @@ router.get('/orders/:id', getVendorOrderById);
 router.get('/orders/:id/available-slots', getHubOrderAvailableSlots);
 router.post('/orders/:id/reschedule', validate(hubRescheduleBookingSchema), rescheduleHubOrder);
 router.get('/orders/:id/reschedule-experts', listRescheduleExperts);
+router.post('/orders/:id/cancel', validate(cancelHubOrderSchema), cancelHubOrder);
+router.post('/orders/:id/edit-packages', validate(hubEditOrderPackagesSchema), editHubOrderPackages);
 router.patch('/orders/:id/status', validate(updateOrderStatusSchema), updateOrderStatus);
 router.post('/orders/:id/status', validate(updateOrderStatusSchema), updateOrderStatus);
 router.post('/orders/:id/verify-otp', validate(verifyOrderQrSchema), verifyOrderOtp);
