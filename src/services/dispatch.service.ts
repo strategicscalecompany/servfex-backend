@@ -63,19 +63,44 @@ async function lockEmployee(tx: Tx, employeeId: string): Promise<void> {
 // Workload
 // ---------------------------------------------------------------------------
 
-/** Open jobs an expert already holds as lead or tagged teammate in the same date + time slot. */
+/**
+ * Open jobs an expert already holds as lead or teammate that OVERLAP this window.
+ * Must use start/end times — matching only the slot label string allowed overlaps like
+ * "10:00 AM - 11:00 AM" vs "10:45 AM - 11:45 AM" on the same pro.
+ */
 async function countActiveJobsInSlot(
   tx: Tx,
   employeeId: string,
-  slot: { scheduledDate: string; scheduledTimeSlot: string; excludeBookingId: string }
+  slot: {
+    scheduledDate: string;
+    scheduledTimeSlot: string;
+    scheduledStartAt?: Date | null;
+    scheduledEndAt?: Date | null;
+    excludeBookingId: string;
+  }
 ): Promise<number> {
+  const base = {
+    id: { not: slot.excludeBookingId },
+    status: { in: ACTIVE_JOB_STATUSES },
+    OR: [{ employeeId }, { helperEmployeeId: employeeId }],
+  } as const;
+
+  if (slot.scheduledStartAt && slot.scheduledEndAt) {
+    return tx.booking.count({
+      where: {
+        ...base,
+        scheduledStartAt: { lt: slot.scheduledEndAt },
+        scheduledEndAt: { gt: slot.scheduledStartAt },
+      },
+    });
+  }
+
+  // Legacy rows without timed windows — fall back to exact label match.
   return tx.booking.count({
     where: {
-      id: { not: slot.excludeBookingId },
-      status: { in: ACTIVE_JOB_STATUSES },
+      ...base,
       scheduledDate: slot.scheduledDate,
       scheduledTimeSlot: slot.scheduledTimeSlot,
-      OR: [{ employeeId }, { helperEmployeeId: employeeId }],
     },
   });
 }
@@ -123,41 +148,46 @@ function resolveTeammateSplit(
 async function loadBusyByExpert(
   tx: Tx,
   expertIds: string[],
-  booking: { id: string; scheduledDate: string; scheduledTimeSlot: string }
+  booking: {
+    id: string;
+    scheduledDate: string;
+    scheduledTimeSlot: string;
+    scheduledStartAt?: Date | null;
+    scheduledEndAt?: Date | null;
+  }
 ): Promise<Map<string, number>> {
   const busyByExpert = new Map<string, number>();
   if (expertIds.length === 0) return busyByExpert;
-  const [asLead, asHelper] = await Promise.all([
-    tx.booking.groupBy({
-      by: ['employeeId'],
-      where: {
-        employeeId: { in: expertIds },
-        id: { not: booking.id },
-        status: { in: ACTIVE_JOB_STATUSES },
-        scheduledDate: booking.scheduledDate,
-        scheduledTimeSlot: booking.scheduledTimeSlot,
-      },
-      _count: { _all: true },
-    }),
-    tx.booking.groupBy({
-      by: ['helperEmployeeId'],
-      where: {
-        helperEmployeeId: { in: expertIds },
-        id: { not: booking.id },
-        status: { in: ACTIVE_JOB_STATUSES },
-        scheduledDate: booking.scheduledDate,
-        scheduledTimeSlot: booking.scheduledTimeSlot,
-      },
-      _count: { _all: true },
-    }),
-  ]);
-  for (const row of asLead) {
-    if (!row.employeeId) continue;
-    busyByExpert.set(row.employeeId, (busyByExpert.get(row.employeeId) ?? 0) + row._count._all);
-  }
-  for (const row of asHelper) {
-    if (!row.helperEmployeeId) continue;
-    busyByExpert.set(row.helperEmployeeId, (busyByExpert.get(row.helperEmployeeId) ?? 0) + row._count._all);
+
+  const timeWindow =
+    booking.scheduledStartAt && booking.scheduledEndAt
+      ? {
+          scheduledStartAt: { lt: booking.scheduledEndAt },
+          scheduledEndAt: { gt: booking.scheduledStartAt },
+        }
+      : {
+          scheduledDate: booking.scheduledDate,
+          scheduledTimeSlot: booking.scheduledTimeSlot,
+        };
+
+  const rows = await tx.booking.findMany({
+    where: {
+      id: { not: booking.id },
+      status: { in: ACTIVE_JOB_STATUSES },
+      ...timeWindow,
+      OR: [{ employeeId: { in: expertIds } }, { helperEmployeeId: { in: expertIds } }],
+    },
+    select: { employeeId: true, helperEmployeeId: true },
+  });
+
+  const expertSet = new Set(expertIds);
+  for (const row of rows) {
+    if (row.employeeId && expertSet.has(row.employeeId)) {
+      busyByExpert.set(row.employeeId, (busyByExpert.get(row.employeeId) ?? 0) + 1);
+    }
+    if (row.helperEmployeeId && expertSet.has(row.helperEmployeeId)) {
+      busyByExpert.set(row.helperEmployeeId, (busyByExpert.get(row.helperEmployeeId) ?? 0) + 1);
+    }
   }
   return busyByExpert;
 }
@@ -281,6 +311,8 @@ const BOOKING_FOR_DISPATCH = {
   totalAmount: true,
   scheduledDate: true,
   scheduledTimeSlot: true,
+  scheduledStartAt: true,
+  scheduledEndAt: true,
   dispatchDueAt: true,
   dispatchAttempts: true,
   assignmentMethod: true,
@@ -339,10 +371,16 @@ export async function offerToExpertInTx(tx: Tx, p: OfferParams): Promise<void> {
   const clash = await countActiveJobsInSlot(tx, employee.id, {
     scheduledDate: booking.scheduledDate,
     scheduledTimeSlot: booking.scheduledTimeSlot,
+    scheduledStartAt: booking.scheduledStartAt,
+    scheduledEndAt: booking.scheduledEndAt,
     excludeBookingId: booking.id,
   });
   if (clash >= MAX_ACTIVE_JOBS_PER_EXPERT) {
-    throw new DispatchError('EXPERT_BUSY', `${employee.userName} already has a job in this time slot`, 409);
+    throw new DispatchError(
+      'EXPERT_BUSY',
+      `${employee.userName} already has a job overlapping this time`,
+      409
+    );
   }
 
   // Always land on ASSIGNED. Professional starts when ready (no Accept / no auto-accept).
@@ -1017,10 +1055,12 @@ export async function acceptAssignment(
       const clash = await countActiveJobsInSlot(tx, expert.id, {
         scheduledDate: booking.scheduledDate,
         scheduledTimeSlot: booking.scheduledTimeSlot,
+        scheduledStartAt: booking.scheduledStartAt,
+        scheduledEndAt: booking.scheduledEndAt,
         excludeBookingId: booking.id,
       });
       if (clash >= MAX_ACTIVE_JOBS_PER_EXPERT) {
-        throw new DispatchError('EXPERT_BUSY', 'You already have a job in this time slot', 409);
+        throw new DispatchError('EXPERT_BUSY', 'You already have a job overlapping this time', 409);
       }
     }
 
@@ -1057,10 +1097,16 @@ export async function acceptAssignment(
       const clash = await countActiveJobsInSlot(tx, teammate.id, {
         scheduledDate: booking.scheduledDate,
         scheduledTimeSlot: booking.scheduledTimeSlot,
+        scheduledStartAt: booking.scheduledStartAt,
+        scheduledEndAt: booking.scheduledEndAt,
         excludeBookingId: booking.id,
       });
       if (clash >= MAX_ACTIVE_JOBS_PER_EXPERT) {
-        throw new DispatchError('EXPERT_BUSY', `${teammate.user.name} already has a job in this time slot`, 409);
+        throw new DispatchError(
+          'EXPERT_BUSY',
+          `${teammate.user.name} already has a job overlapping this time`,
+          409
+        );
       }
       const pool = booking.expertPayout || booking.totalAmount;
       const split = resolveTeammateSplit(pool, helper.helperPayoutAmount, helper.leadPayoutAmount);
