@@ -4966,21 +4966,44 @@ export const createHubBooking = async (req: Request, res: Response): Promise<voi
     });
 
     let finalBooking: any = booking;
+    const rollbackUnassignedDeskBooking = async () => {
+      await prisma.booking.delete({ where: { id: booking.id } }).catch(() => undefined);
+    };
+
     if (technicianToAssign) {
-      const assigned = await assignExpertManually({
-        bookingId: booking.id,
-        vendorId: targetVendorId,
-        vendorUserId: userId,
-        employeeIdOrUserId: technicianToAssign.id,
-        expertPayout: null,
-        note: isSalesManager ? 'Assigned immediately by Sales Manager' : 'Assigned immediately by Business Operation Manager',
-      });
-      if (assigned) {
+      try {
+        const assigned = await assignExpertManually({
+          bookingId: booking.id,
+          vendorId: targetVendorId,
+          vendorUserId: userId,
+          employeeIdOrUserId: technicianToAssign.id,
+          expertPayout: null,
+          note: isSalesManager
+            ? 'Assigned immediately by Sales Manager'
+            : 'Assigned immediately by Business Operation Manager',
+        });
+        if (!assigned?.employeeId) {
+          await rollbackUnassignedDeskBooking();
+          sendError(
+            res,
+            'ASSIGNMENT_FAILED',
+            'Could not assign the selected professional. Pick another expert or slot.',
+            409
+          );
+          return;
+        }
         finalBooking = assigned;
+      } catch (assignErr: any) {
+        await rollbackUnassignedDeskBooking();
+        if (assignErr instanceof DispatchError) {
+          sendError(res, assignErr.code, assignErr.message, assignErr.httpStatus || 409);
+          return;
+        }
+        throw assignErr;
       }
     } else if (timedStart && timedEnd && service.categoryId) {
-      // Mirror customer Book: auto-claim a catalog-eligible free pro so desk jobs
-      // never sit unassigned for a non-tagged WP to claim.
+      // Mirror customer Book: auto-claim a catalog-eligible free pro (category / sub / package).
+      // Never leave an unassigned PENDING desk booking — rollback on SLOT_TAKEN.
       try {
         const { resolveRequiredProfessionals } = await import('../services/tag.eligibility');
         const required = await resolveRequiredProfessionals({
@@ -4998,6 +5021,7 @@ export const createHubBooking = async (req: Request, res: Response): Promise<voi
             endAt: timedEnd!,
             required,
             preferCheckedIn: false,
+            excludeBookingId: booking.id,
           });
           await writeCrewAssignmentInTx(tx, {
             bookingId: booking.id,
@@ -5007,25 +5031,60 @@ export const createHubBooking = async (req: Request, res: Response): Promise<voi
           });
           return ids;
         });
-        if (claimed.length > 0) {
-          finalBooking = await prisma.booking.findUnique({
-            where: { id: booking.id },
-            include: {
-              customer: { include: { user: { select: { name: true, phone: true } } } },
-              service: true,
-              address: true,
-              employee: { include: { user: { select: { name: true, phone: true } } } },
-            },
-          });
+        if (!claimed.length) {
+          await rollbackUnassignedDeskBooking();
+          sendError(
+            res,
+            'SLOT_TAKEN',
+            'No free professional tagged for this service in that slot. Pick another slot or choose an expert.',
+            409
+          );
+          return;
         }
+        finalBooking = await prisma.booking.findUnique({
+          where: { id: booking.id },
+          include: {
+            customer: { include: { user: { select: { name: true, phone: true } } } },
+            service: true,
+            address: true,
+            employee: { include: { user: { select: { name: true, phone: true } } } },
+          },
+        });
       } catch (claimErr: any) {
+        await rollbackUnassignedDeskBooking();
         if (claimErr?.code === 'SLOT_TAKEN') {
-          // Capacity was free at create but raced — leave PENDING for BOM to pick another slot.
-          // Booking row already exists; surface as soft note via response (order created).
-        } else {
-          throw claimErr;
+          sendError(
+            res,
+            'SLOT_TAKEN',
+            claimErr.message ||
+              'No free professional tagged for this service in that slot. Pick another slot or choose an expert.',
+            409
+          );
+          return;
         }
+        throw claimErr;
       }
+    } else {
+      // Timed slot or explicit expert is required — never park unassigned PENDING desk jobs.
+      await rollbackUnassignedDeskBooking();
+      sendError(
+        res,
+        'EXPERT_REQUIRED',
+        'Select a professional or a timed slot so a free tagged expert can be auto-assigned.',
+        400
+      );
+      return;
+    }
+
+    if (!finalBooking?.employeeId) {
+      await rollbackUnassignedDeskBooking();
+      sendError(
+        res,
+        'ASSIGNMENT_FAILED',
+        'Booking could not be assigned to a professional. Try another slot or expert.',
+        409
+      );
+      return;
     }
 
     const vendorOwner = await prisma.vendorProfile.findUnique({
@@ -6247,6 +6306,24 @@ export const rescheduleHubOrder = async (req: Request, res: Response): Promise<v
         expertReassigned = isExpertChange;
       } catch (assignErr: any) {
         if (!(assignErr instanceof DispatchError)) throw assignErr;
+        // Unassigned desk orphans: never keep the moved slot without an expert.
+        if (!booking.employeeId) {
+          await prisma.booking.update({
+            where: { id },
+            data: {
+              scheduledDate: booking.scheduledDate,
+              scheduledTimeSlot: booking.scheduledTimeSlot,
+              scheduledStartAt: booking.scheduledStartAt,
+              scheduledEndAt: booking.scheduledEndAt,
+              slotHoldId: booking.slotHoldId,
+              missedStartNotifiedAt: (booking as any).missedStartNotifiedAt ?? null,
+              scheduleExpiredNotifiedAt: (booking as any).scheduleExpiredNotifiedAt ?? null,
+              jobOverrunNotifiedAt: (booking as any).jobOverrunNotifiedAt ?? null,
+            },
+          });
+          sendError(res, assignErr.code, assignErr.message, assignErr.httpStatus || 409);
+          return;
+        }
         autoAssignNote = `Rescheduled, but the professional could not be assigned: ${assignErr.message}`;
       }
     }
@@ -6268,6 +6345,80 @@ export const rescheduleHubOrder = async (req: Request, res: Response): Promise<v
             reason: 'RESCHEDULED_AUTO_ASSIGN',
           },
         });
+      }
+    }
+
+    // Unassigned PENDING (desk orphans / never claimed): always re-claim a free tagged pro
+    // on the new window. Never leave reschedule parked without an expert.
+    if (
+      !chosenEmployee &&
+      !booking.employeeId &&
+      booking.service?.categoryId &&
+      ['PENDING', 'ACCEPTED', 'ASSIGNED'].includes(booking.status)
+    ) {
+      const stillUnassigned = await prisma.booking.findUnique({
+        where: { id },
+        select: { employeeId: true },
+      });
+      if (!stillUnassigned?.employeeId) {
+        try {
+          const { resolveRequiredProfessionals } = await import('../services/tag.eligibility');
+          const required = await resolveRequiredProfessionals({
+            vendorId: booking.vendorId,
+            packageId: booking.packageId,
+          });
+          const claimed = await prisma.$transaction(async (tx) => {
+            const ids = await claimFreeCrewOrThrow({
+              tx,
+              vendorId: booking.vendorId!,
+              categoryId: booking.service!.categoryId!,
+              subCategoryId: booking.service?.subCategoryId,
+              packageId: booking.packageId,
+              startAt,
+              endAt,
+              required,
+              preferCheckedIn: false,
+              excludeBookingId: id,
+            });
+            await writeCrewAssignmentInTx(tx, {
+              bookingId: id,
+              employeeIds: ids,
+              assignedBy: userId,
+              oldStatus: booking.status,
+            });
+            return ids;
+          });
+          if (claimed.length > 0) {
+            autoAssignNote =
+              'Unassigned booking auto-claimed a free tagged professional for the new slot.';
+          }
+        } catch (claimErr: any) {
+          // Roll schedule back — do not leave a moved-but-still-unassigned PENDING.
+          await prisma.booking.update({
+            where: { id },
+            data: {
+              scheduledDate: booking.scheduledDate,
+              scheduledTimeSlot: booking.scheduledTimeSlot,
+              scheduledStartAt: booking.scheduledStartAt,
+              scheduledEndAt: booking.scheduledEndAt,
+              slotHoldId: booking.slotHoldId,
+              missedStartNotifiedAt: (booking as any).missedStartNotifiedAt ?? null,
+              scheduleExpiredNotifiedAt: (booking as any).scheduleExpiredNotifiedAt ?? null,
+              jobOverrunNotifiedAt: (booking as any).jobOverrunNotifiedAt ?? null,
+            },
+          });
+          if (claimErr?.code === 'SLOT_TAKEN') {
+            sendError(
+              res,
+              'SLOT_TAKEN',
+              claimErr.message ||
+                'No free professional tagged for this service in that slot. Pick another slot or choose an expert.',
+              409
+            );
+            return;
+          }
+          throw claimErr;
+        }
       }
     }
 
