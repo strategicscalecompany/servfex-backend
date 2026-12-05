@@ -492,24 +492,38 @@ export async function listBookedSlotWindows(params: {
     if (row.booking?.id) byBookingId.set(row.booking.id, row.booking);
   }
 
-  const out: SlotCandidate[] = [];
+  const raw: Array<{ startAt: Date; endAt: Date }> = [];
   for (const b of byBookingId.values()) {
     if (!b.scheduledStartAt || !b.scheduledEndAt) continue;
     // Keep windows that belong to this calendar day (IST).
     if (ymdInBookingTz(b.scheduledStartAt) !== params.dateYmd && b.scheduledDate !== params.dateYmd) {
       continue;
     }
-    out.push({
-      scheduledDate: b.scheduledDate || params.dateYmd,
-      startAt: b.scheduledStartAt,
-      endAt: b.scheduledEndAt,
-      label: b.scheduledTimeSlot || formatTimeSlotLabel(b.scheduledStartAt, b.scheduledEndAt),
-      slotType: SlotType.NORMAL,
-      requiredProfessionals: 1,
-      availablePros: 0,
-    });
+    raw.push({ startAt: b.scheduledStartAt, endAt: b.scheduledEndAt });
   }
-  return out.sort((a, b) => a.startAt.getTime() - b.startAt.getTime());
+
+  // Merge overlaps / back-to-back jobs into contiguous busy blocks so the Booked
+  // list never shows e.g. 10:00 (1h) and 10:45 (1h) as two overlapping rows.
+  raw.sort((a, b) => a.startAt.getTime() - b.startAt.getTime());
+  const merged: Array<{ startAt: Date; endAt: Date }> = [];
+  for (const w of raw) {
+    const last = merged[merged.length - 1];
+    if (last && w.startAt.getTime() <= last.endAt.getTime()) {
+      if (w.endAt.getTime() > last.endAt.getTime()) last.endAt = w.endAt;
+    } else {
+      merged.push({ startAt: w.startAt, endAt: w.endAt });
+    }
+  }
+
+  return merged.map((w) => ({
+    scheduledDate: params.dateYmd,
+    startAt: w.startAt,
+    endAt: w.endAt,
+    label: formatTimeSlotLabel(w.startAt, w.endAt),
+    slotType: SlotType.NORMAL,
+    requiredProfessionals: 1,
+    availablePros: 0,
+  }));
 }
 
 export async function listAvailableDates(params: {
