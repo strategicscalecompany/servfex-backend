@@ -281,14 +281,29 @@ export const cancelHubOrderSchema = z.object({
 
 export const hubEditOrderPackagesSchema = z
   .object({
+    customerName: z.string().trim().min(2).max(120).optional(),
+    customerPhone: z.string().trim().max(20).optional(),
+    addressLine1: z.string().trim().min(3).max(300).optional(),
+    city: z.string().trim().max(100).optional(),
+    landmark: z.string().trim().max(200).optional(),
+    /** Cancel these sibling (or this) bookings in the visit. */
+    removeBookingIds: z.array(z.string().uuid()).max(8).optional(),
     /** Replace the primary booking's package. */
     replacePackageId: z.string().uuid().optional(),
     /** Add sibling packages (same customer/address; back-to-back slots; visit chain). */
     addPackageIds: z.array(z.string().uuid()).max(8).optional(),
   })
   .refine(
-    (d) => Boolean(d.replacePackageId) || (Array.isArray(d.addPackageIds) && d.addPackageIds.length > 0),
-    { message: 'Choose a package to replace or add at least one package', path: ['replacePackageId'] }
+    (d) =>
+      Boolean(d.customerName) ||
+      Boolean(d.customerPhone) ||
+      Boolean(d.addressLine1) ||
+      Boolean(d.city) ||
+      Boolean(d.landmark) ||
+      Boolean(d.replacePackageId) ||
+      (Array.isArray(d.removeBookingIds) && d.removeBookingIds.length > 0) ||
+      (Array.isArray(d.addPackageIds) && d.addPackageIds.length > 0),
+    { message: 'No changes to save', path: ['customerName'] }
   );
 
 const HUB_EDITABLE_STATUSES: BookingStatus[] = ['PENDING', 'ACCEPTED', 'ASSIGNED'];
@@ -5411,7 +5426,17 @@ export const editHubOrderPackages = async (req: Request, res: Response): Promise
   try {
     const userId = req.user!.userId;
     const id = req.params.id as string;
-    const { replacePackageId, addPackageIds } = req.body as z.infer<typeof hubEditOrderPackagesSchema>;
+    const body = req.body as z.infer<typeof hubEditOrderPackagesSchema>;
+    const {
+      customerName,
+      customerPhone,
+      addressLine1,
+      city,
+      landmark,
+      removeBookingIds,
+      replacePackageId,
+      addPackageIds,
+    } = body;
     const scoped = await findHubScopedBookingForManager({ bookingId: id, userId, req });
     if ('error' in scoped && scoped.error) {
       sendError(res, scoped.error.code, scoped.error.message, scoped.error.status);
@@ -5426,7 +5451,7 @@ export const editHubOrderPackages = async (req: Request, res: Response): Promise
       sendError(
         res,
         'CANNOT_EDIT',
-        `Cannot edit packages once the booking is ${booking.status.toLowerCase().replace(/_/g, ' ')}`,
+        `Cannot edit once the booking is ${booking.status.toLowerCase().replace(/_/g, ' ')}`,
         400
       );
       return;
@@ -5447,8 +5472,105 @@ export const editHubOrderPackages = async (req: Request, res: Response): Promise
 
     let primary = full;
     const createdIds: string[] = [];
+    const removedIds: string[] = [];
 
-    if (replacePackageId && replacePackageId !== full.packageId) {
+    // Customer / address details
+    if (customerName || customerPhone) {
+      const customerUserId = full.customer?.userId;
+      if (customerUserId) {
+        const phoneDigits = String(customerPhone || '')
+          .replace(/\D/g, '')
+          .slice(-10);
+        await prisma.user.update({
+          where: { id: customerUserId },
+          data: {
+            ...(customerName ? { name: customerName.trim() } : {}),
+            ...(phoneDigits.length >= 10 ? { phone: phoneDigits } : {}),
+          },
+        });
+      }
+    }
+    if (addressLine1 || city || landmark) {
+      if (full.addressId) {
+        await prisma.userAddress.update({
+          where: { id: full.addressId },
+          data: {
+            ...(addressLine1 ? { addressLine1: addressLine1.trim() } : {}),
+            ...(city ? { city: city.trim() } : {}),
+            ...(landmark !== undefined ? { landmark: landmark?.trim() || null } : {}),
+          },
+        });
+      }
+    }
+
+    // Remove packages = cancel sibling (or this) booking(s) in the same cart/visit.
+    const toRemove = [...new Set((removeBookingIds || []).filter(Boolean))];
+    if (toRemove.length > 0) {
+      const { loadVisitChain } = await import('../services/booking-visit-chain');
+      const chain = await loadVisitChain(id);
+      const chainIds = new Set(chain.map((c) => c.id));
+      chainIds.add(id);
+      const liveInChain = chain.filter((c) => !['CANCELLED', 'DECLINED'].includes(c.status));
+      const removingAll =
+        liveInChain.length > 0 && liveInChain.every((c) => toRemove.includes(c.id));
+      if (removingAll || (liveInChain.length <= 1 && toRemove.includes(id))) {
+        sendError(
+          res,
+          'CANNOT_REMOVE_LAST',
+          'Cannot remove the last package. Use Cancel on the booking instead.',
+          400
+        );
+        return;
+      }
+      for (const rid of toRemove) {
+        if (!chainIds.has(rid)) continue;
+        const row = await prisma.booking.findUnique({ where: { id: rid }, select: { status: true } });
+        if (!row || ['CANCELLED', 'DECLINED', 'COMPLETED'].includes(row.status)) continue;
+        if (!HUB_EDITABLE_STATUSES.includes(row.status as BookingStatus)) continue;
+        await prisma.booking.update({
+          where: { id: rid },
+          data: {
+            status: 'CANCELLED',
+            cancellationReason: 'Package removed by Operations Manager',
+            statusHistory: {
+              create: {
+                oldStatus: row.status,
+                newStatus: 'CANCELLED',
+                changedBy: userId,
+                changedByRole: (scoped.actor?.user?.role as any) || 'OPERATIONS_MANAGER',
+                reason: 'Package removed from visit by Operations',
+              },
+            },
+          },
+        });
+        await releaseDispatchOnCancel(rid);
+        removedIds.push(rid);
+      }
+      // If the opened booking was removed, continue edits against first remaining sibling.
+      if (removedIds.includes(id)) {
+        const remaining = (await loadVisitChain(id)).find(
+          (c) => !['CANCELLED', 'DECLINED'].includes(c.status) && !removedIds.includes(c.id)
+        );
+        if (!remaining) {
+          sendSuccess(
+            res,
+            { order: null, removedBookingIds: removedIds, createdBookingIds: [] },
+            200
+          );
+          return;
+        }
+        const next = await prisma.booking.findUnique({
+          where: { id: remaining.id },
+          include: {
+            ...ORDER_LIST_INCLUDE,
+            customer: { select: { id: true, userId: true } },
+          },
+        });
+        if (next) primary = next;
+      }
+    }
+
+    if (replacePackageId && replacePackageId !== primary.packageId) {
       const pkg = await prisma.servicePackage.findFirst({
         where: {
           id: replacePackageId,
@@ -5485,12 +5607,12 @@ export const editHubOrderPackages = async (req: Request, res: Response): Promise
         packageDurationText: pkg.duration,
         serviceDurationText: pkg.service.durationText,
       });
-      const startAt = full.scheduledStartAt ? new Date(full.scheduledStartAt) : null;
+      const startAt = primary.scheduledStartAt ? new Date(primary.scheduledStartAt) : null;
       const endAt =
         startAt && Number.isFinite(startAt.getTime())
           ? new Date(startAt.getTime() + durationMinutes * 60_000)
-          : full.scheduledEndAt
-            ? new Date(full.scheduledEndAt)
+          : primary.scheduledEndAt
+            ? new Date(primary.scheduledEndAt)
             : null;
       if (startAt && endAt && pkg.service.categoryId) {
         try {
@@ -5507,7 +5629,7 @@ export const editHubOrderPackages = async (req: Request, res: Response): Promise
             startAt,
             endAt,
             required,
-            excludeBookingId: id,
+            excludeBookingId: primary.id,
           });
         } catch (capErr: any) {
           if (capErr?.code === 'SLOT_TAKEN') {
@@ -5524,7 +5646,7 @@ export const editHubOrderPackages = async (req: Request, res: Response): Promise
       }
 
       primary = await prisma.booking.update({
-        where: { id },
+        where: { id: primary.id },
         data: {
           serviceId: pkg.serviceId,
           packageId: pkg.id,
@@ -5539,8 +5661,8 @@ export const editHubOrderPackages = async (req: Request, res: Response): Promise
             : {}),
           statusHistory: {
             create: {
-              oldStatus: full.status,
-              newStatus: full.status,
+              oldStatus: primary.status,
+              newStatus: primary.status,
               changedBy: userId,
               changedByRole: (scoped.actor?.user?.role as any) || 'OPERATIONS_MANAGER',
               reason: `Package replaced with ${pkg.name}`,
@@ -5708,13 +5830,16 @@ export const editHubOrderPackages = async (req: Request, res: Response): Promise
       }
     }
 
-    void emitBookingRefresh(id, { reason: 'HUB_EDIT_PACKAGES' });
+    void emitBookingRefresh(primary.id, { reason: 'HUB_EDIT_PACKAGES' });
     for (const sid of createdIds) {
       void emitBookingRefresh(sid, { reason: 'HUB_EDIT_PACKAGES' });
     }
+    for (const rid of removedIds) {
+      void emitBookingRefresh(rid, { reason: 'HUB_EDIT_PACKAGES_REMOVED' });
+    }
 
     const fresh = await prisma.booking.findUnique({
-      where: { id },
+      where: { id: primary.id },
       include: ORDER_LIST_INCLUDE,
     });
     sendSuccess(
@@ -5725,6 +5850,7 @@ export const editHubOrderPackages = async (req: Request, res: Response): Promise
           isManager: !!scoped.actor?.isManager,
         }),
         createdBookingIds: createdIds,
+        removedBookingIds: removedIds,
       },
       200
     );

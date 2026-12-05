@@ -23,6 +23,7 @@ export type VisitChainBooking = {
   scheduledEndAt: Date | null;
   status: string;
   totalAmount: string;
+  packageId: string | null;
   qrChallengeToken: string | null;
   qrChallengeExpiresAt: Date | null;
   qrVerifiedAt: Date | null;
@@ -35,6 +36,8 @@ export type VisitChainBooking = {
   paymentMethod: string;
   cashCollectedAt: Date | null;
   cashCollectedAmount: string | null;
+  package?: { name: string | null } | null;
+  service?: { name: string | null; subCategory?: { name: string | null } | null } | null;
 };
 
 const CHAIN_SELECT = {
@@ -50,6 +53,7 @@ const CHAIN_SELECT = {
   scheduledEndAt: true,
   status: true,
   totalAmount: true,
+  packageId: true,
   qrChallengeToken: true,
   qrChallengeExpiresAt: true,
   qrVerifiedAt: true,
@@ -62,6 +66,8 @@ const CHAIN_SELECT = {
   paymentMethod: true,
   cashCollectedAt: true,
   cashCollectedAmount: true,
+  package: { select: { name: true } },
+  service: { select: { name: true, subCategory: { select: { name: true } } } },
 } as const;
 
 /** Gap between end of A and start of B must be in [0, SLOT_GAP_MINUTES] (15m packing). */
@@ -255,6 +261,9 @@ export function visitChainDto(chain: VisitChainBooking[]) {
           scheduledEndAt: b.scheduledEndAt,
           status: b.status,
           totalAmount: b.totalAmount,
+          packageId: b.packageId,
+          packageName: b.package?.name || b.service?.name || 'Package',
+          subCategoryName: b.service?.subCategory?.name || '',
           beforePhotoCount: countValidBeforePhotos(b.beforePhotoUrls),
           completionPhotoCount: countValidCompletionPhotos(b.completionPhotoUrls),
           beforePhotosReady: hasRequiredBeforePhotos(b.beforePhotoUrls),
