@@ -27,6 +27,10 @@ import { notifyUsers } from './notify.service';
 import { DispatchError } from './dispatch.errors';
 import { isValidUpiId, normalizeUpiId } from '../utils/upi';
 import { isBookingScheduleDayExpired } from './booking-sla.service';
+import {
+  findEligibleEmployeeIds,
+  isEmployeeEligibleForCatalog,
+} from './tag.eligibility';
 
 export { DispatchError };
 
@@ -320,10 +324,11 @@ const BOOKING_FOR_DISPATCH = {
   outOfRadiusDispatch: true,
   bookingSource: true,
   serviceId: true,
+  packageId: true,
   serviceLatitude: true,
   serviceLongitude: true,
   address: { select: { latitude: true, longitude: true, city: true, addressLine1: true } },
-  service: { select: { name: true } },
+  service: { select: { name: true, categoryId: true, subCategoryId: true } },
   customer: { select: { userId: true } },
   vendor: { select: { userId: true, companyName: true, warehouseName: true } },
 } satisfies Prisma.BookingSelect;
@@ -492,10 +497,27 @@ async function loadExpertCandidates(
   if (!booking.vendorId) {
     return { candidates: [], nameById: new Map() };
   }
+
+  // Auto-assign only catalog-tagged pros for this booking's category/sub/package.
+  const catalogEligibleIds = booking.service?.categoryId
+    ? await findEligibleEmployeeIds({
+        vendorId: booking.vendorId,
+        categoryId: booking.service.categoryId,
+        subCategoryId: booking.service.subCategoryId,
+        packageId: booking.packageId,
+      })
+    : [];
+  if (booking.service?.categoryId && catalogEligibleIds.length === 0) {
+    return { candidates: [], nameById: new Map() };
+  }
+  const catalogSet =
+    booking.service?.categoryId != null ? new Set(catalogEligibleIds) : null;
+
   const experts = await tx.employeeProfile.findMany({
     where: {
       vendorId: booking.vendorId,
       ...(isTestingWorkflowEnabled() ? { expertKind: 'SERVICE_PROFESSIONAL' } : {}),
+      ...(catalogSet ? { id: { in: [...catalogSet] } } : {}),
     },
     select: {
       id: true,
@@ -940,6 +962,24 @@ export async function assignExpertManually(input: ManualAssignInput) {
       );
     }
 
+    // Catalog gate: only pros BOM tagged for this category / sub / package.
+    if (booking.service?.categoryId) {
+      const eligible = await isEmployeeEligibleForCatalog({
+        employeeId: employee.id,
+        vendorId: input.vendorId,
+        categoryId: booking.service.categoryId,
+        subCategoryId: booking.service.subCategoryId,
+        packageId: booking.packageId,
+      });
+      if (!eligible) {
+        throw new DispatchError(
+          'EXPERT_NOT_ELIGIBLE',
+          `${employee.user.name} is not assigned to this service category or package`,
+          400
+        );
+      }
+    }
+
     const note = (input.note || '').trim();
     await offerToExpertInTx(tx, {
       booking,
@@ -1051,6 +1091,22 @@ export async function acceptAssignment(
           'You cannot accept this order right now.',
           409
         );
+      }
+      if (booking.service?.categoryId && booking.vendorId) {
+        const eligible = await isEmployeeEligibleForCatalog({
+          employeeId: expert.id,
+          vendorId: booking.vendorId,
+          categoryId: booking.service.categoryId,
+          subCategoryId: booking.service.subCategoryId,
+          packageId: booking.packageId,
+        });
+        if (!eligible) {
+          throw new DispatchError(
+            'EXPERT_NOT_ELIGIBLE',
+            'You are not assigned to this service category or package',
+            400
+          );
+        }
       }
       const clash = await countActiveJobsInSlot(tx, expert.id, {
         scheduledDate: booking.scheduledDate,

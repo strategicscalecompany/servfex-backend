@@ -69,6 +69,10 @@ import {
   listBookedSlotWindows,
   SLOT_TAKEN_MESSAGE,
 } from '../services/slot.engine';
+import {
+  claimFreeCrewOrThrow,
+  writeCrewAssignmentInTx,
+} from '../services/crew.assign';
 import { resolveBookingDurationMinutes, ymdInBookingTz } from '../config/scheduling';
 
 const HUB_RESCHEDULE_STATUSES: BookingStatus[] = [
@@ -3565,14 +3569,29 @@ export const getVendorEmployees = async (req: Request, res: Response): Promise<v
     }
 
     const eligibleOnly = String(req.query.eligibleForAssignment || '') === 'true';
+    const catalogPackageId = String(req.query.packageId || '').trim() || null;
+    const catalogCategoryId = String(req.query.categoryId || '').trim() || null;
+    const catalogSubCategoryId = String(req.query.subCategoryId || '').trim() || null;
     const vendor = await prisma.vendorProfile.findUnique({
       where: { id: vendorId },
       select: { id: true, companyName: true, warehouseName: true },
     });
 
+    let catalogEligibleIds: string[] | null = null;
+    if (eligibleOnly && (catalogPackageId || catalogCategoryId || catalogSubCategoryId)) {
+      const { findEligibleEmployeeIds } = await import('../services/tag.eligibility');
+      catalogEligibleIds = await findEligibleEmployeeIds({
+        vendorId,
+        categoryId: catalogCategoryId,
+        subCategoryId: catalogSubCategoryId,
+        packageId: catalogPackageId,
+      });
+    }
+
     const employees = await prisma.employeeProfile.findMany({
       where: {
         vendorId: hubIds.length === 1 ? vendorId : { in: hubIds },
+        ...(catalogEligibleIds ? { id: { in: catalogEligibleIds } } : {}),
         ...(isTestingWorkflowEnabled() && eligibleOnly
           ? {
               expertKind: 'SERVICE_PROFESSIONAL',
@@ -4514,9 +4533,7 @@ export const createHubBooking = async (req: Request, res: Response): Promise<voi
       bookedPrice = toMoney(pkg.discountedPrice || pkg.price || pkg.originalPrice || hubSellPrice);
     }
 
-    // Desk bookings (Sales Manager / Hub OM) go to the hub Provider first.
-    // The Provider assigns a Working Professional and sets the expert payout.
-    // Optional employeeId is still honored when an online WP is passed explicitly.
+    // Optional employeeId: must be a hub WP catalog-tagged for this package/category.
     let technicianToAssign: { id: string; userId: string } | null = null;
     if (employeeId) {
       const technician = await prisma.employeeProfile.findFirst({
@@ -4536,6 +4553,23 @@ export const createHubBooking = async (req: Request, res: Response): Promise<voi
       });
       if (!technician) {
         sendError(res, 'FORBIDDEN', 'You can only assign this order to a Working Professional in your hub', 403);
+        return;
+      }
+      const { isEmployeeEligibleForCatalog } = await import('../services/tag.eligibility');
+      const eligible = await isEmployeeEligibleForCatalog({
+        employeeId: technician.id,
+        vendorId: targetVendorId,
+        categoryId: service.categoryId,
+        subCategoryId: service.subCategoryId,
+        packageId: bookedPackageId,
+      });
+      if (!eligible) {
+        sendError(
+          res,
+          'EXPERT_NOT_ELIGIBLE',
+          `${technician.user.name || 'This professional'} is not assigned to this service category or package`,
+          400
+        );
         return;
       }
       // Assign even if not checked in / online — pro sees the order, then checks in to work.
@@ -4827,6 +4861,54 @@ export const createHubBooking = async (req: Request, res: Response): Promise<voi
       });
       if (assigned) {
         finalBooking = assigned;
+      }
+    } else if (timedStart && timedEnd && service.categoryId) {
+      // Mirror customer Book: auto-claim a catalog-eligible free pro so desk jobs
+      // never sit unassigned for a non-tagged WP to claim.
+      try {
+        const { resolveRequiredProfessionals } = await import('../services/tag.eligibility');
+        const required = await resolveRequiredProfessionals({
+          vendorId: targetVendorId,
+          packageId: bookedPackageId,
+        });
+        const claimed = await prisma.$transaction(async (tx) => {
+          const ids = await claimFreeCrewOrThrow({
+            tx,
+            vendorId: targetVendorId,
+            categoryId: service.categoryId!,
+            subCategoryId: service.subCategoryId,
+            packageId: bookedPackageId,
+            startAt: timedStart!,
+            endAt: timedEnd!,
+            required,
+            preferCheckedIn: false,
+          });
+          await writeCrewAssignmentInTx(tx, {
+            bookingId: booking.id,
+            employeeIds: ids,
+            assignedBy: userId,
+            oldStatus: 'PENDING',
+          });
+          return ids;
+        });
+        if (claimed.length > 0) {
+          finalBooking = await prisma.booking.findUnique({
+            where: { id: booking.id },
+            include: {
+              customer: { include: { user: { select: { name: true, phone: true } } } },
+              service: true,
+              address: true,
+              employee: { include: { user: { select: { name: true, phone: true } } } },
+            },
+          });
+        }
+      } catch (claimErr: any) {
+        if (claimErr?.code === 'SLOT_TAKEN') {
+          // Capacity was free at create but raced — leave PENDING for BOM to pick another slot.
+          // Booking row already exists; surface as soft note via response (order created).
+        } else {
+          throw claimErr;
+        }
       }
     }
 
