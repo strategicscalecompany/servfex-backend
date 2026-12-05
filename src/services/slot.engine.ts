@@ -148,17 +148,13 @@ function canCoverSlot(params: {
   return isFree(params.intervals, params.startAt, params.endAt);
 }
 
-/** Hub catalog jobs that occupy a calendar window (BOM desk + customer share this pool). */
-async function loadHubCatalogWindows(params: {
-  vendorId: string;
+function hubCatalogMatchOr(params: {
   categoryId: string;
   subCategoryId?: string | null;
   packageId?: string | null;
-  dayStart: Date;
-  dayEnd: Date;
-  dateYmd: string;
-  excludeBookingId?: string | null;
-}): Promise<Array<{ start: Date; end: Date }>> {
+}): Array<Record<string, unknown>> {
+  // Match by category (and optionally sub / package) so BOM PHONE_HUB jobs and customer
+  // app bookings in the same catalog share one capacity + Booked list — for every service.
   const catalogOr: Array<Record<string, unknown>> = [
     { service: { categoryId: params.categoryId } },
   ];
@@ -168,13 +164,35 @@ async function loadHubCatalogWindows(params: {
   if (params.packageId) {
     catalogOr.push({ packageId: params.packageId });
   }
-  const rows = await prisma.booking.findMany({
+  return catalogOr;
+}
+
+/** Hub catalog jobs that occupy a calendar window (BOM desk + customer share this pool). */
+async function loadHubCatalogBookings(params: {
+  vendorId: string;
+  categoryId: string;
+  subCategoryId?: string | null;
+  packageId?: string | null;
+  dayStart: Date;
+  dayEnd: Date;
+  dateYmd: string;
+  excludeBookingId?: string | null;
+}): Promise<
+  Array<{
+    id: string;
+    scheduledDate: string;
+    scheduledTimeSlot: string | null;
+    scheduledStartAt: Date | null;
+    scheduledEndAt: Date | null;
+  }>
+> {
+  return prisma.booking.findMany({
     where: {
       vendorId: params.vendorId,
       status: { in: HUB_SLOT_BOOKED_STATUSES },
       ...(params.excludeBookingId ? { id: { not: params.excludeBookingId } } : {}),
       AND: [
-        { OR: catalogOr },
+        { OR: hubCatalogMatchOr(params) },
         {
           OR: [
             {
@@ -186,8 +204,27 @@ async function loadHubCatalogWindows(params: {
         },
       ],
     },
-    select: { scheduledStartAt: true, scheduledEndAt: true },
+    select: {
+      id: true,
+      scheduledDate: true,
+      scheduledTimeSlot: true,
+      scheduledStartAt: true,
+      scheduledEndAt: true,
+    },
   });
+}
+
+async function loadHubCatalogWindows(params: {
+  vendorId: string;
+  categoryId: string;
+  subCategoryId?: string | null;
+  packageId?: string | null;
+  dayStart: Date;
+  dayEnd: Date;
+  dateYmd: string;
+  excludeBookingId?: string | null;
+}): Promise<Array<{ start: Date; end: Date }>> {
+  const rows = await loadHubCatalogBookings(params);
   return rows
     .filter((b) => b.scheduledStartAt && b.scheduledEndAt)
     .map((b) => ({ start: b.scheduledStartAt as Date, end: b.scheduledEndAt as Date }));
@@ -497,8 +534,7 @@ export async function generateAvailableSlots(params: {
 
 /**
  * Real hub jobs for this catalog on this day — one row per booking start.
- * Matched by vendor + category/sub/package (not only catalog-eligible pros), so a job
- * assigned to someone outside the tag set still appears under Booked.
+ * Same query BOM desk + customer capacity use (PHONE_HUB / app / any source).
  */
 export async function listBookedSlotWindows(params: {
   vendorId: string;
@@ -511,46 +547,15 @@ export async function listBookedSlotWindows(params: {
 }): Promise<SlotCandidate[]> {
   const dayStart = atLocalTime(params.dateYmd, DAY_START_HOUR);
   const dayEnd = atLocalTime(params.dateYmd, DAY_END_HOUR, DAY_END_GRACE_MINUTES);
-  const excludeId = params.excludeBookingId?.trim() || null;
-
-  const catalogOr: Array<Record<string, unknown>> = [
-    { service: { categoryId: params.categoryId } },
-  ];
-  if (params.subCategoryId) {
-    catalogOr.push({ service: { subCategoryId: params.subCategoryId } });
-  }
-  if (params.packageId) {
-    catalogOr.push({ packageId: params.packageId });
-  }
-
-  const bookings = await prisma.booking.findMany({
-    where: {
-      vendorId: params.vendorId,
-      status: { in: HUB_SLOT_BOOKED_STATUSES },
-      ...(excludeId ? { id: { not: excludeId } } : {}),
-      AND: [
-        { OR: catalogOr },
-        {
-          OR: [
-            {
-              scheduledStartAt: { lt: dayEnd },
-              scheduledEndAt: { gt: dayStart },
-            },
-            {
-              scheduledStartAt: null,
-              scheduledDate: params.dateYmd,
-            },
-          ],
-        },
-      ],
-    },
-    select: {
-      id: true,
-      scheduledDate: true,
-      scheduledTimeSlot: true,
-      scheduledStartAt: true,
-      scheduledEndAt: true,
-    },
+  const bookings = await loadHubCatalogBookings({
+    vendorId: params.vendorId,
+    categoryId: params.categoryId,
+    subCategoryId: params.subCategoryId,
+    packageId: params.packageId,
+    dayStart,
+    dayEnd,
+    dateYmd: params.dateYmd,
+    excludeBookingId: params.excludeBookingId,
   });
 
   const out: SlotCandidate[] = [];

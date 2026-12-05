@@ -2080,28 +2080,42 @@ export const getDeskPackageSlots = async (req: Request, res: Response): Promise<
       packageDurationText: pkg.duration,
       serviceDurationText: pkg.service.durationText,
     });
-    const slots = await generateAvailableSlots({
-      vendorId,
-      categoryId: pkg.service.categoryId,
-      subCategoryId: pkg.service.subCategoryId,
-      packageId: pkg.id,
-      durationMinutes,
-      dateYmd: date,
+    const [slots, bookedWindows] = await Promise.all([
+      generateAvailableSlots({
+        vendorId,
+        categoryId: pkg.service.categoryId,
+        subCategoryId: pkg.service.subCategoryId,
+        packageId: pkg.id,
+        durationMinutes,
+        dateYmd: date,
+      }),
+      listBookedSlotWindows({
+        vendorId,
+        categoryId: pkg.service.categoryId,
+        subCategoryId: pkg.service.subCategoryId,
+        packageId: pkg.id,
+        dateYmd: date,
+      }),
+    ]);
+
+    const mapSlot = (s: (typeof slots)[number]) => ({
+      scheduledDate: s.scheduledDate,
+      scheduledStartAt: s.startAt.toISOString(),
+      scheduledEndAt: s.endAt.toISOString(),
+      scheduledTimeSlot: s.label,
+      slotType: s.slotType,
+      requiredProfessionals: s.requiredProfessionals,
+      availablePros: s.availablePros,
     });
 
     sendSuccess(res, {
-      slots: slots.map((s) => ({
-        scheduledDate: s.scheduledDate,
-        scheduledStartAt: s.startAt.toISOString(),
-        scheduledEndAt: s.endAt.toISOString(),
-        scheduledTimeSlot: s.label,
-        slotType: s.slotType,
-        requiredProfessionals: s.requiredProfessionals,
-        availablePros: s.availablePros,
-      })),
+      slots: slots.map(mapSlot),
+      /** Same Booked list the customer app uses — includes BOM PHONE_HUB jobs. */
+      bookedSlots: bookedWindows.map(mapSlot),
       vendorId,
       packageId: pkg.id,
       durationMinutes,
+      durationLabel: (pkg.duration || pkg.service.durationText || '').trim() || null,
     });
   } catch (err: any) {
     sendError(res, 'INTERNAL_SERVER_ERROR', err.message, 500);
@@ -4735,7 +4749,12 @@ export const createHubBooking = async (req: Request, res: Response): Promise<voi
         });
       } catch (capErr: any) {
         if (capErr?.code === 'SLOT_TAKEN') {
-          sendError(res, 'SLOT_TAKEN', capErr.message || SLOT_TAKEN_MESSAGE, 409);
+          sendError(
+            res,
+            'SLOT_TAKEN',
+            'That slot was just taken by a customer or another desk booking. Pick another free start.',
+            409
+          );
           return;
         }
         throw capErr;

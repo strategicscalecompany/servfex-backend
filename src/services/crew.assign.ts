@@ -6,11 +6,11 @@ import {
   Prisma,
 } from '@prisma/client';
 import { prisma } from '../config/prisma';
-import { TRAVEL_BUFFER_MINUTES, intervalsOverlap } from '../config/scheduling';
+import { TRAVEL_BUFFER_MINUTES, intervalsOverlap, ymdInBookingTz } from '../config/scheduling';
 import { findEligibleEmployeeIds, findEligibleEmployeesWithPriority } from './tag.eligibility';
 import { ACTIVE_JOB_STATUSES, haversineKm, isValidCoordinate } from './dispatch.rules';
 import { notifyUsers } from './notify.service';
-import { SLOT_TAKEN_MESSAGE } from './slot.engine';
+import { countFreeEligiblePros, SLOT_TAKEN_MESSAGE } from './slot.engine';
 
 type Tx = Prisma.TransactionClient;
 
@@ -47,12 +47,13 @@ async function employeeBusy(
       scheduledDate: true,
     },
   });
+  const dayYmd = ymdInBookingTz(startAt);
   for (const r of rows) {
     if (r.scheduledStartAt && r.scheduledEndAt) {
       if (intervalsOverlap(startAt, endAt, r.scheduledStartAt, r.scheduledEndAt, TRAVEL_BUFFER_MINUTES /* 0 */)) {
         return true;
       }
-    } else if (r.scheduledDate === startAt.toISOString().slice(0, 10)) {
+    } else if (r.scheduledDate === dayYmd) {
       return true;
     }
   }
@@ -186,6 +187,20 @@ export async function claimFreeCrewOrThrow(
   params: Parameters<typeof pickCrewForSlot>[0] & { required: number }
 ): Promise<string[]> {
   const required = Math.max(1, params.required);
+  // Same parallel pool as browse/BOM — refuse if a desk/customer job already took the seat.
+  const freeSeats = await countFreeEligiblePros({
+    vendorId: params.vendorId,
+    categoryId: params.categoryId,
+    subCategoryId: params.subCategoryId,
+    packageId: params.packageId,
+    startAt: params.startAt,
+    endAt: params.endAt,
+    excludeHoldCapacity: true,
+    excludeBookingId: params.excludeBookingId,
+  });
+  if (freeSeats < required) {
+    throw slotTakenError();
+  }
   const ids = await pickCrewForSlot({ ...params, required });
   if (ids.length < required) {
     throw slotTakenError();
