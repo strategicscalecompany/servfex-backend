@@ -1,4 +1,4 @@
-import { Prisma, BookingStatus } from '@prisma/client';
+import { Prisma, BookingStatus, AssignmentMethod } from '@prisma/client';
 import { prisma } from '../config/prisma';
 import { env } from '../config/env';
 import { logger } from '../config/logger';
@@ -845,7 +845,64 @@ export async function processBookingDispatch(
       usesDirectExpertAssignment(booking.bookingSource) ||
       !usesCustomerAssignmentWorkflow(booking.bookingSource)
     ) {
-      // Hub Provider assigns manually — never auto-assign after a timed window.
+      // Desk/hub jobs are not offer-rotated — but unassigned PENDING orphans must be healed
+      // (claim was swallowed historically; expert reject also clears employee).
+      if (
+        booking.status === 'PENDING' &&
+        !booking.employeeId &&
+        booking.vendorId &&
+        booking.scheduledStartAt &&
+        booking.scheduledEndAt &&
+        booking.service?.categoryId
+      ) {
+        try {
+          const { resolveRequiredProfessionals } = await import('./tag.eligibility');
+          const { claimFreeCrewOrThrow, writeCrewAssignmentInTx } = await import('./crew.assign');
+          const required = await resolveRequiredProfessionals({
+            vendorId: booking.vendorId,
+            packageId: booking.packageId,
+          });
+          const ids = await claimFreeCrewOrThrow({
+            tx,
+            vendorId: booking.vendorId,
+            categoryId: booking.service.categoryId,
+            subCategoryId: booking.service.subCategoryId,
+            packageId: booking.packageId,
+            startAt: booking.scheduledStartAt,
+            endAt: booking.scheduledEndAt,
+            required,
+            preferCheckedIn: false,
+            excludeBookingId: bookingId,
+          });
+          if (ids.length > 0) {
+            await writeCrewAssignmentInTx(tx, {
+              bookingId,
+              employeeIds: ids,
+              assignedBy: 'SYSTEM',
+              oldStatus: 'PENDING',
+            });
+            await tx.booking.updateMany({
+              where: { id: bookingId },
+              data: { dispatchDueAt: null, providerDeadlineAt: null },
+            });
+            const assigned = await tx.booking.findUnique({
+              where: { id: bookingId },
+              select: { employee: { select: { userId: true } } },
+            });
+            effects.offerToUserId = assigned?.employee?.userId ?? null;
+            effects.reason = 'EXPERT_AUTO_ASSIGNED';
+            effects.refreshBookingId = bookingId;
+            result = 'AUTO_ASSIGNED';
+            return;
+          }
+        } catch (claimErr: any) {
+          if (claimErr?.code !== 'SLOT_TAKEN') throw claimErr;
+          logger.warn(
+            { bookingId, source: booking.bookingSource },
+            'Unassigned desk PENDING — no free tagged pro to claim'
+          );
+        }
+      }
       await tx.booking.updateMany({
         where: { id: bookingId },
         data: { dispatchDueAt: null, providerDeadlineAt: null },
@@ -1359,7 +1416,8 @@ export async function rejectAssignment(userId: string, bookingId: string, reason
       where: { bookingId, employeeId: expert.id, status: 'OFFERED' },
       data: { status: 'REJECTED', respondedAt: now, reason: reason?.trim() || 'Rejected by expert' },
     });
-    const keepDirect = usesDirectExpertAssignment(booking.bookingSource) || booking.assignmentStrategy === 'DIRECT_EXPERT';
+    // Always arm dispatchDueAt so processBookingDispatch can immediately claim a replacement
+    // (desk DIRECT_EXPERT used to clear due and leave permanent unassigned PENDING).
     await tx.booking.update({
       where: { id: bookingId },
       data: {
@@ -1367,7 +1425,7 @@ export async function rejectAssignment(userId: string, bookingId: string, reason
         employeeId: null,
         assignmentMethod: null,
         locationSharingEnabled: false,
-        dispatchDueAt: keepDirect ? null : now,
+        dispatchDueAt: now,
         dispatchAttempts: 0,
         ...CLEAR_HELPER_FIELDS,
       },
@@ -1392,18 +1450,7 @@ export async function rejectAssignment(userId: string, bookingId: string, reason
   if (!outcome.released) return outcome;
 
   void runEffects(effects);
-  const rejected = await prisma.booking.findUnique({
-    where: { id: bookingId },
-    select: { bookingSource: true },
-  });
-  if (
-    usesDirectExpertAssignment(rejected?.bookingSource) ||
-    (isTestingWorkflowEnabled() && rejected?.bookingSource === 'SALES_MANAGER')
-  ) {
-    logger.info({ bookingId }, 'Rejection left manager-created booking PENDING without auto-dispatch');
-    return outcome;
-  }
-  // Re-offer right away; if this fails the sweeper retries because dispatchDueAt is already due.
+  // Re-claim / re-offer right away (includes desk DIRECT_EXPERT orphan heal).
   processBookingDispatch(bookingId).catch((err) =>
     logger.warn({ err, bookingId }, 'Immediate re-dispatch after rejection failed (sweeper will retry)')
   );
@@ -1678,7 +1725,41 @@ export async function autoReassignAfterStaleHubReschedule(
       employeeUserId = row?.employee?.userId ?? null;
       effects.offerToUserId = employeeUserId;
       effects.reason = 'EXPERT_AUTO_ASSIGNED';
+    } else if (previousEmployeeId) {
+      // Never leave unassigned PENDING after a stale reschedule — restore prior lead.
+      await tx.booking.update({
+        where: { id: bookingId },
+        data: {
+          status: 'ASSIGNED',
+          employeeId: previousEmployeeId,
+          assignmentMethod: AssignmentMethod.PROVIDER,
+          assignedAt: now,
+          dispatchDueAt: null,
+        },
+      });
+      await recordHistory(
+        tx,
+        bookingId,
+        'PENDING',
+        'ASSIGNED',
+        actorUserId,
+        'VENDOR',
+        'Restored previous professional — no free alternate after reschedule'
+      );
+      assigned = true;
+      const row = await tx.booking.findUnique({
+        where: { id: bookingId },
+        select: { employee: { select: { userId: true } } },
+      });
+      employeeUserId = row?.employee?.userId ?? null;
+      effects.offerToUserId = employeeUserId;
+      effects.reason = 'EXPERT_AUTO_ASSIGNED';
     } else {
+      // Still unassigned: arm dispatch so DIRECT_EXPERT heal / customer dispatch can claim.
+      await tx.booking.update({
+        where: { id: bookingId },
+        data: { dispatchDueAt: now },
+      });
       effects.reason = 'NO_EXPERT_AVAILABLE';
       await recordHistory(
         tx,
@@ -1687,7 +1768,7 @@ export async function autoReassignAfterStaleHubReschedule(
         'PENDING',
         'SYSTEM',
         'SUPER_ADMIN',
-        'No eligible professional after BOM reschedule — BOM must assign manually'
+        'No eligible professional after BOM reschedule — armed auto-claim'
       );
     }
   }, TX_OPTIONS);

@@ -8,6 +8,7 @@ import {
   BookingStatus,
   DocumentType,
   SlotHoldStatus,
+  AssignmentMethod,
   CrewMemberRole,
   CrewMemberStatus,
 } from '@prisma/client';
@@ -4910,108 +4911,48 @@ export const createHubBooking = async (req: Request, res: Response): Promise<voi
       bookedPrice
     );
 
-    const booking = await prisma.booking.create({
-      data: {
-        bookingNumber,
-        customerId: customerUser.customerProfile!.id,
-        serviceId: service.id,
-        packageId: bookedPackageId,
-        addressId: address.id,
-        vendorId: targetVendorId,
-        scheduledDate: slotDate,
-        scheduledTimeSlot: slotTime,
-        scheduledStartAt: timedStart,
-        scheduledEndAt: timedEnd,
-        slotType: slotType === 'EXPRESS' ? 'EXPRESS' : 'NORMAL',
-        ...(cartGroupId ? { cartGroupId: String(cartGroupId) } : {}),
-        ...(typeof cartGroupIndex === 'number' ? { cartGroupIndex } : {}),
-        status: 'PENDING',
-        basePrice: bookedPrice,
-        taxes: toMoney(0),
-        totalAmount: bookedPrice,
-        expertPayout: deskExpertPayout,
-        notes: notes || null,
-        bookingSource,
-        assignmentStrategy: 'DIRECT_EXPERT',
-        dispatchDueAt: null,
-        // Desk / SM: always in-radius — never divert to out-of-radius nearest-expert search.
-        outOfRadiusDispatch: false,
-        serviceLatitude: serviceLat,
-        serviceLongitude: serviceLng,
-        serviceFormattedAddress: serviceFormatted,
-        serviceLocationNote: mapsUrl || null,
-        serviceLocationConfirmedAt: new Date(),
-        qrChallengeToken: generateStartOtp(),
-        qrChallengeExpiresAt: new Date(Date.now() + env.START_OTP_EXPIRY_MINUTES * 60 * 1000),
-        statusHistory: {
-          create: {
-            newStatus: 'PENDING',
-            changedBy: userId,
-            changedByRole: (user?.role as any) || 'OPERATIONS_MANAGER',
-            reason:
-              bookingSource === 'SALES_MANAGER'
-                ? 'Sales Manager created this customer booking'
-                : bookingSource === 'PHONE_HUB'
-                  ? 'Phone / hub desk booking created by Operations Manager'
-                  : 'Expert team created this booking after a customer visit',
-          },
-        },
-      },
-      include: {
-        customer: { include: { user: { select: { name: true, phone: true } } } },
-        service: true,
-        address: true,
-        employee: { include: { user: { select: { name: true, phone: true } } } },
-      },
-    });
+    // Atomic create+claim: desk jobs never persist as unassigned PENDING
+    // (DIRECT_EXPERT skips offer-rotation, so orphans would sit forever).
+    const deskCreateInclude = {
+      customer: { include: { user: { select: { name: true, phone: true } } } },
+      service: true,
+      address: true,
+      employee: { include: { user: { select: { name: true, phone: true } } } },
+    } as const;
 
-    let finalBooking: any = booking;
-    const rollbackUnassignedDeskBooking = async () => {
-      await prisma.booking.delete({ where: { id: booking.id } }).catch(() => undefined);
-    };
+    const createReason =
+      bookingSource === 'SALES_MANAGER'
+        ? 'Sales Manager created this customer booking'
+        : bookingSource === 'PHONE_HUB'
+          ? 'Phone / hub desk booking created by Operations Manager'
+          : 'Expert team created this booking after a customer visit';
 
-    if (technicianToAssign) {
-      try {
-        const assigned = await assignExpertManually({
-          bookingId: booking.id,
-          vendorId: targetVendorId,
-          vendorUserId: userId,
-          employeeIdOrUserId: technicianToAssign.id,
-          expertPayout: null,
-          note: isSalesManager
-            ? 'Assigned immediately by Sales Manager'
-            : 'Assigned immediately by Business Operation Manager',
-        });
-        if (!assigned?.employeeId) {
-          await rollbackUnassignedDeskBooking();
-          sendError(
-            res,
-            'ASSIGNMENT_FAILED',
-            'Could not assign the selected professional. Pick another expert or slot.',
-            409
-          );
-          return;
-        }
-        finalBooking = assigned;
-      } catch (assignErr: any) {
-        await rollbackUnassignedDeskBooking();
-        if (assignErr instanceof DispatchError) {
-          sendError(res, assignErr.code, assignErr.message, assignErr.httpStatus || 409);
-          return;
-        }
-        throw assignErr;
+    let finalBooking: any;
+    try {
+      if (!technicianToAssign && !(timedStart && timedEnd && service.categoryId)) {
+        sendError(
+          res,
+          'EXPERT_REQUIRED',
+          'Select a professional or a timed slot so a free tagged expert can be auto-assigned.',
+          400
+        );
+        return;
       }
-    } else if (timedStart && timedEnd && service.categoryId) {
-      // Mirror customer Book: auto-claim a catalog-eligible free pro (category / sub / package).
-      // Never leave an unassigned PENDING desk booking — rollback on SLOT_TAKEN.
-      try {
-        const { resolveRequiredProfessionals } = await import('../services/tag.eligibility');
-        const required = await resolveRequiredProfessionals({
-          vendorId: targetVendorId,
-          packageId: bookedPackageId,
-        });
-        const claimed = await prisma.$transaction(async (tx) => {
-          const ids = await claimFreeCrewOrThrow({
+
+      finalBooking = await prisma.$transaction(async (tx) => {
+        let crewIds: string[] = [];
+        let method: AssignmentMethod = AssignmentMethod.AUTO;
+
+        if (technicianToAssign) {
+          crewIds = [technicianToAssign.id];
+          method = AssignmentMethod.PROVIDER;
+        } else {
+          const { resolveRequiredProfessionals } = await import('../services/tag.eligibility');
+          const required = await resolveRequiredProfessionals({
+            vendorId: targetVendorId,
+            packageId: bookedPackageId,
+          });
+          crewIds = await claimFreeCrewOrThrow({
             tx,
             vendorId: targetVendorId,
             categoryId: service.categoryId!,
@@ -5021,63 +4962,148 @@ export const createHubBooking = async (req: Request, res: Response): Promise<voi
             endAt: timedEnd!,
             required,
             preferCheckedIn: false,
-            excludeBookingId: booking.id,
           });
-          await writeCrewAssignmentInTx(tx, {
-            bookingId: booking.id,
-            employeeIds: ids,
-            assignedBy: userId,
-            oldStatus: 'PENDING',
-          });
-          return ids;
-        });
-        if (!claimed.length) {
-          await rollbackUnassignedDeskBooking();
-          sendError(
-            res,
-            'SLOT_TAKEN',
-            'No free professional tagged for this service in that slot. Pick another slot or choose an expert.',
-            409
-          );
-          return;
+          if (crewIds.length < required) {
+            throw Object.assign(
+              new Error(
+                'No free professional tagged for this service in that slot. Pick another slot or choose an expert.'
+              ),
+              { code: 'SLOT_TAKEN', httpStatus: 409 }
+            );
+          }
         }
-        finalBooking = await prisma.booking.findUnique({
-          where: { id: booking.id },
-          include: {
-            customer: { include: { user: { select: { name: true, phone: true } } } },
-            service: true,
-            address: true,
-            employee: { include: { user: { select: { name: true, phone: true } } } },
+
+        const booking = await tx.booking.create({
+          data: {
+            bookingNumber,
+            customerId: customerUser.customerProfile!.id,
+            serviceId: service.id,
+            packageId: bookedPackageId,
+            addressId: address.id,
+            vendorId: targetVendorId,
+            scheduledDate: slotDate,
+            scheduledTimeSlot: slotTime,
+            scheduledStartAt: timedStart,
+            scheduledEndAt: timedEnd,
+            slotType: slotType === 'EXPRESS' ? 'EXPRESS' : 'NORMAL',
+            ...(cartGroupId ? { cartGroupId: String(cartGroupId) } : {}),
+            ...(typeof cartGroupIndex === 'number' ? { cartGroupIndex } : {}),
+            status: 'ASSIGNED',
+            employeeId: crewIds[0],
+            helperEmployeeId: crewIds[1] || null,
+            helperTaggedAt: crewIds[1] ? new Date() : null,
+            assignmentMethod: method,
+            assignedAt: new Date(),
+            basePrice: bookedPrice,
+            taxes: toMoney(0),
+            totalAmount: bookedPrice,
+            expertPayout: deskExpertPayout,
+            notes: notes || null,
+            bookingSource,
+            assignmentStrategy: 'DIRECT_EXPERT',
+            dispatchDueAt: null,
+            outOfRadiusDispatch: false,
+            serviceLatitude: serviceLat,
+            serviceLongitude: serviceLng,
+            serviceFormattedAddress: serviceFormatted,
+            serviceLocationNote: mapsUrl || null,
+            serviceLocationConfirmedAt: new Date(),
+            qrChallengeToken: generateStartOtp(),
+            qrChallengeExpiresAt: new Date(Date.now() + env.START_OTP_EXPIRY_MINUTES * 60 * 1000),
+            statusHistory: {
+              create: {
+                newStatus: 'ASSIGNED',
+                changedBy: userId,
+                changedByRole: (user?.role as any) || 'OPERATIONS_MANAGER',
+                reason: createReason,
+              },
+            },
           },
         });
-      } catch (claimErr: any) {
-        await rollbackUnassignedDeskBooking();
-        if (claimErr?.code === 'SLOT_TAKEN') {
-          sendError(
-            res,
-            'SLOT_TAKEN',
-            claimErr.message ||
-              'No free professional tagged for this service in that slot. Pick another slot or choose an expert.',
-            409
-          );
-          return;
+
+        await writeCrewAssignmentInTx(tx, {
+          bookingId: booking.id,
+          employeeIds: crewIds,
+          assignedBy: userId,
+          method,
+          oldStatus: 'ASSIGNED',
+          createStatusHistory: false,
+        });
+
+        // Manual pick: run full eligibility / busy checks via assign path when needed.
+        // writeCrew already stamped lead; assignExpertManually would conflict — busy check via claim pool.
+        if (technicianToAssign && timedStart && timedEnd) {
+          // Re-verify the chosen pro is still free; if not, abort whole create.
+          const clash = await tx.booking.findFirst({
+            where: {
+              id: { not: booking.id },
+              status: {
+                in: ['PENDING', 'ACCEPTED', 'ASSIGNED', 'ON_THE_WAY', 'ARRIVED', 'IN_PROGRESS'],
+              },
+              OR: [
+                { employeeId: technicianToAssign.id },
+                { helperEmployeeId: technicianToAssign.id },
+                {
+                  crewMembers: {
+                    some: { employeeId: technicianToAssign.id, status: CrewMemberStatus.ASSIGNED },
+                  },
+                },
+              ],
+              AND: [
+                {
+                  OR: [
+                    {
+                      scheduledStartAt: { lt: timedEnd },
+                      scheduledEndAt: { gt: timedStart },
+                    },
+                  ],
+                },
+              ],
+            },
+            select: { id: true, bookingNumber: true },
+          });
+          if (clash) {
+            throw Object.assign(
+              new Error(
+                `Selected professional already has overlapping booking ${clash.bookingNumber || ''}`.trim()
+              ),
+              { code: 'EXPERT_BUSY', httpStatus: 409 }
+            );
+          }
         }
-        throw claimErr;
+
+        return tx.booking.findUniqueOrThrow({
+          where: { id: booking.id },
+          include: deskCreateInclude,
+        });
+      });
+    } catch (createErr: any) {
+      if (
+        createErr?.code === 'SLOT_TAKEN' ||
+        createErr?.code === 'EXPERT_BUSY' ||
+        createErr?.code === 'EXPERT_REQUIRED' ||
+        createErr?.code === 'ASSIGNMENT_FAILED'
+      ) {
+        sendError(
+          res,
+          createErr.code,
+          createErr.message ||
+            'No free professional tagged for this service in that slot. Pick another slot or choose an expert.',
+          createErr.httpStatus || 409
+        );
+        return;
       }
-    } else {
-      // Timed slot or explicit expert is required — never park unassigned PENDING desk jobs.
-      await rollbackUnassignedDeskBooking();
-      sendError(
-        res,
-        'EXPERT_REQUIRED',
-        'Select a professional or a timed slot so a free tagged expert can be auto-assigned.',
-        400
-      );
-      return;
+      if (createErr instanceof DispatchError) {
+        sendError(res, createErr.code, createErr.message, createErr.httpStatus);
+        return;
+      }
+      throw createErr;
     }
 
     if (!finalBooking?.employeeId) {
-      await rollbackUnassignedDeskBooking();
+      if (finalBooking?.id) {
+        await prisma.booking.delete({ where: { id: finalBooking.id } }).catch(() => undefined);
+      }
       sendError(
         res,
         'ASSIGNMENT_FAILED',
@@ -5894,6 +5920,53 @@ export const editHubOrderPackages = async (req: Request, res: Response): Promise
 
         const price = toMoney(pkg.discountedPrice || pkg.price || pkg.originalPrice || 0);
         const bookingNumber = `SFX-${Date.now().toString().slice(-6)}-${Math.floor(100 + Math.random() * 900)}`;
+
+        // Visit-chain siblings must be assigned — never create unassigned PENDING.
+        let siblingEmployeeId = primary.employeeId || null;
+        if (!siblingEmployeeId) {
+          try {
+            const { resolveRequiredProfessionals } = await import('../services/tag.eligibility');
+            const required = await resolveRequiredProfessionals({
+              vendorId,
+              packageId: pkg.id,
+            });
+            const claimed = await prisma.$transaction(async (tx) => {
+              return claimFreeCrewOrThrow({
+                tx,
+                vendorId,
+                categoryId: pkg.service.categoryId!,
+                subCategoryId: pkg.service.subCategoryId,
+                packageId: pkg.id,
+                startAt,
+                endAt,
+                required,
+                preferCheckedIn: false,
+              });
+            });
+            siblingEmployeeId = claimed[0] || null;
+          } catch (claimErr: any) {
+            if (claimErr?.code === 'SLOT_TAKEN') {
+              sendError(
+                res,
+                'SLOT_TAKEN',
+                `No free professional for ${pkg.name} in the next window. Reschedule or assign an expert first.`,
+                409
+              );
+              return;
+            }
+            throw claimErr;
+          }
+        }
+        if (!siblingEmployeeId) {
+          sendError(
+            res,
+            'ASSIGNMENT_FAILED',
+            `Could not assign a professional for ${pkg.name}. Assign the primary booking first.`,
+            409
+          );
+          return;
+        }
+
         const sibling = await prisma.booking.create({
           data: {
             bookingNumber,
@@ -5909,7 +5982,7 @@ export const editHubOrderPackages = async (req: Request, res: Response): Promise
             slotType: primary.slotType || 'NORMAL',
             cartGroupId,
             cartGroupIndex: nextIndex,
-            status: primary.employeeId ? 'ASSIGNED' : 'PENDING',
+            status: 'ASSIGNED',
             basePrice: price,
             taxes: toMoney(0),
             totalAmount: price,
@@ -5923,11 +5996,12 @@ export const editHubOrderPackages = async (req: Request, res: Response): Promise
             serviceLocationConfirmedAt: primary.serviceLocationConfirmedAt || new Date(),
             qrChallengeToken: generateStartOtp(),
             qrChallengeExpiresAt: new Date(Date.now() + env.START_OTP_EXPIRY_MINUTES * 60 * 1000),
-            employeeId: primary.employeeId || null,
-            assignedAt: primary.employeeId ? new Date() : null,
+            employeeId: siblingEmployeeId,
+            assignedAt: new Date(),
+            assignmentMethod: AssignmentMethod.AUTO,
             statusHistory: {
               create: {
-                newStatus: primary.employeeId ? 'ASSIGNED' : 'PENDING',
+                newStatus: 'ASSIGNED',
                 changedBy: userId,
                 changedByRole: (scoped.actor?.user?.role as any) || 'OPERATIONS_MANAGER',
                 reason: `Added package ${pkg.name} to visit chain by Operations`,
@@ -5935,16 +6009,14 @@ export const editHubOrderPackages = async (req: Request, res: Response): Promise
             },
           },
         });
-        if (primary.employeeId) {
-          await prisma.bookingCrewMember.create({
-            data: {
-              bookingId: sibling.id,
-              employeeId: primary.employeeId,
-              role: CrewMemberRole.LEAD,
-              status: CrewMemberStatus.ASSIGNED,
-            },
-          });
-        }
+        await prisma.bookingCrewMember.create({
+          data: {
+            bookingId: sibling.id,
+            employeeId: siblingEmployeeId,
+            role: CrewMemberRole.LEAD,
+            status: CrewMemberStatus.ASSIGNED,
+          },
+        });
         createdIds.push(sibling.id);
         nextIndex += 1;
         cursor = endAt;
@@ -6330,8 +6402,8 @@ export const rescheduleHubOrder = async (req: Request, res: Response): Promise<v
     if (!chosenEmployee && wasStale && ['PENDING', 'ACCEPTED', 'ASSIGNED'].includes(booking.status)) {
       const result = await autoReassignAfterStaleHubReschedule(id, userId);
       autoAssignNote = result.assigned
-        ? 'Previous assignment cleared; a free professional was auto-assigned to the new slot.'
-        : 'Previous assignment cleared; no free professional — assign manually.';
+        ? 'A professional is assigned to the new slot.'
+        : 'No free professional for the new slot.';
       if (result.employeeUserId) {
         void sendPushToUserIds([result.employeeUserId], {
           title: 'New job assigned',
@@ -6348,11 +6420,9 @@ export const rescheduleHubOrder = async (req: Request, res: Response): Promise<v
       }
     }
 
-    // Unassigned PENDING (desk orphans / never claimed): always re-claim a free tagged pro
-    // on the new window. Never leave reschedule parked without an expert.
+    // Never leave reschedule parked without an expert — claim or roll the schedule back.
     if (
       !chosenEmployee &&
-      !booking.employeeId &&
       booking.service?.categoryId &&
       ['PENDING', 'ACCEPTED', 'ASSIGNED'].includes(booking.status)
     ) {
