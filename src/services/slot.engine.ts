@@ -405,6 +405,113 @@ export async function generateAvailableSlots(params: {
   return [...byStart.values()].sort((a, b) => a.startAt.getTime() - b.startAt.getTime());
 }
 
+/**
+ * Actual booking windows that occupy eligible pros on this day — one row per booking
+ * start (e.g. 9:00 and 12:00), NOT every blocked 15-minute start that overlaps them.
+ */
+export async function listBookedSlotWindows(params: {
+  vendorId: string;
+  categoryId: string;
+  subCategoryId?: string | null;
+  packageId?: string | null;
+  dateYmd: string;
+  excludeBookingId?: string | null;
+  eligibleIds?: string[];
+}): Promise<SlotCandidate[]> {
+  const dayStart = atLocalTime(params.dateYmd, DAY_START_HOUR);
+  const dayEnd = atLocalTime(params.dateYmd, DAY_END_HOUR, DAY_END_GRACE_MINUTES);
+  const eligibleIds =
+    params.eligibleIds ??
+    (await findEligibleEmployeeIds({
+      vendorId: params.vendorId,
+      categoryId: params.categoryId,
+      subCategoryId: params.subCategoryId,
+      packageId: params.packageId,
+      requireCheckedIn: false,
+    }));
+  if (eligibleIds.length === 0) return [];
+
+  const excludeId = params.excludeBookingId?.trim() || null;
+  const overlapOr = [
+    {
+      scheduledStartAt: { lt: dayEnd },
+      scheduledEndAt: { gt: dayStart },
+    },
+    {
+      scheduledStartAt: null,
+      scheduledDate: params.dateYmd,
+    },
+  ] as const;
+
+  const [bookings, crewRows] = await Promise.all([
+    prisma.booking.findMany({
+      where: {
+        status: { in: BUSY_STATUSES },
+        ...(excludeId ? { id: { not: excludeId } } : {}),
+        OR: [{ employeeId: { in: eligibleIds } }, { helperEmployeeId: { in: eligibleIds } }],
+        AND: [{ OR: [...overlapOr] }],
+      },
+      select: {
+        id: true,
+        scheduledDate: true,
+        scheduledTimeSlot: true,
+        scheduledStartAt: true,
+        scheduledEndAt: true,
+      },
+    }),
+    prisma.bookingCrewMember.findMany({
+      where: {
+        employeeId: { in: eligibleIds },
+        status: 'ASSIGNED',
+        booking: {
+          status: { in: BUSY_STATUSES },
+          ...(excludeId ? { id: { not: excludeId } } : {}),
+          OR: [...overlapOr],
+        },
+      },
+      select: {
+        booking: {
+          select: {
+            id: true,
+            scheduledDate: true,
+            scheduledTimeSlot: true,
+            scheduledStartAt: true,
+            scheduledEndAt: true,
+          },
+        },
+      },
+    }),
+  ]);
+
+  const byBookingId = new Map<
+    string,
+    { id: string; scheduledDate: string; scheduledTimeSlot: string | null; scheduledStartAt: Date | null; scheduledEndAt: Date | null }
+  >();
+  for (const b of bookings) byBookingId.set(b.id, b);
+  for (const row of crewRows) {
+    if (row.booking?.id) byBookingId.set(row.booking.id, row.booking);
+  }
+
+  const out: SlotCandidate[] = [];
+  for (const b of byBookingId.values()) {
+    if (!b.scheduledStartAt || !b.scheduledEndAt) continue;
+    // Keep windows that belong to this calendar day (IST).
+    if (ymdInBookingTz(b.scheduledStartAt) !== params.dateYmd && b.scheduledDate !== params.dateYmd) {
+      continue;
+    }
+    out.push({
+      scheduledDate: b.scheduledDate || params.dateYmd,
+      startAt: b.scheduledStartAt,
+      endAt: b.scheduledEndAt,
+      label: b.scheduledTimeSlot || formatTimeSlotLabel(b.scheduledStartAt, b.scheduledEndAt),
+      slotType: SlotType.NORMAL,
+      requiredProfessionals: 1,
+      availablePros: 0,
+    });
+  }
+  return out.sort((a, b) => a.startAt.getTime() - b.startAt.getTime());
+}
+
 export async function listAvailableDates(params: {
   vendorId: string;
   categoryId: string;

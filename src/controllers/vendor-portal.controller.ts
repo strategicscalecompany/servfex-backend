@@ -63,7 +63,7 @@ import {
   MIN_COMPLETION_PHOTOS,
   uniqueHostedImageUrls,
 } from '../config/testing-workflow';
-import { generateAvailableSlots } from '../services/slot.engine';
+import { generateAvailableSlots, listBookedSlotWindows } from '../services/slot.engine';
 import { resolveBookingDurationMinutes, ymdInBookingTz } from '../config/scheduling';
 
 const HUB_RESCHEDULE_STATUSES: BookingStatus[] = [
@@ -5153,26 +5153,40 @@ export const getHubOrderAvailableSlots = async (req: Request, res: Response): Pr
       serviceDurationText: booking.service.durationText,
     });
 
-    const slots = await generateAvailableSlots({
-      vendorId: booking.vendorId,
-      categoryId: booking.service.categoryId,
-      subCategoryId: booking.service.subCategoryId,
-      packageId: booking.packageId,
-      durationMinutes,
-      dateYmd: date,
-      excludeBookingId: booking.id,
+    const [slots, bookedWindows] = await Promise.all([
+      generateAvailableSlots({
+        vendorId: booking.vendorId,
+        categoryId: booking.service.categoryId,
+        subCategoryId: booking.service.subCategoryId,
+        packageId: booking.packageId,
+        durationMinutes,
+        dateYmd: date,
+        excludeBookingId: booking.id,
+      }),
+      listBookedSlotWindows({
+        vendorId: booking.vendorId,
+        categoryId: booking.service.categoryId,
+        subCategoryId: booking.service.subCategoryId,
+        packageId: booking.packageId,
+        dateYmd: date,
+        excludeBookingId: booking.id,
+      }),
+    ]);
+
+    const mapSlot = (s: (typeof slots)[number]) => ({
+      scheduledDate: s.scheduledDate,
+      scheduledStartAt: s.startAt.toISOString(),
+      scheduledEndAt: s.endAt.toISOString(),
+      scheduledTimeSlot: s.label,
+      slotType: s.slotType,
+      requiredProfessionals: s.requiredProfessionals,
+      availablePros: s.availablePros,
     });
 
     sendSuccess(res, {
-      slots: slots.map((s) => ({
-        scheduledDate: s.scheduledDate,
-        scheduledStartAt: s.startAt.toISOString(),
-        scheduledEndAt: s.endAt.toISOString(),
-        scheduledTimeSlot: s.label,
-        slotType: s.slotType,
-        requiredProfessionals: s.requiredProfessionals,
-        availablePros: s.availablePros,
-      })),
+      slots: slots.map(mapSlot),
+      /** Real booking starts only (one per job), not every blocked 15-min start. */
+      bookedSlots: bookedWindows.map(mapSlot),
       vendorId: booking.vendorId,
       durationMinutes,
       /** Same admin package label the customer slot picker shows (e.g. "2 hrs"). */

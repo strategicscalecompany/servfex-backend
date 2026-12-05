@@ -9,6 +9,7 @@ import {
 } from '../services/dispatch.rules';
 import {
   generateAvailableSlots,
+  listBookedSlotWindows,
   listAvailableDates,
   resolveBookingDurationMinutes,
 } from '../services/slot.engine';
@@ -225,18 +226,28 @@ export const getAvailableSlots = async (req: Request, res: Response): Promise<vo
       packageId: pkg?.id,
       assignedCount: eligiblePros.length,
     });
-    const slots = await generateAvailableSlots({
-      vendorId: resolved.vendorId,
-      categoryId: resolved.service.categoryId,
-      subCategoryId: resolved.service.subCategoryId,
-      packageId: pkg?.id,
-      durationMinutes: duration,
-      dateYmd: date,
-      eligibleIds: eligiblePros,
-      requiredProfessionals,
-    });
+    const [slots, bookedWindows] = await Promise.all([
+      generateAvailableSlots({
+        vendorId: resolved.vendorId,
+        categoryId: resolved.service.categoryId,
+        subCategoryId: resolved.service.subCategoryId,
+        packageId: pkg?.id,
+        durationMinutes: duration,
+        dateYmd: date,
+        eligibleIds: eligiblePros,
+        requiredProfessionals,
+      }),
+      listBookedSlotWindows({
+        vendorId: resolved.vendorId,
+        categoryId: resolved.service.categoryId,
+        subCategoryId: resolved.service.subCategoryId,
+        packageId: pkg?.id,
+        dateYmd: date,
+        eligibleIds: eligiblePros,
+      }),
+    ]);
     console.log(
-      `[slots] date=${date} hub=${tHub - t0}ms gen=${Date.now() - tHub}ms total=${Date.now() - t0}ms n=${slots.length} eligible=${eligiblePros.length} required=${requiredProfessionals}`
+      `[slots] date=${date} hub=${tHub - t0}ms gen=${Date.now() - tHub}ms total=${Date.now() - t0}ms n=${slots.length} booked=${bookedWindows.length} eligible=${eligiblePros.length} required=${requiredProfessionals}`
     );
     let emptyReason: string | undefined;
     if (slots.length === 0) {
@@ -245,16 +256,19 @@ export const getAvailableSlots = async (req: Request, res: Response): Promise<vo
       else emptyReason = 'NO_CAPACITY';
     }
     const durationLabel = (pkg?.duration || resolved.service.durationText || '').trim() || null;
+    const mapSlot = (s: (typeof slots)[number]) => ({
+      scheduledDate: s.scheduledDate,
+      scheduledStartAt: s.startAt.toISOString(),
+      scheduledEndAt: s.endAt.toISOString(),
+      scheduledTimeSlot: s.label,
+      slotType: s.slotType,
+      requiredProfessionals: s.requiredProfessionals,
+      availablePros: s.availablePros,
+    });
     sendSuccess(res, {
-      slots: slots.map((s) => ({
-        scheduledDate: s.scheduledDate,
-        scheduledStartAt: s.startAt.toISOString(),
-        scheduledEndAt: s.endAt.toISOString(),
-        scheduledTimeSlot: s.label,
-        slotType: s.slotType,
-        requiredProfessionals: s.requiredProfessionals,
-        availablePros: s.availablePros,
-      })),
+      slots: slots.map(mapSlot),
+      /** Real booking starts only (one per job), not every blocked 15-min start. */
+      bookedSlots: bookedWindows.map(mapSlot),
       vendorId: resolved.vendorId,
       durationMinutes: duration,
       /** Same admin package label the Super Admin UI shows (e.g. "4-5 hours"). */
