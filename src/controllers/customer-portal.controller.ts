@@ -860,6 +860,16 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
     // Zero GST / taxes and zero extra commission markup on bookings
     const taxes = new Prisma.Decimal(0);
     const totalAmount = basePrice;
+    // Apply Account expert-share cascade at place-time (same as desk assign when payout omitted).
+    let expertPayoutMoney: string | null = null;
+    if (assignedVendorId && actualPackageId) {
+      const { resolveExpertPayoutMoney } = await import('../services/vendor-expert-share.service');
+      expertPayoutMoney = await resolveExpertPayoutMoney(
+        assignedVendorId,
+        actualPackageId,
+        toMoney(totalAmount)
+      );
+    }
     const bookingNumber = `SFX-${Date.now().toString().slice(-6)}-${Math.floor(100 + Math.random() * 900)}`;
     const now = new Date();
     const inRadius = Boolean(matchedVendor);
@@ -982,6 +992,18 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
           basePrice: toMoney(basePrice),
           taxes: toMoney(taxes),
           totalAmount: toMoney(totalAmount),
+          expertPayout: expertPayoutMoney,
+          ...(claimedCrewIds.length >= 2 && expertPayoutMoney
+            ? (() => {
+                const pool = asDecimal(expertPayoutMoney);
+                const helperShare = toMoney(pool.div(2));
+                const leadShare = toMoney(pool.minus(asDecimal(helperShare)));
+                return {
+                  helperPayoutAmount: helperShare,
+                  leadPayoutAmount: leadShare,
+                };
+              })()
+            : {}),
           paymentMethod: paymentMethod || 'ONLINE',
           paymentStatus: 'PENDING',
           bookingSource: 'CUSTOMER_APP',

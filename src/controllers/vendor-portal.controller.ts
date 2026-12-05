@@ -4909,6 +4909,13 @@ export const createHubBooking = async (req: Request, res: Response): Promise<voi
       }
     }
 
+    const { resolveExpertPayoutMoney } = await import('../services/vendor-expert-share.service');
+    const deskExpertPayout = await resolveExpertPayoutMoney(
+      targetVendorId,
+      bookedPackageId,
+      bookedPrice
+    );
+
     const booking = await prisma.booking.create({
       data: {
         bookingNumber,
@@ -4928,6 +4935,7 @@ export const createHubBooking = async (req: Request, res: Response): Promise<voi
         basePrice: bookedPrice,
         taxes: toMoney(0),
         totalAmount: bookedPrice,
+        expertPayout: deskExpertPayout,
         notes: notes || null,
         bookingSource,
         assignmentStrategy: 'DIRECT_EXPERT',

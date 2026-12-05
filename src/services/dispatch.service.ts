@@ -654,6 +654,21 @@ async function loadNearbyScoredExperts(
   };
 }
 
+async function resolvePayoutDecimalForBooking(
+  booking: Pick<DispatchBooking, 'vendorId' | 'packageId' | 'totalAmount' | 'expertPayout'>
+): Promise<Prisma.Decimal | null> {
+  if (booking.expertPayout != null && asDecimal(booking.expertPayout).gt(0)) {
+    return new Prisma.Decimal(toMoney(booking.expertPayout));
+  }
+  const { resolveExpertPayoutMoney } = await import('./vendor-expert-share.service');
+  const money = await resolveExpertPayoutMoney(
+    booking.vendorId,
+    booking.packageId,
+    booking.totalAmount
+  );
+  return money ? new Prisma.Decimal(money) : null;
+}
+
 async function offerAutoPick(
   tx: Tx,
   booking: DispatchBooking,
@@ -663,6 +678,7 @@ async function offerAutoPick(
   reason: string
 ): Promise<boolean> {
   try {
+    const expertPayout = await resolvePayoutDecimalForBooking(booking);
     await offerToExpertInTx(tx, {
       booking,
       employee: { id: pick.id, userId: pick.userId, userName: nameById.get(pick.id) ?? 'Expert' },
@@ -671,6 +687,7 @@ async function offerAutoPick(
       changedByRole: 'SUPER_ADMIN',
       reason,
       now,
+      expertPayout,
     });
     await tx.booking.update({
       where: { id: booking.id },
@@ -981,6 +998,11 @@ export async function assignExpertManually(input: ManualAssignInput) {
     }
 
     const note = (input.note || '').trim();
+    const explicitPayout =
+      input.expertPayout != null && Number(input.expertPayout) > 0
+        ? new Prisma.Decimal(Number(input.expertPayout).toFixed(2))
+        : null;
+    const expertPayout = explicitPayout ?? (await resolvePayoutDecimalForBooking(booking));
     await offerToExpertInTx(tx, {
       booking,
       employee: { id: employee.id, userId: employee.userId, userName: employee.user.name },
@@ -989,7 +1011,7 @@ export async function assignExpertManually(input: ManualAssignInput) {
       changedByRole: 'VENDOR',
       reason: note || `Assigned ${employee.user.name} by provider`,
       now,
-      expertPayout: input.expertPayout ? new Prisma.Decimal(input.expertPayout.toFixed(2)) : null,
+      expertPayout,
       dispatchNote: note ? `[Dispatch Note]: ${note}` : null,
       autoAccept: false,
       etaMinutes: confirmedEta,

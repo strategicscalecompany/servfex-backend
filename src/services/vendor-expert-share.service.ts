@@ -85,6 +85,22 @@ export function computeExpertPayoutFromPercent(
   return toMoney(total.mul(pct).div(100));
 }
 
+/**
+ * Resolve money payout for a booking from Account expert-share cascade.
+ * Returns null when no share is configured for the package/sub/category.
+ */
+export async function resolveExpertPayoutMoney(
+  vendorId: string | null | undefined,
+  packageId: string | null | undefined,
+  totalAmount: string | number
+): Promise<string | null> {
+  if (!vendorId || !packageId) return null;
+  const resolved = await resolveExpertPercent(vendorId, packageId);
+  if (resolved.expertPercent == null) return null;
+  const payout = computeExpertPayoutFromPercent(totalAmount, resolved.expertPercent);
+  return asDecimal(payout).gt(0) ? payout : null;
+}
+
 type ShareMap = Map<string, string>;
 
 function shareKey(scopeType: string, scopeId: string) {
