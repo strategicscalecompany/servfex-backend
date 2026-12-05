@@ -34,6 +34,13 @@ const BUSY_STATUSES: BookingStatus[] = [
   'AWAITING_PAYMENT',
 ];
 
+/** Hub jobs that hold a calendar window for Booked UI + parallel capacity (includes PENDING desk holds). */
+const HUB_SLOT_BOOKED_STATUSES: BookingStatus[] = [
+  'PENDING',
+  'ACCEPTED',
+  ...BUSY_STATUSES,
+];
+
 async function loadBusyIntervals(
   employeeIds: string[],
   dayStart: Date,
@@ -285,9 +292,15 @@ export async function generateAvailableSlots(params: {
         })
   );
 
-  // Capacity = pros already assigned to timed jobs. No unassigned ACCEPTED seats —
-  // Book auto-assigns a pro (checked-in or not); see createBooking claimFreeCrewOrThrow.
-  const [busy, completedEarly] = await Promise.all([
+  // Capacity = eligible pros free on their calendar, capped by how many hub catalog
+  // jobs already sit in that window (assigned to anyone, or still PENDING).
+  const catalogOr: Array<Record<string, unknown>> = [
+    { service: { categoryId: params.categoryId } },
+  ];
+  if (params.subCategoryId) catalogOr.push({ service: { subCategoryId: params.subCategoryId } });
+  if (params.packageId) catalogOr.push({ packageId: params.packageId });
+
+  const [busy, completedEarly, hubCatalogJobs] = await Promise.all([
     loadBusyIntervals(eligibleIds, dayStart, busyHorizon, params.excludeBookingId),
     isToday
       ? prisma.booking.findMany({
@@ -307,10 +320,34 @@ export async function generateAvailableSlots(params: {
       : Promise.resolve(
           [] as Array<{ scheduledEndAt: Date | null; employeeId: string | null }>
         ),
+    prisma.booking.findMany({
+      where: {
+        vendorId: params.vendorId,
+        status: { in: HUB_SLOT_BOOKED_STATUSES },
+        ...(params.excludeBookingId ? { id: { not: params.excludeBookingId } } : {}),
+        AND: [
+          { OR: catalogOr },
+          {
+            OR: [
+              {
+                scheduledStartAt: { lt: busyHorizon },
+                scheduledEndAt: { gt: dayStart },
+              },
+              { scheduledStartAt: null, scheduledDate: params.dateYmd },
+            ],
+          },
+        ],
+      },
+      select: { scheduledStartAt: true, scheduledEndAt: true },
+    }),
   ]);
 
+  const catalogWindows = hubCatalogJobs
+    .filter((b) => b.scheduledStartAt && b.scheduledEndAt)
+    .map((b) => ({ start: b.scheduledStartAt as Date, end: b.scheduledEndAt as Date }));
+
   const countFreeForWindow = (startAt: Date, endAt: Date): number => {
-    let freeCount = 0;
+    let freePros = 0;
     for (const id of eligibleIds) {
       if (
         canCoverSlot({
@@ -319,10 +356,16 @@ export async function generateAvailableSlots(params: {
           endAt,
         })
       ) {
-        freeCount++;
+        freePros++;
       }
     }
-    return freeCount;
+    // Parallel hub jobs for this catalog already consume seats (even if the assignee
+    // is not in the eligible tag set — e.g. poorna on bathroom while only Devender is tagged).
+    const seatsTaken = catalogWindows.filter(
+      (w) => startAt.getTime() < w.end.getTime() && endAt.getTime() > w.start.getTime()
+    ).length;
+    const parallelLeft = Math.max(0, eligibleIds.length - seatsTaken);
+    return Math.min(freePros, parallelLeft);
   };
 
   const slots: SlotCandidate[] = [];
@@ -406,8 +449,9 @@ export async function generateAvailableSlots(params: {
 }
 
 /**
- * Actual booking windows that occupy eligible pros on this day — one row per booking
- * start (e.g. 9:00 and 12:00), NOT every blocked 15-minute start that overlaps them.
+ * Real hub jobs for this catalog on this day — one row per booking start.
+ * Matched by vendor + category/sub/package (not only catalog-eligible pros), so a job
+ * assigned to someone outside the tag set still appears under Booked.
  */
 export async function listBookedSlotWindows(params: {
   vendorId: string;
@@ -420,82 +464,51 @@ export async function listBookedSlotWindows(params: {
 }): Promise<SlotCandidate[]> {
   const dayStart = atLocalTime(params.dateYmd, DAY_START_HOUR);
   const dayEnd = atLocalTime(params.dateYmd, DAY_END_HOUR, DAY_END_GRACE_MINUTES);
-  const eligibleIds =
-    params.eligibleIds ??
-    (await findEligibleEmployeeIds({
-      vendorId: params.vendorId,
-      categoryId: params.categoryId,
-      subCategoryId: params.subCategoryId,
-      packageId: params.packageId,
-      requireCheckedIn: false,
-    }));
-  if (eligibleIds.length === 0) return [];
-
   const excludeId = params.excludeBookingId?.trim() || null;
-  const overlapOr = [
-    {
-      scheduledStartAt: { lt: dayEnd },
-      scheduledEndAt: { gt: dayStart },
-    },
-    {
-      scheduledStartAt: null,
-      scheduledDate: params.dateYmd,
-    },
-  ] as const;
 
-  const [bookings, crewRows] = await Promise.all([
-    prisma.booking.findMany({
-      where: {
-        status: { in: BUSY_STATUSES },
-        ...(excludeId ? { id: { not: excludeId } } : {}),
-        OR: [{ employeeId: { in: eligibleIds } }, { helperEmployeeId: { in: eligibleIds } }],
-        AND: [{ OR: [...overlapOr] }],
-      },
-      select: {
-        id: true,
-        scheduledDate: true,
-        scheduledTimeSlot: true,
-        scheduledStartAt: true,
-        scheduledEndAt: true,
-      },
-    }),
-    prisma.bookingCrewMember.findMany({
-      where: {
-        employeeId: { in: eligibleIds },
-        status: 'ASSIGNED',
-        booking: {
-          status: { in: BUSY_STATUSES },
-          ...(excludeId ? { id: { not: excludeId } } : {}),
-          OR: [...overlapOr],
-        },
-      },
-      select: {
-        booking: {
-          select: {
-            id: true,
-            scheduledDate: true,
-            scheduledTimeSlot: true,
-            scheduledStartAt: true,
-            scheduledEndAt: true,
-          },
-        },
-      },
-    }),
-  ]);
-
-  const byBookingId = new Map<
-    string,
-    { id: string; scheduledDate: string; scheduledTimeSlot: string | null; scheduledStartAt: Date | null; scheduledEndAt: Date | null }
-  >();
-  for (const b of bookings) byBookingId.set(b.id, b);
-  for (const row of crewRows) {
-    if (row.booking?.id) byBookingId.set(row.booking.id, row.booking);
+  const catalogOr: Array<Record<string, unknown>> = [
+    { service: { categoryId: params.categoryId } },
+  ];
+  if (params.subCategoryId) {
+    catalogOr.push({ service: { subCategoryId: params.subCategoryId } });
+  }
+  if (params.packageId) {
+    catalogOr.push({ packageId: params.packageId });
   }
 
+  const bookings = await prisma.booking.findMany({
+    where: {
+      vendorId: params.vendorId,
+      status: { in: HUB_SLOT_BOOKED_STATUSES },
+      ...(excludeId ? { id: { not: excludeId } } : {}),
+      AND: [
+        { OR: catalogOr },
+        {
+          OR: [
+            {
+              scheduledStartAt: { lt: dayEnd },
+              scheduledEndAt: { gt: dayStart },
+            },
+            {
+              scheduledStartAt: null,
+              scheduledDate: params.dateYmd,
+            },
+          ],
+        },
+      ],
+    },
+    select: {
+      id: true,
+      scheduledDate: true,
+      scheduledTimeSlot: true,
+      scheduledStartAt: true,
+      scheduledEndAt: true,
+    },
+  });
+
   const out: SlotCandidate[] = [];
-  for (const b of byBookingId.values()) {
+  for (const b of bookings) {
     if (!b.scheduledStartAt || !b.scheduledEndAt) continue;
-    // Keep windows that belong to this calendar day (IST).
     if (ymdInBookingTz(b.scheduledStartAt) !== params.dateYmd && b.scheduledDate !== params.dateYmd) {
       continue;
     }
@@ -509,7 +522,6 @@ export async function listBookedSlotWindows(params: {
       availablePros: 0,
     });
   }
-  // One row per real booking start — do not merge overlapping jobs into one block.
   return out.sort((a, b) => a.startAt.getTime() - b.startAt.getTime());
 }
 
