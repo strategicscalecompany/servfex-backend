@@ -63,7 +63,12 @@ import {
   MIN_COMPLETION_PHOTOS,
   uniqueHostedImageUrls,
 } from '../config/testing-workflow';
-import { generateAvailableSlots, listBookedSlotWindows } from '../services/slot.engine';
+import {
+  assertTimedSlotCapacity,
+  generateAvailableSlots,
+  listBookedSlotWindows,
+  SLOT_TAKEN_MESSAGE,
+} from '../services/slot.engine';
 import { resolveBookingDurationMinutes, ymdInBookingTz } from '../config/scheduling';
 
 const HUB_RESCHEDULE_STATUSES: BookingStatus[] = [
@@ -1127,13 +1132,37 @@ async function resolveAssignedHubService(
   serviceId: string | undefined,
   serviceName: string | undefined,
   vendorId: string
-): Promise<{ service: { id: string; name: string; startingPrice: string }; price: string } | null> {
+): Promise<{
+  service: {
+    id: string;
+    name: string;
+    startingPrice: string;
+    categoryId: string;
+    subCategoryId: string | null;
+  };
+  price: string;
+} | null> {
   const toEffective = (row: {
     customPrice: string | null;
-    service: { id: string; name: string; startingPrice: string };
+    service: {
+      id: string;
+      name: string;
+      startingPrice: string;
+      categoryId: string;
+      subCategoryId: string | null;
+    };
   }) => ({
-    service: row.service,
-    price: row.customPrice && String(row.customPrice).trim() !== '' ? toMoney(row.customPrice) : toMoney(row.service.startingPrice),
+    service: {
+      id: row.service.id,
+      name: row.service.name,
+      startingPrice: row.service.startingPrice,
+      categoryId: row.service.categoryId,
+      subCategoryId: row.service.subCategoryId,
+    },
+    price:
+      row.customPrice && String(row.customPrice).trim() !== ''
+        ? toMoney(row.customPrice)
+        : toMoney(row.service.startingPrice),
   });
 
   if (serviceId) {
@@ -1144,7 +1173,17 @@ async function resolveAssignedHubService(
         isActive: true,
         service: { isActive: true, deletedAt: null },
       },
-      include: { service: true },
+      include: {
+        service: {
+          select: {
+            id: true,
+            name: true,
+            startingPrice: true,
+            categoryId: true,
+            subCategoryId: true,
+          },
+        },
+      },
     });
     if (assigned?.service) return toEffective(assigned);
   }
@@ -1162,7 +1201,17 @@ async function resolveAssignedHubService(
         name: { equals: trimmedName, mode: 'insensitive' },
       },
     },
-    include: { service: true },
+    include: {
+      service: {
+        select: {
+          id: true,
+          name: true,
+          startingPrice: true,
+          categoryId: true,
+          subCategoryId: true,
+        },
+      },
+    },
   });
 
   return assignedByName?.service ? toEffective(assignedByName) : null;
@@ -4664,6 +4713,32 @@ export const createHubBooking = async (req: Request, res: Response): Promise<voi
       if (Number.isNaN(timedStart.getTime()) || Number.isNaN(timedEnd.getTime()) || !(timedEnd > timedStart)) {
         sendError(res, 'BAD_REQUEST', 'Selected slot window is invalid', 400);
         return;
+      }
+    }
+
+    // Same capacity pool as customer Book — if the app already took this window, desk cannot.
+    if (timedStart && timedEnd && service.categoryId) {
+      try {
+        const { resolveRequiredProfessionals } = await import('../services/tag.eligibility');
+        const required = await resolveRequiredProfessionals({
+          vendorId: targetVendorId,
+          packageId: bookedPackageId,
+        });
+        await assertTimedSlotCapacity({
+          vendorId: targetVendorId,
+          categoryId: service.categoryId,
+          subCategoryId: service.subCategoryId,
+          packageId: bookedPackageId,
+          startAt: timedStart,
+          endAt: timedEnd,
+          required,
+        });
+      } catch (capErr: any) {
+        if (capErr?.code === 'SLOT_TAKEN') {
+          sendError(res, 'SLOT_TAKEN', capErr.message || SLOT_TAKEN_MESSAGE, 409);
+          return;
+        }
+        throw capErr;
       }
     }
 

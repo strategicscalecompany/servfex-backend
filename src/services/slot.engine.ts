@@ -148,6 +148,55 @@ function canCoverSlot(params: {
   return isFree(params.intervals, params.startAt, params.endAt);
 }
 
+/** Hub catalog jobs that occupy a calendar window (BOM desk + customer share this pool). */
+async function loadHubCatalogWindows(params: {
+  vendorId: string;
+  categoryId: string;
+  subCategoryId?: string | null;
+  packageId?: string | null;
+  dayStart: Date;
+  dayEnd: Date;
+  dateYmd: string;
+  excludeBookingId?: string | null;
+}): Promise<Array<{ start: Date; end: Date }>> {
+  const catalogOr: Array<Record<string, unknown>> = [
+    { service: { categoryId: params.categoryId } },
+  ];
+  if (params.subCategoryId) {
+    catalogOr.push({ service: { subCategoryId: params.subCategoryId } });
+  }
+  if (params.packageId) {
+    catalogOr.push({ packageId: params.packageId });
+  }
+  const rows = await prisma.booking.findMany({
+    where: {
+      vendorId: params.vendorId,
+      status: { in: HUB_SLOT_BOOKED_STATUSES },
+      ...(params.excludeBookingId ? { id: { not: params.excludeBookingId } } : {}),
+      AND: [
+        { OR: catalogOr },
+        {
+          OR: [
+            {
+              scheduledStartAt: { lt: params.dayEnd },
+              scheduledEndAt: { gt: params.dayStart },
+            },
+            { scheduledStartAt: null, scheduledDate: params.dateYmd },
+          ],
+        },
+      ],
+    },
+    select: { scheduledStartAt: true, scheduledEndAt: true },
+  });
+  return rows
+    .filter((b) => b.scheduledStartAt && b.scheduledEndAt)
+    .map((b) => ({ start: b.scheduledStartAt as Date, end: b.scheduledEndAt as Date }));
+}
+
+/**
+ * Free parallel seats for a window — shared by customer Book and BOM desk.
+ * min(eligible pros free on calendar, hub headcount − overlapping catalog jobs).
+ */
 export async function countFreeEligiblePros(params: {
   vendorId: string;
   categoryId: string;
@@ -158,6 +207,7 @@ export async function countFreeEligiblePros(params: {
   /** Ignored for customer slots — capacity uses available hub pros only. */
   requireCheckedIn?: boolean;
   excludeHoldCapacity?: boolean;
+  excludeBookingId?: string | null;
 }): Promise<number> {
   const eligibleIds = await findEligibleEmployeeIds({
     vendorId: params.vendorId,
@@ -171,8 +221,21 @@ export async function countFreeEligiblePros(params: {
   const dateYmd = ymdInBookingTz(params.startAt);
   const windowStart = atLocalTime(dateYmd, DAY_START_HOUR);
   const windowEnd = atLocalTime(dateYmd, DAY_END_HOUR);
-  const busy = await loadBusyIntervals(eligibleIds, windowStart, windowEnd);
-  let free = 0;
+  const [busy, catalogWindows] = await Promise.all([
+    loadBusyIntervals(eligibleIds, windowStart, windowEnd, params.excludeBookingId),
+    loadHubCatalogWindows({
+      vendorId: params.vendorId,
+      categoryId: params.categoryId,
+      subCategoryId: params.subCategoryId,
+      packageId: params.packageId,
+      dayStart: windowStart,
+      dayEnd: windowEnd,
+      dateYmd,
+      excludeBookingId: params.excludeBookingId,
+    }),
+  ]);
+
+  let freePros = 0;
   for (const id of eligibleIds) {
     if (
       canCoverSlot({
@@ -181,9 +244,15 @@ export async function countFreeEligiblePros(params: {
         endAt: params.endAt,
       })
     ) {
-      free++;
+      freePros++;
     }
   }
+
+  const seatsTaken = catalogWindows.filter(
+    (w) =>
+      params.startAt.getTime() < w.end.getTime() && params.endAt.getTime() > w.start.getTime()
+  ).length;
+  let free = Math.min(freePros, Math.max(0, eligibleIds.length - seatsTaken));
 
   // Customer browse/confirm no longer reserves via pre-holds. Hold subtraction is opt-in only.
   if (params.excludeHoldCapacity === false) {
@@ -230,6 +299,7 @@ export async function assertTimedSlotCapacity(params: {
     startAt: params.startAt,
     endAt: params.endAt,
     excludeHoldCapacity: true,
+    excludeBookingId: params.excludeBookingId,
   });
 
   if (free < required) {
@@ -292,15 +362,9 @@ export async function generateAvailableSlots(params: {
         })
   );
 
-  // Capacity = eligible pros free on their calendar, capped by how many hub catalog
-  // jobs already sit in that window (assigned to anyone, or still PENDING).
-  const catalogOr: Array<Record<string, unknown>> = [
-    { service: { categoryId: params.categoryId } },
-  ];
-  if (params.subCategoryId) catalogOr.push({ service: { subCategoryId: params.subCategoryId } });
-  if (params.packageId) catalogOr.push({ packageId: params.packageId });
-
-  const [busy, completedEarly, hubCatalogJobs] = await Promise.all([
+  // Capacity = eligible pros free on calendar, capped by hub catalog jobs in that window
+  // (BOM desk + customer share the same pool via loadHubCatalogWindows).
+  const [busy, completedEarly, catalogWindows] = await Promise.all([
     loadBusyIntervals(eligibleIds, dayStart, busyHorizon, params.excludeBookingId),
     isToday
       ? prisma.booking.findMany({
@@ -320,31 +384,17 @@ export async function generateAvailableSlots(params: {
       : Promise.resolve(
           [] as Array<{ scheduledEndAt: Date | null; employeeId: string | null }>
         ),
-    prisma.booking.findMany({
-      where: {
-        vendorId: params.vendorId,
-        status: { in: HUB_SLOT_BOOKED_STATUSES },
-        ...(params.excludeBookingId ? { id: { not: params.excludeBookingId } } : {}),
-        AND: [
-          { OR: catalogOr },
-          {
-            OR: [
-              {
-                scheduledStartAt: { lt: busyHorizon },
-                scheduledEndAt: { gt: dayStart },
-              },
-              { scheduledStartAt: null, scheduledDate: params.dateYmd },
-            ],
-          },
-        ],
-      },
-      select: { scheduledStartAt: true, scheduledEndAt: true },
+    loadHubCatalogWindows({
+      vendorId: params.vendorId,
+      categoryId: params.categoryId,
+      subCategoryId: params.subCategoryId,
+      packageId: params.packageId,
+      dayStart,
+      dayEnd: busyHorizon,
+      dateYmd: params.dateYmd,
+      excludeBookingId: params.excludeBookingId,
     }),
   ]);
-
-  const catalogWindows = hubCatalogJobs
-    .filter((b) => b.scheduledStartAt && b.scheduledEndAt)
-    .map((b) => ({ start: b.scheduledStartAt as Date, end: b.scheduledEndAt as Date }));
 
   const countFreeForWindow = (startAt: Date, endAt: Date): number => {
     let freePros = 0;
@@ -359,13 +409,10 @@ export async function generateAvailableSlots(params: {
         freePros++;
       }
     }
-    // Parallel hub jobs for this catalog already consume seats (even if the assignee
-    // is not in the eligible tag set — e.g. poorna on bathroom while only Devender is tagged).
     const seatsTaken = catalogWindows.filter(
       (w) => startAt.getTime() < w.end.getTime() && endAt.getTime() > w.start.getTime()
     ).length;
-    const parallelLeft = Math.max(0, eligibleIds.length - seatsTaken);
-    return Math.min(freePros, parallelLeft);
+    return Math.min(freePros, Math.max(0, eligibleIds.length - seatsTaken));
   };
 
   const slots: SlotCandidate[] = [];
