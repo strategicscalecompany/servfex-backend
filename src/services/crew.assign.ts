@@ -243,6 +243,45 @@ export async function writeCrewAssignmentInTx(
     },
   });
 
+  // Customer-app timed claims often create with null expertPayout — apply BOM Account share % here.
+  const payoutRow = await tx.booking.findUnique({
+    where: { id: params.bookingId },
+    select: {
+      id: true,
+      vendorId: true,
+      packageId: true,
+      totalAmount: true,
+      expertPayout: true,
+      helperEmployeeId: true,
+    },
+  });
+  if (payoutRow?.vendorId && payoutRow.packageId) {
+    const existing = payoutRow.expertPayout != null ? Number(payoutRow.expertPayout) : 0;
+    if (!(Number.isFinite(existing) && existing > 0)) {
+      const { resolveExpertPayoutMoney } = await import('./vendor-expert-share.service');
+      const money = await resolveExpertPayoutMoney(
+        payoutRow.vendorId,
+        payoutRow.packageId,
+        payoutRow.totalAmount
+      );
+      if (money) {
+        const split =
+          payoutRow.helperEmployeeId
+            ? (() => {
+                const pool = Number(money);
+                const helper = (Math.round((pool / 2) * 100) / 100).toFixed(2);
+                const lead = (Math.round((pool - Number(helper)) * 100) / 100).toFixed(2);
+                return { helperPayoutAmount: helper, leadPayoutAmount: lead };
+              })()
+            : {};
+        await tx.booking.update({
+          where: { id: payoutRow.id },
+          data: { expertPayout: money, ...split },
+        });
+      }
+    }
+  }
+
   await tx.bookingCrewMember.deleteMany({ where: { bookingId: params.bookingId } });
   await tx.bookingCrewMember.createMany({
     data: params.employeeIds.map((employeeId, idx) => ({

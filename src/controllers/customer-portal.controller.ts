@@ -860,16 +860,12 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
     // Zero GST / taxes and zero extra commission markup on bookings
     const taxes = new Prisma.Decimal(0);
     const totalAmount = basePrice;
-    // Apply Account expert-share cascade at place-time (same as desk assign when payout omitted).
-    let expertPayoutMoney: string | null = null;
-    if (assignedVendorId && actualPackageId) {
-      const { resolveExpertPayoutMoney } = await import('../services/vendor-expert-share.service');
-      expertPayoutMoney = await resolveExpertPayoutMoney(
-        assignedVendorId,
-        actualPackageId,
-        toMoney(totalAmount)
-      );
-    }
+    // BOM Account expert-share % (PACKAGE > SUBCATEGORY > CATEGORY) — required for CUSTOMER_APP.
+    const { resolveExpertPayoutMoney } = await import('../services/vendor-expert-share.service');
+    let expertPayoutMoney: string | null =
+      assignedVendorId && actualPackageId
+        ? await resolveExpertPayoutMoney(assignedVendorId, actualPackageId, toMoney(totalAmount))
+        : null;
     const bookingNumber = `SFX-${Date.now().toString().slice(-6)}-${Math.floor(100 + Math.random() * 900)}`;
     const now = new Date();
     const inRadius = Boolean(matchedVendor);
@@ -1053,6 +1049,28 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
           oldStatus: 'ACCEPTED',
           createStatusHistory: true,
         });
+      }
+
+      // Final guard: if hub matched after place-time resolve missed, stamp BOM share % now.
+      if (!expertPayoutMoney && assignedVendorId && actualPackageId) {
+        expertPayoutMoney = await resolveExpertPayoutMoney(
+          assignedVendorId,
+          actualPackageId,
+          toMoney(totalAmount)
+        );
+      }
+      if (expertPayoutMoney) {
+        const current = await tx.booking.findUnique({
+          where: { id: booking.id },
+          select: { expertPayout: true },
+        });
+        const have = current?.expertPayout != null ? Number(current.expertPayout) : 0;
+        if (!(Number.isFinite(have) && have > 0)) {
+          await tx.booking.update({
+            where: { id: booking.id },
+            data: { expertPayout: expertPayoutMoney },
+          });
+        }
       }
 
       await tx.customerProfile.update({
