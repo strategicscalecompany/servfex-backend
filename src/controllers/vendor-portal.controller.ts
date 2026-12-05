@@ -2306,17 +2306,47 @@ export const getVendorOrders = async (req: Request, res: Response): Promise<void
         };
       } else {
         // Assigned jobs for this professional (hub auto-accepts; WP sees ASSIGNED after hub assigns).
-        where.OR = [
+        // Default feed: all open jobs (any date) so day-after+ never drop, plus recent completed for earnings.
+        const todayKey = ymdInBookingTz();
+        const [ey, em, ed] = todayKey.split('-').map(Number);
+        const completedFromKey = new Date(Date.UTC(ey, em - 1, ed - 30)).toISOString().slice(0, 10);
+        const assignedOr = [
           { employeeId: user.employeeProfile.id },
           { helperEmployeeId: user.employeeProfile.id },
         ];
+        if (!statusQuery) {
+          where.AND = [
+            { OR: assignedOr },
+            {
+              OR: [
+                {
+                  status: {
+                    notIn: ['COMPLETED', 'CANCELLED', 'DECLINED'] as BookingStatus[],
+                  },
+                },
+                {
+                  status: 'COMPLETED' as BookingStatus,
+                  scheduledDate: { gte: completedFromKey },
+                },
+              ],
+            },
+          ];
+        } else if (statusQuery === 'COMPLETED') {
+          where.OR = assignedOr;
+          where.status = 'COMPLETED' as BookingStatus;
+          where.scheduledDate = { gte: completedFromKey };
+        } else {
+          where.OR = assignedOr;
+          where.status = statusQuery as BookingStatus;
+        }
       }
     } else {
       sendError(res, 'NOT_FOUND', 'Vendor or Employee profile not found', 404);
       return;
     }
 
-    if (statusQuery) {
+    // Vendor / manager / sales-manager: optional status filter (employee handled above).
+    if (statusQuery && (isVendor || isManager || (isSalesManager && isTestingWorkflowEnabled()))) {
       where.status = statusQuery as BookingStatus;
     }
 
@@ -2324,7 +2354,7 @@ export const getVendorOrders = async (req: Request, res: Response): Promise<void
       where,
       take: limit,
       skip,
-      orderBy: { scheduledDate: 'desc' },
+      orderBy: [{ scheduledDate: 'asc' }, { createdAt: 'asc' }],
       include: ORDER_LIST_INCLUDE,
     });
 
@@ -3815,15 +3845,18 @@ export const getEmployeeDayBoard = async (req: Request, res: Response): Promise<
 
     const now = new Date();
     const todayKey = ymdInBookingTz(now);
-    // Tomorrow in IST: add 1 calendar day to today's YMD.
+    // Tomorrow / yesterday in IST from today's YMD (avoid server-local calendar drift).
     const [ty, tm, td] = todayKey.split('-').map(Number);
     const tomorrowUtc = new Date(Date.UTC(ty, tm - 1, td + 1));
     const tomorrowKey = tomorrowUtc.toISOString().slice(0, 10);
+    const yesterdayUtc = new Date(Date.UTC(ty, tm - 1, td - 1));
+    const yesterdayKey = yesterdayUtc.toISOString().slice(0, 10);
     const startOfToday = new Date(
       Date.UTC(ty, tm - 1, td, 0, 0, 0, 0) - (5 * 60 + 30) * 60 * 1000
     );
 
-    const dayStatuses = [
+    /** Open / in-flight — never drop day-after+ by limiting to today/tomorrow only. */
+    const openStatuses = [
       'PENDING',
       'ASSIGNED',
       'ACCEPTED',
@@ -3832,8 +3865,6 @@ export const getEmployeeDayBoard = async (req: Request, res: Response): Promise<
       'IN_PROGRESS',
       'AWAITING_CUSTOMER_CONFIRMATION',
       'AWAITING_PAYMENT',
-      'COMPLETED',
-      'CANCELLED',
     ] as const;
 
     const bookingInclude = {
@@ -3850,28 +3881,34 @@ export const getEmployeeDayBoard = async (req: Request, res: Response): Promise<
       customer: { include: { user: { select: { name: true, phone: true } } } },
     } as const;
 
-    const [bookings, recentBookings, activeLive] = await Promise.all([
+    const assignedToEmp = {
+      OR: [{ employeeId: emp.id }, { helperEmployeeId: emp.id }],
+    };
+
+    const [openBookings, yesterdayCompletedBookings, activeLive] = await Promise.all([
       prisma.booking.findMany({
         where: {
-          OR: [{ employeeId: emp.id }, { helperEmployeeId: emp.id }],
-          scheduledDate: { in: [todayKey, tomorrowKey] },
-          status: { in: [...dayStatuses] },
+          ...assignedToEmp,
+          status: { in: [...openStatuses] },
         },
         include: bookingInclude,
         orderBy: [{ scheduledDate: 'asc' }, { createdAt: 'asc' }],
+        take: 300,
       }),
+      // Done jobs: only yesterday (not the full history).
       prisma.booking.findMany({
         where: {
-          OR: [{ employeeId: emp.id }, { helperEmployeeId: emp.id }],
-          status: { in: [...dayStatuses] },
+          ...assignedToEmp,
+          status: 'COMPLETED',
+          scheduledDate: yesterdayKey,
         },
         include: bookingInclude,
-        orderBy: [{ scheduledDate: 'desc' }, { updatedAt: 'desc' }],
-        take: 40,
+        orderBy: [{ updatedAt: 'desc' }],
+        take: 100,
       }),
       prisma.booking.findFirst({
         where: {
-          OR: [{ employeeId: emp.id }, { helperEmployeeId: emp.id }],
+          ...assignedToEmp,
           status: {
             in: ['ON_THE_WAY', 'ARRIVED', 'IN_PROGRESS', 'AWAITING_CUSTOMER_CONFIRMATION'],
           },
@@ -3881,7 +3918,8 @@ export const getEmployeeDayBoard = async (req: Request, res: Response): Promise<
       }),
     ]);
 
-    const mapOrder = (b: (typeof bookings)[number] | NonNullable<typeof activeLive>) => {
+    type BoardBooking = (typeof openBookings)[number] | NonNullable<typeof activeLive>;
+    const mapOrder = (b: BoardBooking) => {
       const destLat =
         (typeof b.serviceLatitude === 'number' && b.serviceLatitude !== 0
           ? b.serviceLatitude
@@ -3934,18 +3972,37 @@ export const getEmployeeDayBoard = async (req: Request, res: Response): Promise<
       };
     };
 
-    const today = bookings.filter((b) => b.scheduledDate === todayKey).map(mapOrder);
-    const tomorrow = bookings.filter((b) => b.scheduledDate === tomorrowKey).map(mapOrder);
-    const recentOrders = recentBookings.map(mapOrder);
+    const overdue = openBookings
+      .filter((b) => {
+        const d = (b.scheduledDate || '').trim();
+        return !d || d < todayKey;
+      })
+      .map(mapOrder);
+    const today = openBookings.filter((b) => b.scheduledDate === todayKey).map(mapOrder);
+    const tomorrow = openBookings.filter((b) => b.scheduledDate === tomorrowKey).map(mapOrder);
+    const upcoming = openBookings
+      .filter((b) => {
+        const d = (b.scheduledDate || '').trim();
+        return d > tomorrowKey;
+      })
+      .map(mapOrder);
+    const yesterdayCompleted = yesterdayCompletedBookings.map(mapOrder);
+    // Compat: flat list for older clients — open (date asc) then yesterday completed.
+    const recentOrders = [...overdue, ...today, ...tomorrow, ...upcoming, ...yesterdayCompleted];
     // Never treat a past-grace job as the live "active" Ongoing job (map/route + label).
-    const isLiveActive = (b: { status: string; scheduledDate: string; scheduledTimeSlot: string; scheduledStartAt: Date | null; scheduledEndAt: Date | null }) =>
+    const isLiveActive = (b: {
+      status: string;
+      scheduledDate: string;
+      scheduledTimeSlot: string;
+      scheduledStartAt: Date | null;
+      scheduledEndAt: Date | null;
+    }) =>
       ['ON_THE_WAY', 'ARRIVED', 'IN_PROGRESS', 'AWAITING_CUSTOMER_CONFIRMATION'].includes(b.status) &&
       !isJobPastGrace(b, now);
 
     const activeRaw =
       (activeLive && isLiveActive(activeLive) ? activeLive : null) ||
-      bookings.find((b) => isLiveActive(b)) ||
-      recentBookings.find((b) => isLiveActive(b)) ||
+      openBookings.find((b) => isLiveActive(b)) ||
       null;
 
     const timing = computeShiftTiming(emp.hubCheckedInAt, now, emp.postShiftReturnDeadlineAt);
@@ -3982,8 +4039,11 @@ export const getEmployeeDayBoard = async (req: Request, res: Response): Promise<
         postShiftReturnDeadlineAt: emp.postShiftReturnDeadlineAt,
       },
       activeOrder: activeRaw ? mapOrder(activeRaw) : null,
+      overdueOrders: overdue,
       todayOrders: today,
       tomorrowOrders: tomorrow,
+      upcomingOrders: upcoming,
+      yesterdayCompletedOrders: yesterdayCompleted,
       recentOrders,
     });
   } catch (err: any) {
