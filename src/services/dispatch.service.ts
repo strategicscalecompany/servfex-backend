@@ -79,16 +79,16 @@ async function countActiveJobsInSlot(
     excludeBookingId: string;
   }
 ): Promise<number> {
-  const base = {
+  const baseWhere: Prisma.BookingWhereInput = {
     id: { not: slot.excludeBookingId },
     status: { in: ACTIVE_JOB_STATUSES },
     OR: [{ employeeId }, { helperEmployeeId: employeeId }],
-  } as const;
+  };
 
   if (slot.scheduledStartAt && slot.scheduledEndAt) {
     return tx.booking.count({
       where: {
-        ...base,
+        ...baseWhere,
         scheduledStartAt: { lt: slot.scheduledEndAt },
         scheduledEndAt: { gt: slot.scheduledStartAt },
       },
@@ -98,7 +98,7 @@ async function countActiveJobsInSlot(
   // Legacy rows without timed windows — fall back to exact label match.
   return tx.booking.count({
     where: {
-      ...base,
+      ...baseWhere,
       scheduledDate: slot.scheduledDate,
       scheduledTimeSlot: slot.scheduledTimeSlot,
     },
