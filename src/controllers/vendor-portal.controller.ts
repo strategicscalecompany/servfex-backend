@@ -2363,9 +2363,11 @@ export const getVendorOrders = async (req: Request, res: Response): Promise<void
       isManager,
       employeeId,
     };
+    const { ensureExpertPayoutPersisted } = await import('../services/vendor-expert-share.service');
     const sanitizedOrders = await Promise.all(
       orders.map(async (o) => {
-        const base = sanitizeOrderForViewer(o, viewer);
+        const withPayout = await ensureExpertPayoutPersisted(o);
+        const base = sanitizeOrderForViewer(withPayout, viewer);
         const primaryId = (o as { visitChainPrimaryId?: string | null }).visitChainPrimaryId || null;
         const cartGroupId = (o as { cartGroupId?: string | null }).cartGroupId || null;
         type ChainRow = {
@@ -2499,12 +2501,15 @@ export const getVendorOrderById = async (req: Request, res: Response): Promise<v
       return;
     }
 
+    const { ensureExpertPayoutPersisted } = await import('../services/vendor-expert-share.service');
+    const orderWithPayout = await ensureExpertPayoutPersisted(order);
+
     const viewer = {
       isVendor,
       isManager,
       employeeId,
     };
-    const sanitizedOrder = sanitizeOrderForViewer(order, viewer);
+    const sanitizedOrder = sanitizeOrderForViewer(orderWithPayout, viewer);
     const { loadVisitChain, visitChainDto, sumChainAmount } = await import('../services/booking-visit-chain');
     let chain = await loadVisitChain(order.id);
 

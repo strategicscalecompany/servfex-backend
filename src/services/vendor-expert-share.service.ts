@@ -101,6 +101,32 @@ export async function resolveExpertPayoutMoney(
   return asDecimal(payout).gt(0) ? payout : null;
 }
 
+/**
+ * Persist missing expertPayout from Account share cascade so list/detail always fetch the real fare.
+ * No-op when already set or no share configured.
+ */
+export async function ensureExpertPayoutPersisted<T extends {
+  id: string;
+  vendorId?: string | null;
+  packageId?: string | null;
+  totalAmount?: string | number | null;
+  expertPayout?: string | number | null;
+}>(order: T): Promise<T> {
+  if (!order?.id) return order;
+  if (order.expertPayout != null && asDecimal(order.expertPayout).gt(0)) return order;
+  const money = await resolveExpertPayoutMoney(
+    order.vendorId,
+    order.packageId,
+    order.totalAmount ?? 0
+  );
+  if (!money) return order;
+  await prisma.booking.update({
+    where: { id: order.id },
+    data: { expertPayout: money },
+  });
+  return { ...order, expertPayout: money };
+}
+
 type ShareMap = Map<string, string>;
 
 function shareKey(scopeType: string, scopeId: string) {
