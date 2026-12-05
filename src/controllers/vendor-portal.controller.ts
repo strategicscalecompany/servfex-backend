@@ -2278,11 +2278,18 @@ export const getVendorOrders = async (req: Request, res: Response): Promise<void
     const userId = req.user!.userId;
     const statusQuery = typeof req.query.status === 'string' ? req.query.status : undefined;
     const page = parseInt(String(req.query.page || '1'), 10) || 1;
-    const limit = Math.min(Math.max(parseInt(String(req.query.limit || '20'), 10) || 20, 1), 100);
-    const skip = (page - 1) * limit;
 
     const actor = await resolvePortalActor(userId);
     const { user, isVendor, isManager, employeeId, isSalesManager } = actor;
+    // Experts need every assigned booking (any scheduled date) — allow a higher page size.
+    const isExpertViewer = Boolean(user?.employeeProfile && !isVendor && !isManager && !isSalesManager);
+    const maxLimit = isExpertViewer ? 500 : 100;
+    const defaultLimit = isExpertViewer ? 500 : 20;
+    const limit = Math.min(
+      Math.max(parseInt(String(req.query.limit || String(defaultLimit)), 10) || defaultLimit, 1),
+      maxLimit
+    );
+    const skip = (page - 1) * limit;
 
     let where: any = {};
     if (isVendor || isManager) {
@@ -2305,11 +2312,7 @@ export const getVendorOrders = async (req: Request, res: Response): Promise<void
           bookingSource: 'SALES_MANAGER',
         };
       } else {
-        // Assigned jobs for this professional (hub auto-accepts; WP sees ASSIGNED after hub assigns).
-        // Default feed: all open jobs (any date) so day-after+ never drop, plus recent completed for earnings.
-        const todayKey = ymdInBookingTz();
-        const [ey, em, ed] = todayKey.split('-').map(Number);
-        const completedFromKey = new Date(Date.UTC(ey, em - 1, ed - 30)).toISOString().slice(0, 10);
+        // All jobs assigned to this expert — no scheduledDate window.
         const assignedOr = [
           { employeeId: user.employeeProfile.id },
           { helperEmployeeId: user.employeeProfile.id },
@@ -2318,23 +2321,11 @@ export const getVendorOrders = async (req: Request, res: Response): Promise<void
           where.AND = [
             { OR: assignedOr },
             {
-              OR: [
-                {
-                  status: {
-                    notIn: ['COMPLETED', 'CANCELLED', 'DECLINED'] as BookingStatus[],
-                  },
-                },
-                {
-                  status: 'COMPLETED' as BookingStatus,
-                  scheduledDate: { gte: completedFromKey },
-                },
-              ],
+              status: {
+                notIn: ['CANCELLED', 'DECLINED'] as BookingStatus[],
+              },
             },
           ];
-        } else if (statusQuery === 'COMPLETED') {
-          where.OR = assignedOr;
-          where.status = 'COMPLETED' as BookingStatus;
-          where.scheduledDate = { gte: completedFromKey };
         } else {
           where.OR = assignedOr;
           where.status = statusQuery as BookingStatus;
@@ -3854,8 +3845,6 @@ export const getEmployeeDayBoard = async (req: Request, res: Response): Promise<
     const [ty, tm, td] = todayKey.split('-').map(Number);
     const tomorrowUtc = new Date(Date.UTC(ty, tm - 1, td + 1));
     const tomorrowKey = tomorrowUtc.toISOString().slice(0, 10);
-    const yesterdayUtc = new Date(Date.UTC(ty, tm - 1, td - 1));
-    const yesterdayKey = yesterdayUtc.toISOString().slice(0, 10);
     const startOfToday = new Date(
       Date.UTC(ty, tm - 1, td, 0, 0, 0, 0) - (5 * 60 + 30) * 60 * 1000
     );
@@ -3890,7 +3879,7 @@ export const getEmployeeDayBoard = async (req: Request, res: Response): Promise<
       OR: [{ employeeId: emp.id }, { helperEmployeeId: emp.id }],
     };
 
-    const [openBookings, yesterdayCompletedBookings, activeLive] = await Promise.all([
+    const [openBookings, completedBookings, activeLive] = await Promise.all([
       prisma.booking.findMany({
         where: {
           ...assignedToEmp,
@@ -3898,18 +3887,17 @@ export const getEmployeeDayBoard = async (req: Request, res: Response): Promise<
         },
         include: bookingInclude,
         orderBy: [{ scheduledDate: 'asc' }, { createdAt: 'asc' }],
-        take: 300,
+        take: 500,
       }),
-      // Done jobs: only yesterday (not the full history).
+      // All completed jobs for this expert — no scheduledDate window.
       prisma.booking.findMany({
         where: {
           ...assignedToEmp,
           status: 'COMPLETED',
-          scheduledDate: yesterdayKey,
         },
         include: bookingInclude,
-        orderBy: [{ updatedAt: 'desc' }],
-        take: 100,
+        orderBy: [{ scheduledDate: 'desc' }, { updatedAt: 'desc' }],
+        take: 500,
       }),
       prisma.booking.findFirst({
         where: {
@@ -3991,9 +3979,9 @@ export const getEmployeeDayBoard = async (req: Request, res: Response): Promise<
         return d > tomorrowKey;
       })
       .map(mapOrder);
-    const yesterdayCompleted = yesterdayCompletedBookings.map(mapOrder);
-    // Compat: flat list for older clients — open (date asc) then yesterday completed.
-    const recentOrders = [...overdue, ...today, ...tomorrow, ...upcoming, ...yesterdayCompleted];
+    const completed = completedBookings.map(mapOrder);
+    // Compat: flat list for older clients — open (date asc) then all completed (date desc).
+    const recentOrders = [...overdue, ...today, ...tomorrow, ...upcoming, ...completed];
     // Never treat a past-grace job as the live "active" Ongoing job (map/route + label).
     const isLiveActive = (b: {
       status: string;
@@ -4048,7 +4036,8 @@ export const getEmployeeDayBoard = async (req: Request, res: Response): Promise<
       todayOrders: today,
       tomorrowOrders: tomorrow,
       upcomingOrders: upcoming,
-      yesterdayCompletedOrders: yesterdayCompleted,
+      yesterdayCompletedOrders: completed,
+      completedOrders: completed,
       recentOrders,
     });
   } catch (err: any) {
