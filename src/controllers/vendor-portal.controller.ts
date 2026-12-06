@@ -1884,6 +1884,8 @@ function periodBoundsIst(period: string, fromYmd?: string | null, toYmd?: string
     const tomorrow = addDaysYmd(today, 1);
     return { from: tomorrow, to: tomorrow };
   }
+  // BOM Attention: long lookback for schedule-expired open jobs.
+  if (p === 'attention') return { from: addDaysYmd(today, -730), to: today };
   if (p === 'week') return { from: addDaysYmd(today, -6), to: today };
   if (p === 'month') {
     const [y, m] = today.split('-').map(Number);
@@ -2058,16 +2060,25 @@ export const getManagerHubBoard = async (req: Request, res: Response): Promise<v
       },
     ];
 
-    // List: date-window + joins (≤120). Search: broader scan. Stats: light window, no joins.
+    const isAttention = (period || '').toLowerCase() === 'attention';
+    const attentionTerminal = ['COMPLETED', 'CANCELLED', 'DECLINED'] as const;
+    // Attention: open jobs through today (past days + same-day grace); FE keeps Needs reschedule.
+    const attentionWhere = {
+      vendorId: { in: hubIds },
+      status: { notIn: [...attentionTerminal] },
+      scheduledDate: { gte: from, lte: today },
+    };
+
+    // List: date-window + joins (≤120). Search/attention: broader scan. Stats: light window, no joins.
     const [bookings, statsSource] = await Promise.all([
       prisma.booking.findMany({
         where: {
           vendorId: { in: hubIds },
-          ...(qRaw ? {} : { OR: periodListOr }),
+          ...(qRaw ? {} : isAttention ? attentionWhere : { OR: periodListOr }),
         },
         select: hubBoardSelect,
-        orderBy: [{ updatedAt: 'desc' }, { createdAt: 'desc' }],
-        take: qRaw ? 400 : 120,
+        orderBy: [{ scheduledDate: 'desc' }, { updatedAt: 'desc' }, { createdAt: 'desc' }],
+        take: qRaw || isAttention ? 400 : 120,
       }),
       prisma.booking.findMany({
         where: {
@@ -2157,9 +2168,20 @@ export const getManagerHubBoard = async (req: Request, res: Response): Promise<v
     };
 
     // Period chips filter the result list; search ignores the chip and scans the hub.
+    // Attention: already scoped in DB to open + past schedule day; keep rows with expired day.
     let filtered = qRaw
       ? bookings.filter((b) => matchesQuery(b, qRaw))
-      : bookings.filter((b) => inRange(dayKey(b), from, to));
+      : isAttention
+        ? bookings.filter((b) => {
+            const day = dayKey(b);
+            const st = String(b.status || '').toUpperCase();
+            return (
+              Boolean(day) &&
+              day <= today &&
+              !attentionTerminal.includes(st as (typeof attentionTerminal)[number])
+            );
+          })
+        : bookings.filter((b) => inRange(dayKey(b), from, to));
 
     filtered.sort((a, b) => {
       const da = `${dayKey(a)}|${a.scheduledTimeSlot || ''}`;
