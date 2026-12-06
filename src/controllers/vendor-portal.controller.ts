@@ -79,6 +79,10 @@ import {
   SLOT_TAKEN_MESSAGE,
 } from '../services/slot.engine';
 import {
+  resolveSchedule,
+  toScheduleApiPayload,
+} from '../services/hub-catalog-schedule.service';
+import {
   claimFreeCrewOrThrow,
   writeCrewAssignmentInTx,
 } from '../services/crew.assign';
@@ -2426,7 +2430,7 @@ export const getDeskPackageSlots = async (req: Request, res: Response): Promise<
       packageDurationText: pkg.duration,
       serviceDurationText: pkg.service.durationText,
     });
-    const [slots, bookedWindows] = await Promise.all([
+    const [slots, bookedWindows, schedule] = await Promise.all([
       generateAvailableSlots({
         vendorId,
         categoryId: pkg.service.categoryId,
@@ -2441,6 +2445,11 @@ export const getDeskPackageSlots = async (req: Request, res: Response): Promise<
         subCategoryId: pkg.service.subCategoryId,
         packageId: pkg.id,
         dateYmd: date,
+      }),
+      resolveSchedule({
+        vendorId,
+        categoryId: pkg.service.categoryId,
+        subCategoryId: pkg.service.subCategoryId,
       }),
     ]);
 
@@ -2462,6 +2471,7 @@ export const getDeskPackageSlots = async (req: Request, res: Response): Promise<
       packageId: pkg.id,
       durationMinutes,
       durationLabel: (pkg.duration || pkg.service.durationText || '').trim() || null,
+      schedule: toScheduleApiPayload(schedule),
     });
   } catch (err: any) {
     sendError(res, 'INTERNAL_SERVER_ERROR', err.message, 500);
@@ -6552,7 +6562,7 @@ export const getHubOrderAvailableSlots = async (req: Request, res: Response): Pr
       serviceDurationText: booking.service.durationText,
     });
 
-    const [slots, bookedWindows] = await Promise.all([
+    const [slots, bookedWindows, schedule] = await Promise.all([
       generateAvailableSlots({
         vendorId: booking.vendorId,
         categoryId: booking.service.categoryId,
@@ -6569,6 +6579,11 @@ export const getHubOrderAvailableSlots = async (req: Request, res: Response): Pr
         packageId: booking.packageId,
         dateYmd: date,
         excludeBookingId: booking.id,
+      }),
+      resolveSchedule({
+        vendorId: booking.vendorId,
+        categoryId: booking.service.categoryId,
+        subCategoryId: booking.service.subCategoryId,
       }),
     ]);
 
@@ -6592,6 +6607,7 @@ export const getHubOrderAvailableSlots = async (req: Request, res: Response): Pr
       durationLabel:
         (booking.package?.duration || booking.service.durationText || '').trim() || null,
       bookingId: booking.id,
+      schedule: toScheduleApiPayload(schedule),
     });
   } catch (err: any) {
     sendError(res, 'INTERNAL_SERVER_ERROR', err.message, 500);

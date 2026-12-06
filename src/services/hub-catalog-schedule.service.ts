@@ -40,6 +40,17 @@ export function defaultHubSchedule(): ResolvedHubSchedule {
   };
 }
 
+/** Client board bounds — apps must not hardcode 09:00–18:00. */
+export function toScheduleApiPayload(schedule: ResolvedHubSchedule) {
+  return {
+    dayStartMinute: schedule.dayStartMinute,
+    dayEndMinute: schedule.dayEndMinute,
+    cutoffMinutes: schedule.cutoffMinutes,
+    checkInGraceMinutes: schedule.checkInGraceMinutes,
+    source: schedule.source,
+  };
+}
+
 function normalizeSubKey(subCategoryId?: string | null): string {
   return (subCategoryId || '').trim();
 }

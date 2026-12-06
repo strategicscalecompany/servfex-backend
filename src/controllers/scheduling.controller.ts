@@ -13,6 +13,10 @@ import {
   listAvailableDates,
   resolveBookingDurationMinutes,
 } from '../services/slot.engine';
+import {
+  resolveSchedule,
+  toScheduleApiPayload,
+} from '../services/hub-catalog-schedule.service';
 import { createSlotHold, holdToDisplay, SlotHoldError } from '../services/slot.hold';
 import {
   listFreeCheckedInSubstitutes,
@@ -226,7 +230,7 @@ export const getAvailableSlots = async (req: Request, res: Response): Promise<vo
       packageId: pkg?.id,
       assignedCount: eligiblePros.length,
     });
-    const [slots, bookedWindows] = await Promise.all([
+    const [slots, bookedWindows, schedule] = await Promise.all([
       generateAvailableSlots({
         vendorId: resolved.vendorId,
         categoryId: resolved.service.categoryId,
@@ -244,6 +248,11 @@ export const getAvailableSlots = async (req: Request, res: Response): Promise<vo
         packageId: pkg?.id,
         dateYmd: date,
         eligibleIds: eligiblePros,
+      }),
+      resolveSchedule({
+        vendorId: resolved.vendorId,
+        categoryId: resolved.service.categoryId,
+        subCategoryId: resolved.service.subCategoryId,
       }),
     ]);
     console.log(
@@ -275,6 +284,8 @@ export const getAvailableSlots = async (req: Request, res: Response): Promise<vo
       durationLabel,
       requiredProfessionals,
       eligiblePros: eligiblePros.length,
+      /** Authoritative hub window for client day boards (BOM Slots Start/End/Cutoff). */
+      schedule: toScheduleApiPayload(schedule),
       ...(emptyReason ? { emptyReason } : {}),
     });
   } catch (err) {
