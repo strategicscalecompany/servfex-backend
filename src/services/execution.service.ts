@@ -1029,7 +1029,9 @@ export async function confirmUpiCollection(userId: string, bookingId: string, ut
     throw err;
   }
 
-  void emitBookingRefresh(bookingId, { reason: 'UPI_PAID' });
+  for (const id of chainIds) {
+    void emitBookingRefresh(id, { reason: 'UPI_PAID' });
+  }
   return {
     bookingId,
     paymentStatus: 'PAID',

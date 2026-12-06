@@ -3745,7 +3745,9 @@ export const recordCashCollection = async (req: Request, res: Response): Promise
       return b;
     });
 
-    void emitBookingRefresh(id);
+    for (const memberId of chainIds) {
+      void emitBookingRefresh(memberId, { reason: 'CASH_PAID' });
+    }
     sendSuccess(res, { order: updated, message: 'Cash collection recorded successfully.' }, 200);
   } catch (err: any) {
     sendError(res, 'INTERNAL_SERVER_ERROR', err.message, 500);
