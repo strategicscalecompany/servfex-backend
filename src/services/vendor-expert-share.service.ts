@@ -24,7 +24,7 @@ function normalizePercent(raw: unknown): string | null {
  * Resolve expert share for a package: PACKAGE > SUBCATEGORY > CATEGORY.
  */
 export async function resolveExpertPercent(
-  vendorId: string,
+  vendorId: string | null | undefined,
   packageId: string | null | undefined
 ): Promise<ResolvedExpertShare> {
   if (!vendorId || !packageId) {
@@ -101,9 +101,16 @@ export async function resolveExpertPayoutMoney(
   return asDecimal(payout).gt(0) ? payout : null;
 }
 
+export type ExpertPayoutEnsureResult<T> = T & {
+  expertSharePercent?: string | null;
+  expertShareInheritedFrom?: ExpertShareScopeType | null;
+};
+
 /**
- * Persist missing expertPayout from Account share cascade so list/detail always fetch the real fare.
- * No-op when already set or no share configured.
+ * Persist expertPayout from Account share cascade (PACKAGE > SUBCATEGORY > CATEGORY).
+ * - Default: fill only when missing/zero.
+ * - forceSync (order detail): rewrite when hub share % is configured so UI matches BOM routing,
+ *   including cases where a stale full-fare payout was stored.
  */
 export async function ensureExpertPayoutPersisted<T extends {
   id: string;
@@ -111,20 +118,60 @@ export async function ensureExpertPayoutPersisted<T extends {
   packageId?: string | null;
   totalAmount?: string | number | null;
   expertPayout?: string | number | null;
-}>(order: T): Promise<T> {
+}>(
+  order: T,
+  opts?: { forceSync?: boolean }
+): Promise<ExpertPayoutEnsureResult<T>> {
   if (!order?.id) return order;
-  if (order.expertPayout != null && asDecimal(order.expertPayout).gt(0)) return order;
-  const money = await resolveExpertPayoutMoney(
-    order.vendorId,
-    order.packageId,
-    order.totalAmount ?? 0
-  );
-  if (!money) return order;
+  const resolved = await resolveExpertPercent(order.vendorId, order.packageId);
+  if (resolved.expertPercent == null) {
+    return {
+      ...order,
+      expertSharePercent: null,
+      expertShareInheritedFrom: null,
+    };
+  }
+
+  const money = computeExpertPayoutFromPercent(order.totalAmount ?? 0, resolved.expertPercent);
+  if (!asDecimal(money).gt(0)) {
+    return {
+      ...order,
+      expertSharePercent: resolved.expertPercent,
+      expertShareInheritedFrom: resolved.inheritedFrom,
+    };
+  }
+
+  const existing =
+    order.expertPayout != null && String(order.expertPayout).trim() !== ''
+      ? asDecimal(order.expertPayout)
+      : asDecimal(0);
+  const target = asDecimal(money);
+  const total = asDecimal(order.totalAmount ?? 0);
+  const looksLikeFullFare = existing.gt(0) && total.gt(0) && existing.eq(total);
+  const mismatch = existing.gt(0) && !existing.eq(target);
+  const shouldWrite =
+    existing.lte(0) ||
+    (opts?.forceSync === true && (mismatch || looksLikeFullFare)) ||
+    looksLikeFullFare;
+
+  if (!shouldWrite) {
+    return {
+      ...order,
+      expertSharePercent: resolved.expertPercent,
+      expertShareInheritedFrom: resolved.inheritedFrom,
+    };
+  }
+
   await prisma.booking.update({
     where: { id: order.id },
     data: { expertPayout: money },
   });
-  return { ...order, expertPayout: money };
+  return {
+    ...order,
+    expertPayout: money,
+    expertSharePercent: resolved.expertPercent,
+    expertShareInheritedFrom: resolved.inheritedFrom,
+  };
 }
 
 type ShareMap = Map<string, string>;

@@ -2679,16 +2679,47 @@ export const getVendorOrderById = async (req: Request, res: Response): Promise<v
     }
 
     const { ensureExpertPayoutPersisted } = await import('../services/vendor-expert-share.service');
-    const orderWithPayout = await ensureExpertPayoutPersisted(order);
+    // BOM/Partner detail must follow Account expert-share % (not a stale full-fare payout).
+    const forcePayoutSync = Boolean(isManager || isVendor);
+    let orderWithPayout = await ensureExpertPayoutPersisted(order, {
+      forceSync: forcePayoutSync,
+    });
 
     const viewer = {
       isVendor,
       isManager,
       employeeId,
     };
-    const sanitizedOrder = sanitizeOrderForViewer(orderWithPayout, viewer);
     const { loadVisitChain, visitChainDto, sumChainAmount } = await import('../services/booking-visit-chain');
     let chain = await loadVisitChain(order.id);
+
+    // Visit chains: reconcile every sibling so detail total matches Account % routing.
+    if (forcePayoutSync && chain.length >= 2) {
+      chain = await Promise.all(
+        chain.map(async (sibling) => {
+          const synced = await ensureExpertPayoutPersisted(sibling, { forceSync: true });
+          return {
+            ...sibling,
+            expertPayout:
+              synced.expertPayout != null ? String(synced.expertPayout) : sibling.expertPayout,
+          };
+        })
+      );
+      const primarySynced = chain.find((c) => c.id === order.id) || chain[0];
+      if (primarySynced) {
+        orderWithPayout = {
+          ...orderWithPayout,
+          expertPayout: primarySynced.expertPayout ?? orderWithPayout.expertPayout,
+        };
+      }
+    }
+
+    const visitChainExpertPayout =
+      chain.length >= 2
+        ? toMoney(sumMoney(chain.map((c) => c.expertPayout ?? 0)))
+        : null;
+
+    const sanitizedOrder = sanitizeOrderForViewer(orderWithPayout, viewer);
 
     // BOM / hub partner: ensure PINs exist so detail always shows start / completion codes.
     let managerPins: {
@@ -2729,7 +2760,10 @@ export const getVendorOrderById = async (req: Request, res: Response): Promise<v
       ...sanitizedOrder,
       ...visitChainDto(chain),
       visitChainTotalAmount: chain.length >= 2 ? sumChainAmount(chain) : sanitizedOrder.totalAmount,
+      visitChainExpertPayout,
       ...managerPins,
+      expertSharePercent: orderWithPayout.expertSharePercent ?? null,
+      expertShareInheritedFrom: orderWithPayout.expertShareInheritedFrom ?? null,
     });
 
     sendSuccess(res, { order: orderWithPackages }, 200);
