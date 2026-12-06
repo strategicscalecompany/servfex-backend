@@ -142,7 +142,7 @@ export async function resolveDayBounds(params: {
   return dayBoundsFromSchedule(params.dateYmd, schedule);
 }
 
-/** Earliest category-level Start on the hub (for attendance); else default 09:00. */
+/** Earliest category-level Start on the hub (BOM overview / no catalog); else default 09:00. */
 export async function resolveHubCheckInStart(vendorId: string): Promise<{
   dayStartMinute: number;
   checkInGraceMinutes: number;
@@ -171,6 +171,89 @@ export async function resolveHubCheckInStart(vendorId: string): Promise<{
     dayStartMinute: best.dayStartMinute,
     checkInGraceMinutes:
       best.checkInGraceMinutes > 0 ? best.checkInGraceMinutes : CHECK_IN_GRACE_MINUTES,
+  };
+}
+
+/**
+ * Expert check-in = earliest Start among catalogs they are assigned to
+ * (subcategory override → category → default), grace always +30 from that Start.
+ * No catalog assignment → hub category Start (same as resolveHubCheckInStart).
+ */
+export async function resolveEmployeeCheckInStart(params: {
+  vendorId: string;
+  employeeId: string;
+}): Promise<{
+  dayStartMinute: number;
+  checkInGraceMinutes: number;
+  source: 'employee_catalog' | 'hub' | 'default';
+}> {
+  const { vendorId, employeeId } = params;
+  if (!vendorId || !employeeId) {
+    return { ...defaultHubSchedule(), source: 'default' };
+  }
+
+  const [subRows, pkgRows] = await Promise.all([
+    prisma.employeeSubCategory.findMany({
+      where: { employeeId },
+      select: {
+        subCategoryId: true,
+        subCategory: { select: { categoryId: true } },
+      },
+    }),
+    prisma.employeePackage.findMany({
+      where: { employeeId },
+      select: {
+        package: {
+          select: {
+            service: { select: { categoryId: true, subCategoryId: true } },
+          },
+        },
+      },
+    }),
+  ]);
+
+  const keys = new Map<string, { categoryId: string; subCategoryId: string | null }>();
+  for (const row of subRows) {
+    const categoryId = row.subCategory?.categoryId;
+    if (!categoryId) continue;
+    const subCategoryId = row.subCategoryId || null;
+    keys.set(`${categoryId}::${subCategoryId || ''}`, { categoryId, subCategoryId });
+  }
+  for (const row of pkgRows) {
+    const service = row.package?.service;
+    if (!service?.categoryId) continue;
+    const categoryId = service.categoryId;
+    const subCategoryId = service.subCategoryId || null;
+    keys.set(`${categoryId}::${subCategoryId || ''}`, { categoryId, subCategoryId });
+  }
+
+  if (keys.size === 0) {
+    const hub = await resolveHubCheckInStart(vendorId);
+    return { ...hub, source: 'hub' };
+  }
+
+  let best: ResolvedHubSchedule | null = null;
+  for (const key of keys.values()) {
+    const resolved = await resolveSchedule({
+      vendorId,
+      categoryId: key.categoryId,
+      subCategoryId: key.subCategoryId,
+    });
+    if (!best || resolved.dayStartMinute < best.dayStartMinute) {
+      best = resolved;
+    }
+  }
+
+  if (!best) {
+    const hub = await resolveHubCheckInStart(vendorId);
+    return { ...hub, source: 'hub' };
+  }
+
+  return {
+    dayStartMinute: best.dayStartMinute,
+    checkInGraceMinutes:
+      best.checkInGraceMinutes > 0 ? best.checkInGraceMinutes : CHECK_IN_GRACE_MINUTES,
+    source: 'employee_catalog',
   };
 }
 

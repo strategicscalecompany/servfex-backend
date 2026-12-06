@@ -70,15 +70,37 @@ export function getCheckInWindowBounds(now: Date = new Date()) {
   return { ymd, windowStart, windowEnd };
 }
 
-/** Hub check-in window from BOM Slots (earliest category Start + grace), else 09:00–09:30. */
+function formatIstCheckInWindowLabel(windowStart: Date, windowEnd: Date): string {
+  const opts: Intl.DateTimeFormatOptions = {
+    hour: 'numeric',
+    minute: '2-digit',
+    hour12: true,
+    timeZone: 'Asia/Kolkata',
+  };
+  const open = windowStart.toLocaleTimeString('en-IN', opts);
+  const close = windowEnd.toLocaleTimeString('en-IN', opts);
+  return `${open} – ${close} IST`;
+}
+
+/**
+ * Check-in window from BOM Slots.
+ * Pass employeeId so Start follows that pro's assigned subcategory/package schedules
+ * (earliest among theirs + 30m grace). Without employeeId → hub category Start / 09:00.
+ */
 export async function getCheckInWindowBoundsForHub(
   vendorId: string | null | undefined,
-  now: Date = new Date()
+  now: Date = new Date(),
+  employeeId?: string | null
 ) {
   const ymd = ymdInBookingTz(now);
   if (!vendorId) return getCheckInWindowBounds(now);
-  const { resolveHubCheckInStart } = await import('./hub-catalog-schedule.service');
-  const hub = await resolveHubCheckInStart(vendorId);
+  const {
+    resolveHubCheckInStart,
+    resolveEmployeeCheckInStart,
+  } = await import('./hub-catalog-schedule.service');
+  const hub = employeeId
+    ? await resolveEmployeeCheckInStart({ vendorId, employeeId })
+    : await resolveHubCheckInStart(vendorId);
   const startH = Math.floor(hub.dayStartMinute / 60);
   const startM = hub.dayStartMinute % 60;
   const windowStart = atLocalTime(ymd, startH, startM);
@@ -95,9 +117,10 @@ export function classifyCheckInWindow(now: Date = new Date()): CheckInWindowPhas
 
 export async function classifyCheckInWindowForHub(
   vendorId: string | null | undefined,
-  now: Date = new Date()
+  now: Date = new Date(),
+  employeeId?: string | null
 ): Promise<CheckInWindowPhase> {
-  const { windowStart, windowEnd } = await getCheckInWindowBoundsForHub(vendorId, now);
+  const { windowStart, windowEnd } = await getCheckInWindowBoundsForHub(vendorId, now, employeeId);
   if (now < windowStart) return 'too_early';
   if (now <= windowEnd) return 'open';
   return 'late';
@@ -1061,7 +1084,8 @@ export async function getHubAttendanceStatus(userId: string) {
   const checkedIn = Boolean(profile.hubCheckedInAt);
   const timing = computeShiftTiming(profile.hubCheckedInAt, new Date(), profile.postShiftReturnDeadlineAt);
   const isLateWorker = isLateWorkerFlagged(profile.lateWorkerFlaggedAt);
-  const phase = await classifyCheckInWindowForHub(profile.vendor.id);
+  const bounds = await getCheckInWindowBoundsForHub(profile.vendor.id, new Date(), profile.id);
+  const phase = await classifyCheckInWindowForHub(profile.vendor.id, new Date(), profile.id);
   const suspended = profile.user.status === 'SUSPENDED';
   return {
     checkedIn,
@@ -1099,7 +1123,7 @@ export async function getHubAttendanceStatus(userId: string) {
     canRequestLateCheckIn: !checkedIn && !suspended && phase === 'late' && !profile.lateCheckInRequestedAt,
     lateCheckInRequested: Boolean(profile.lateCheckInRequestedAt) && !checkedIn,
     lateCheckInRequestedAt: profile.lateCheckInRequestedAt,
-    checkInWindowLabel: '09:00 – 09:30 IST',
+    checkInWindowLabel: formatIstCheckInWindowLabel(bounds.windowStart, bounds.windowEnd),
     isSuspended: suspended,
     isAbsent: isAbsentAfterNoon(checkedIn),
     hasAttendanceRedFlag: hasAttendanceRedFlag({
@@ -1157,8 +1181,8 @@ export async function hubCheckIn(userId: string, latitude: number, longitude: nu
     return getHubAttendanceStatus(userId);
   }
 
-  const bounds = await getCheckInWindowBoundsForHub(profile.vendor.id);
-  const phase = await classifyCheckInWindowForHub(profile.vendor.id);
+  const bounds = await getCheckInWindowBoundsForHub(profile.vendor.id, new Date(), profile.id);
+  const phase = await classifyCheckInWindowForHub(profile.vendor.id, new Date(), profile.id);
   const openLabel = bounds.windowStart.toLocaleTimeString('en-IN', {
     hour: 'numeric',
     minute: '2-digit',
@@ -1247,8 +1271,9 @@ export async function requestLateHubCheckIn(userId: string, latitude: number, lo
     return getHubAttendanceStatus(userId);
   }
 
-  const lateBounds = await getCheckInWindowBoundsForHub(profile.vendor.id);
-  const phase = await classifyCheckInWindowForHub(profile.vendor.id);
+  const lateBounds = await getCheckInWindowBoundsForHub(profile.vendor.id, new Date(), profile.id);
+  const phase = await classifyCheckInWindowForHub(profile.vendor.id, new Date(), profile.id);
+  const lateWindowLabel = formatIstCheckInWindowLabel(lateBounds.windowStart, lateBounds.windowEnd);
   const lateCloseLabel = lateBounds.windowEnd.toLocaleTimeString('en-IN', {
     hour: 'numeric',
     minute: '2-digit',
@@ -1292,7 +1317,7 @@ export async function requestLateHubCheckIn(userId: string, latitude: number, lo
       void notifyUsers(
         bomIds,
         'Late check-in request',
-        `${profile.user.name} missed the 09:00–09:30 window at ${profile.vendor.companyName} and requested late check-in.`,
+        `${profile.user.name} missed the ${lateWindowLabel} window at ${profile.vendor.companyName} and requested late check-in.`,
         { type: 'attendance:late_check_in_request', employeeUserId: userId, employeeProfileId: profile.id }
       );
     }
@@ -1490,8 +1515,8 @@ export async function homForceHubCheckIn(actorUserId: string, employeeProfileId:
 
   await assertHomOwnsEmployeeHub(actor.managerProfile, profile.vendorId);
 
-  const forceBounds = await getCheckInWindowBoundsForHub(profile.vendorId, now);
-  const phase = await classifyCheckInWindowForHub(profile.vendorId, now);
+  const forceBounds = await getCheckInWindowBoundsForHub(profile.vendorId, now, profile.id);
+  const phase = await classifyCheckInWindowForHub(profile.vendorId, now, profile.id);
   if (phase !== 'late') {
     const closeLabel = forceBounds.windowEnd.toLocaleTimeString('en-IN', {
       hour: 'numeric',
