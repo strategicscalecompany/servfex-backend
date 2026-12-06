@@ -468,18 +468,69 @@ const ORDER_LIST_INCLUDE = {
   },
 } as const;
 
-/** Slimmer list include — skip per-row BOM managers (detail/create keep full include). */
+/**
+ * Slimmer list include for order lists / cold-start.
+ * Detail/create keep ORDER_LIST_INCLUDE. Drop nested category trees, service media,
+ * and vendor geo — list UIs only need names, address lines, and contact basics.
+ */
 const ORDER_LIST_INCLUDE_SLIM = {
-  ...ORDER_LIST_INCLUDE,
+  customer: {
+    select: {
+      id: true,
+      userId: true,
+      user: { select: { name: true, phone: true } },
+    },
+  },
+  service: {
+    select: {
+      id: true,
+      name: true,
+      categoryId: true,
+      subCategoryId: true,
+    },
+  },
+  package: {
+    select: {
+      id: true,
+      name: true,
+      discountedPrice: true,
+      originalPrice: true,
+      durationMinutes: true,
+    },
+  },
+  address: {
+    select: {
+      id: true,
+      addressLine1: true,
+      addressLine2: true,
+      city: true,
+      state: true,
+      postalCode: true,
+      landmark: true,
+      latitude: true,
+      longitude: true,
+    },
+  },
+  employee: {
+    select: {
+      id: true,
+      userId: true,
+      user: { select: { name: true, phone: true } },
+    },
+  },
+  helperEmployee: {
+    select: {
+      id: true,
+      userId: true,
+      user: { select: { name: true, phone: true } },
+    },
+  },
   vendor: {
     select: {
       id: true,
       userId: true,
       companyName: true,
       warehousePhone: true,
-      latitude: true,
-      longitude: true,
-      serviceRadiusKm: true,
       user: { select: { phone: true, name: true } },
     },
   },
@@ -1590,11 +1641,17 @@ export const getManagerDashboard = async (req: Request, res: Response): Promise<
     const startOfToday = new Date();
     startOfToday.setHours(0, 0, 0, 0);
 
+    const earningsWhere = {
+      vendorId: { in: hubIds },
+      createdAt: { gte: since },
+      OR: [{ status: 'COMPLETED' as const }, { paymentStatus: 'PAID' as const }],
+    };
+
     const [
       employeeCount,
       servicesCount,
       thirtyDaysJobs,
-      earningsRows,
+      earningsMoney,
       openBookingsCount,
       complaintsCount,
       unresolvedComplaints,
@@ -1609,14 +1666,50 @@ export const getManagerDashboard = async (req: Request, res: Response): Promise<
         prisma.booking.count({
           where: { vendorId: { in: hubIds }, createdAt: { gte: since } },
         }),
-        prisma.booking.findMany({
-          where: {
-            vendorId: { in: hubIds },
-            createdAt: { gte: since },
-            OR: [{ status: 'COMPLETED' }, { paymentStatus: 'PAID' }],
-          },
-          select: { totalAmount: true },
-        }),
+        // Prefer Mongo aggregate over loading every earnings row into Node.
+        (async () => {
+          try {
+            const raw = (await prisma.$runCommandRaw({
+              aggregate: 'Booking',
+              pipeline: [
+                {
+                  $match: {
+                    vendorId: { $in: hubIds },
+                    createdAt: { $gte: since },
+                    $or: [{ status: 'COMPLETED' }, { paymentStatus: 'PAID' }],
+                  },
+                },
+                {
+                  $group: {
+                    _id: null,
+                    total: {
+                      $sum: {
+                        $convert: {
+                          input: '$totalAmount',
+                          to: 'double',
+                          onError: 0,
+                          onNull: 0,
+                        },
+                      },
+                    },
+                  },
+                },
+              ],
+              cursor: {},
+            })) as { cursor?: { firstBatch?: Array<{ total?: number }> } };
+            const total = raw?.cursor?.firstBatch?.[0]?.total;
+            if (typeof total === 'number' && Number.isFinite(total)) {
+              return toMoney(total);
+            }
+          } catch {
+            // Fall through to select-only findMany + Decimal sum.
+          }
+          const earningsRows = await prisma.booking.findMany({
+            where: earningsWhere,
+            select: { totalAmount: true },
+          });
+          return toMoney(sumMoney(earningsRows.map((b) => b.totalAmount)));
+        })(),
         prisma.booking.count({
           where: {
             vendorId: { in: hubIds },
@@ -1664,7 +1757,7 @@ export const getManagerDashboard = async (req: Request, res: Response): Promise<
         }),
       ]);
 
-    const earnings = sumMoney(earningsRows.map((b) => b.totalAmount));
+    const earnings = earningsMoney;
     const resolved = Math.max(0, complaintsCount - unresolvedComplaints);
     const slaRate =
       complaintsCount === 0
@@ -1759,7 +1852,7 @@ export const getManagerDashboard = async (req: Request, res: Response): Promise<
         servicesCount,
         thirtyDaysJobs,
         openBookingsCount,
-        thirtyDaysEarnings: toMoney(earnings),
+        thirtyDaysEarnings: earnings,
         complaintsCount,
         unresolvedComplaints,
         slaRate,
@@ -2054,7 +2147,8 @@ export const getManagerHubBoard = async (req: Request, res: Response): Promise<v
       scheduleDayExpired: isBookingScheduleDayExpired(dayKey(b) || b.scheduledDate),
     });
 
-    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    // Short private cache helps soft/SWR GETs; clients still FORCE_NETWORK on pull.
+    res.setHeader('Cache-Control', 'private, max-age=15');
     sendSuccess(res, {
       period,
       from,
