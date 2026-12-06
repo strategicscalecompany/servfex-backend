@@ -116,6 +116,8 @@ import { requireHubContext } from '../middleware/hubContext';
 import {
   vendorListHubCategories,
   vendorListHubCatalogTree,
+  vendorListHubSlotSchedules,
+  vendorUpsertHubSlotSchedule,
   vendorGetEmployeeCatalog,
   vendorSetEmployeeCatalog,
   vendorGetCatalogAssignments,
@@ -129,6 +131,7 @@ import {
   setHubPackageCrewSchema,
   setHubPackageAvailabilitySchema,
   setHubServiceAvailabilitySchema,
+  upsertHubSlotScheduleSchema,
 } from '../controllers/tag.controller';
 import {
   listBookingSubstituteOptions,
@@ -249,6 +252,14 @@ router.post('/offers', validate(sendCustomerOfferSchema), sendCustomerOffer);
 // Professional catalog assignments, hub package crew size, day-of crew recovery
 router.get('/hub-categories', requireHubContext, vendorListHubCategories);
 router.get('/hub-catalog', requireHubContext, vendorListHubCatalogTree);
+router.get('/manager/hub-slot-schedules', requireHubContext, vendorListHubSlotSchedules);
+router.put(
+  '/manager/hub-slot-schedules',
+  requireRole('OPERATIONS_MANAGER'),
+  requireHubContext,
+  validate(upsertHubSlotScheduleSchema),
+  vendorUpsertHubSlotSchedule
+);
 router.get('/employees/:id/catalog', requireHubContext, vendorGetEmployeeCatalog);
 router.put(
   '/employees/:id/catalog',

@@ -328,9 +328,10 @@ model VendorProfile {
   bookings           Booking[]       @relation("VendorBookings")
   reviews            Review[]        @relation("VendorReviews")
   salesVisits        SalesVisit[]
-  hubPackageConfigs  HubPackageConfig[]
-  slotHolds          SlotHold[]
-  expertShares       VendorExpertShare[]
+  hubPackageConfigs   HubPackageConfig[]
+  hubCatalogSchedules HubCatalogSchedule[]
+  slotHolds           SlotHold[]
+  expertShares        VendorExpertShare[]
 
   @@index([kycStatus])
   @@index([isActive])
@@ -1238,6 +1239,29 @@ model HubPackageConfig {
   @@unique([vendorId, packageId])
   @@index([vendorId, isActive])
   @@index([packageId])
+}
+
+/// BOM-configured slot window for a hub category (or subcategory override).
+/// subCategoryId "" = category-level row. Cutoff = minutes after End that jobs may still finish.
+model HubCatalogSchedule {
+  id                  String        @id @default(uuid()) @map("_id")
+  vendorId            String
+  vendor              VendorProfile @relation(fields: [vendorId], references: [id], onDelete: Cascade)
+  categoryId          String
+  /// Empty string = category default; otherwise ServiceSubCategory id.
+  subCategoryId       String        @default("")
+  dayStartMinute      Int
+  dayEndMinute        Int
+  cutoffMinutes       Int           @default(180)
+  checkInGraceMinutes Int           @default(30)
+  isActive            Boolean       @default(true)
+  updatedBy           String?
+  createdAt           DateTime      @default(now())
+  updatedAt           DateTime      @updatedAt
+
+  @@unique([vendorId, categoryId, subCategoryId])
+  @@index([vendorId, isActive])
+  @@index([categoryId])
 }
 
 /// Click-time slot reservation before booking confirm.

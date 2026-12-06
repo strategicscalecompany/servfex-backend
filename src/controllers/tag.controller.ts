@@ -45,6 +45,18 @@ export const setHubPackageAvailabilitySchema = z.object({
   isActive: z.boolean(),
 });
 
+/** BOM Settings → Slots: upsert hub category / subcategory day window. */
+export const upsertHubSlotScheduleSchema = z.object({
+  categoryId: z.string().min(1),
+  subCategoryId: z.string().optional().nullable(),
+  /** "HH:mm" IST */
+  start: z.string().regex(/^\d{1,2}:\d{2}$/),
+  /** "HH:mm" IST */
+  end: z.string().regex(/^\d{1,2}:\d{2}$/),
+  /** Minutes after End that jobs may still finish. */
+  cutoffMinutes: z.number().int().positive().max(360),
+});
+
 /** @deprecated Prefer setHubPackageAvailabilitySchema — kept for older app builds. */
 export const setHubServiceAvailabilitySchema = z.object({
   serviceId: z.string().uuid(),
@@ -352,6 +364,214 @@ export const vendorListHubCatalogTree = async (req: Request, res: Response): Pro
   } catch (err) {
     console.error(err);
     sendError(res, 'INTERNAL_ERROR', 'Failed to list hub catalog', 500);
+  }
+};
+
+function schedulePayload(
+  resolved: {
+    dayStartMinute: number;
+    dayEndMinute: number;
+    cutoffMinutes: number;
+    checkInGraceMinutes: number;
+    source: string;
+  },
+  minutesToHhMm: (total: number) => string
+) {
+  return {
+    start: minutesToHhMm(resolved.dayStartMinute),
+    end: minutesToHhMm(resolved.dayEndMinute),
+    dayStartMinute: resolved.dayStartMinute,
+    dayEndMinute: resolved.dayEndMinute,
+    cutoffMinutes: resolved.cutoffMinutes,
+    checkInGraceMinutes: resolved.checkInGraceMinutes,
+    checkInUntil: minutesToHhMm(resolved.dayStartMinute + resolved.checkInGraceMinutes),
+    source: resolved.source,
+  };
+}
+
+/** GET /vendor/manager/hub-slot-schedules — hub catalog + effective Start/End/Cutoff. */
+export const vendorListHubSlotSchedules = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const vendorId = (req as any).hubVendorId as string;
+    if (!vendorId) {
+      sendError(res, 'FORBIDDEN', 'Hub context required', 403);
+      return;
+    }
+    const {
+      resolveSchedule,
+      resolveHubCheckInStart,
+      minutesToHhMm,
+      defaultHubSchedule,
+      countFutureOpenBookingsForCatalog,
+    } = await import('../services/hub-catalog-schedule.service');
+
+    const tree = await listHubCatalogTree(vendorId);
+    const hubCheckIn = await resolveHubCheckInStart(vendorId);
+    const categories = [];
+    for (const cat of tree) {
+      const catResolved = await resolveSchedule({
+        vendorId,
+        categoryId: cat.id,
+        subCategoryId: null,
+      });
+      const catLocked = await countFutureOpenBookingsForCatalog({
+        vendorId,
+        categoryId: cat.id,
+      });
+      const subCategories = [];
+      for (const sub of cat.subCategories || []) {
+        const subResolved = await resolveSchedule({
+          vendorId,
+          categoryId: cat.id,
+          subCategoryId: sub.id,
+        });
+        const subLocked = await countFutureOpenBookingsForCatalog({
+          vendorId,
+          categoryId: cat.id,
+          subCategoryId: sub.id,
+        });
+        subCategories.push({
+          id: sub.id,
+          name: sub.name,
+          schedule: schedulePayload(subResolved, minutesToHhMm),
+          openBookingCount: subLocked,
+          scheduleLocked: subLocked > 0,
+        });
+      }
+      categories.push({
+        id: cat.id,
+        name: cat.name,
+        schedule: schedulePayload(catResolved, minutesToHhMm),
+        openBookingCount: catLocked,
+        scheduleLocked: catLocked > 0,
+        subCategories,
+      });
+    }
+
+    const defaults = defaultHubSchedule();
+    sendSuccess(res, {
+      categories,
+      defaults: schedulePayload(defaults, minutesToHhMm),
+      hubCheckIn: {
+        start: minutesToHhMm(hubCheckIn.dayStartMinute),
+        until: minutesToHhMm(hubCheckIn.dayStartMinute + hubCheckIn.checkInGraceMinutes),
+        dayStartMinute: hubCheckIn.dayStartMinute,
+        checkInGraceMinutes: hubCheckIn.checkInGraceMinutes,
+      },
+    });
+  } catch (err) {
+    console.error(err);
+    sendError(res, 'INTERNAL_ERROR', 'Failed to list hub slot schedules', 500);
+  }
+};
+
+/** PUT /vendor/manager/hub-slot-schedules — upsert cat/sub window when no future open bookings. */
+export const vendorUpsertHubSlotSchedule = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const vendorId = (req as any).hubVendorId as string;
+    const actorUserId = req.user?.userId as string | undefined;
+    if (!vendorId) {
+      sendError(res, 'FORBIDDEN', 'Hub context required', 403);
+      return;
+    }
+    const body = req.body as z.infer<typeof upsertHubSlotScheduleSchema>;
+    const {
+      parseHhMmToMinutes,
+      normalizeCutoffMinutes,
+      countFutureOpenBookingsForCatalog,
+      resolveSchedule,
+      minutesToHhMm,
+    } = await import('../services/hub-catalog-schedule.service');
+
+    const startMin = parseHhMmToMinutes(body.start);
+    const endMin = parseHhMmToMinutes(body.end);
+    const cutoff = normalizeCutoffMinutes(body.cutoffMinutes);
+    if (startMin == null || endMin == null || cutoff == null) {
+      sendError(res, 'BAD_REQUEST', 'Invalid start, end, or cutoffMinutes', 400);
+      return;
+    }
+    if (startMin >= endMin) {
+      sendError(res, 'BAD_REQUEST', 'Start must be before End', 400);
+      return;
+    }
+
+    const subKey = (body.subCategoryId || '').trim();
+    const openCount = await countFutureOpenBookingsForCatalog({
+      vendorId,
+      categoryId: body.categoryId,
+      subCategoryId: subKey || null,
+    });
+    if (openCount > 0) {
+      sendError(
+        res,
+        'SCHEDULE_LOCKED_BY_BOOKINGS',
+        `Cannot change slots while ${openCount} future booking(s) exist for this ${
+          subKey ? 'subcategory' : 'category'
+        }. Finish, hold, cancel, or move them first.`,
+        409
+      );
+      return;
+    }
+
+    // Ensure category/sub is on this hub catalog.
+    const tree = await listHubCatalogTree(vendorId);
+    const cat = tree.find((c) => c.id === body.categoryId);
+    if (!cat) {
+      sendError(res, 'BAD_REQUEST', 'Category is not on this hub catalog', 400);
+      return;
+    }
+    if (subKey && !(cat.subCategories || []).some((s) => s.id === subKey)) {
+      sendError(res, 'BAD_REQUEST', 'Subcategory is not on this hub catalog', 400);
+      return;
+    }
+
+    const saved = await prisma.hubCatalogSchedule.upsert({
+      where: {
+        vendorId_categoryId_subCategoryId: {
+          vendorId,
+          categoryId: body.categoryId,
+          subCategoryId: subKey,
+        },
+      },
+      create: {
+        vendorId,
+        categoryId: body.categoryId,
+        subCategoryId: subKey,
+        dayStartMinute: startMin,
+        dayEndMinute: endMin,
+        cutoffMinutes: cutoff,
+        checkInGraceMinutes: 30,
+        updatedBy: actorUserId || null,
+      },
+      update: {
+        dayStartMinute: startMin,
+        dayEndMinute: endMin,
+        cutoffMinutes: cutoff,
+        checkInGraceMinutes: 30,
+        isActive: true,
+        updatedBy: actorUserId || null,
+      },
+    });
+
+    const resolved = await resolveSchedule({
+      vendorId,
+      categoryId: body.categoryId,
+      subCategoryId: subKey || null,
+    });
+    sendSuccess(res, {
+      schedule: {
+        id: saved.id,
+        categoryId: saved.categoryId,
+        subCategoryId: saved.subCategoryId || null,
+        ...schedulePayload(resolved, minutesToHhMm),
+        start: minutesToHhMm(saved.dayStartMinute),
+        end: minutesToHhMm(saved.dayEndMinute),
+        cutoffMinutes: saved.cutoffMinutes,
+      },
+    });
+  } catch (err: any) {
+    console.error(err);
+    sendError(res, err.code || 'INTERNAL_ERROR', err.message || 'Failed to save hub slot schedule', 500);
   }
 };
 

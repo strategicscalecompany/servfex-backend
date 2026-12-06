@@ -70,8 +70,34 @@ export function getCheckInWindowBounds(now: Date = new Date()) {
   return { ymd, windowStart, windowEnd };
 }
 
+/** Hub check-in window from BOM Slots (earliest category Start + grace), else 09:00–09:30. */
+export async function getCheckInWindowBoundsForHub(
+  vendorId: string | null | undefined,
+  now: Date = new Date()
+) {
+  const ymd = ymdInBookingTz(now);
+  if (!vendorId) return getCheckInWindowBounds(now);
+  const { resolveHubCheckInStart } = await import('./hub-catalog-schedule.service');
+  const hub = await resolveHubCheckInStart(vendorId);
+  const startH = Math.floor(hub.dayStartMinute / 60);
+  const startM = hub.dayStartMinute % 60;
+  const windowStart = atLocalTime(ymd, startH, startM);
+  const windowEnd = new Date(windowStart.getTime() + hub.checkInGraceMinutes * 60 * 1000);
+  return { ymd, windowStart, windowEnd };
+}
+
 export function classifyCheckInWindow(now: Date = new Date()): CheckInWindowPhase {
   const { windowStart, windowEnd } = getCheckInWindowBounds(now);
+  if (now < windowStart) return 'too_early';
+  if (now <= windowEnd) return 'open';
+  return 'late';
+}
+
+export async function classifyCheckInWindowForHub(
+  vendorId: string | null | undefined,
+  now: Date = new Date()
+): Promise<CheckInWindowPhase> {
+  const { windowStart, windowEnd } = await getCheckInWindowBoundsForHub(vendorId, now);
   if (now < windowStart) return 'too_early';
   if (now <= windowEnd) return 'open';
   return 'late';
@@ -1035,7 +1061,7 @@ export async function getHubAttendanceStatus(userId: string) {
   const checkedIn = Boolean(profile.hubCheckedInAt);
   const timing = computeShiftTiming(profile.hubCheckedInAt, new Date(), profile.postShiftReturnDeadlineAt);
   const isLateWorker = isLateWorkerFlagged(profile.lateWorkerFlaggedAt);
-  const phase = classifyCheckInWindow();
+  const phase = await classifyCheckInWindowForHub(profile.vendor.id);
   const suspended = profile.user.status === 'SUSPENDED';
   return {
     checkedIn,
@@ -1120,7 +1146,7 @@ export async function hubCheckIn(userId: string, latitude: number, longitude: nu
       workRadiusMeters: true,
       hubCheckedInAt: true,
       user: { select: { status: true } },
-      vendor: { select: { latitude: true, longitude: true, companyName: true } },
+      vendor: { select: { id: true, latitude: true, longitude: true, companyName: true } },
     },
   });
   if (!profile) throw new DispatchError('FORBIDDEN', 'Only Working Professionals and Sales Managers can check in', 403);
@@ -1131,18 +1157,31 @@ export async function hubCheckIn(userId: string, latitude: number, longitude: nu
     return getHubAttendanceStatus(userId);
   }
 
-  const phase = classifyCheckInWindow();
+  const bounds = await getCheckInWindowBoundsForHub(profile.vendor.id);
+  const phase = await classifyCheckInWindowForHub(profile.vendor.id);
+  const openLabel = bounds.windowStart.toLocaleTimeString('en-IN', {
+    hour: 'numeric',
+    minute: '2-digit',
+    hour12: true,
+    timeZone: 'Asia/Kolkata',
+  });
+  const closeLabel = bounds.windowEnd.toLocaleTimeString('en-IN', {
+    hour: 'numeric',
+    minute: '2-digit',
+    hour12: true,
+    timeZone: 'Asia/Kolkata',
+  });
   if (phase === 'too_early') {
     throw new DispatchError(
       'TOO_EARLY',
-      'Hub check-in opens at 09:00 IST. Please wait until the window starts.',
+      `Hub check-in opens at ${openLabel} IST. Please wait until the window starts.`,
       409
     );
   }
   if (phase === 'late') {
     throw new DispatchError(
       'LATE_CHECK_IN_REQUIRED',
-      'Self check-in closed after 09:30 IST. Request a late check-in for BOM approval.',
+      `Self check-in closed after ${closeLabel} IST. Request a late check-in for BOM approval.`,
       409
     );
   }
@@ -1187,6 +1226,7 @@ export async function requestLateHubCheckIn(userId: string, latitude: number, lo
       user: { select: { name: true, status: true } },
       vendor: {
         select: {
+          id: true,
           latitude: true,
           longitude: true,
           companyName: true,
@@ -1207,14 +1247,25 @@ export async function requestLateHubCheckIn(userId: string, latitude: number, lo
     return getHubAttendanceStatus(userId);
   }
 
-  const phase = classifyCheckInWindow();
+  const lateBounds = await getCheckInWindowBoundsForHub(profile.vendor.id);
+  const phase = await classifyCheckInWindowForHub(profile.vendor.id);
+  const lateCloseLabel = lateBounds.windowEnd.toLocaleTimeString('en-IN', {
+    hour: 'numeric',
+    minute: '2-digit',
+    hour12: true,
+    timeZone: 'Asia/Kolkata',
+  });
   if (phase === 'too_early') {
-    throw new DispatchError('TOO_EARLY', 'Late check-in requests open after 09:30 IST.', 409);
+    throw new DispatchError(
+      'TOO_EARLY',
+      `Late check-in requests open after ${lateCloseLabel} IST.`,
+      409
+    );
   }
   if (phase === 'open') {
     throw new DispatchError(
       'CHECK_IN_WINDOW_OPEN',
-      'Check-in window is still open until 09:30 IST. Use Check in at hub.',
+      `Check-in window is still open until ${lateCloseLabel} IST. Use Check in at hub.`,
       409
     );
   }
@@ -1418,15 +1469,6 @@ export async function homForceHubCheckIn(actorUserId: string, employeeProfileId:
   }
 
   const now = new Date();
-  const phase = classifyCheckInWindow(now);
-  if (phase !== 'late') {
-    throw new DispatchError(
-      'TOO_EARLY',
-      'Force check-in is only available after 09:30 IST. Ask the professional to check in themselves before then.',
-      409
-    );
-  }
-
   const profile = await prisma.employeeProfile.findUnique({
     where: { id: employeeProfileId },
     select: {
@@ -1447,6 +1489,22 @@ export async function homForceHubCheckIn(actorUserId: string, employeeProfileId:
   }
 
   await assertHomOwnsEmployeeHub(actor.managerProfile, profile.vendorId);
+
+  const forceBounds = await getCheckInWindowBoundsForHub(profile.vendorId, now);
+  const phase = await classifyCheckInWindowForHub(profile.vendorId, now);
+  if (phase !== 'late') {
+    const closeLabel = forceBounds.windowEnd.toLocaleTimeString('en-IN', {
+      hour: 'numeric',
+      minute: '2-digit',
+      hour12: true,
+      timeZone: 'Asia/Kolkata',
+    });
+    throw new DispatchError(
+      'TOO_EARLY',
+      `Force check-in is only available after ${closeLabel} IST. Ask the professional to check in themselves before then.`,
+      409
+    );
+  }
 
   const hasGps = isValidCoordinate(profile.lastLatitude, profile.lastLongitude);
 

@@ -6,12 +6,19 @@ export const BOOKING_TIMEZONE = 'Asia/Kolkata';
 const IST_OFFSET_MS = (5 * 60 + 30) * 60 * 1000;
 
 export const DAY_START_HOUR = 9; // 09:00 IST
-/** Hub / bookable day ends at 18:00 IST sharp (09:00–18:00). Jobs must finish by 18:00. */
+/** Hub / bookable day ends at 18:00 IST sharp (09:00–18:00) unless hub catalog schedule overrides. */
 export const DAY_END_HOUR = 18;
-/** No finish grace past 18:00 — last start must end by day end. */
+/**
+ * Legacy finish grace past End when no hub schedule row exists.
+ * Product default cutoff is DEFAULT_CUTOFF_MINUTES (End + 3h).
+ */
 export const DAY_END_GRACE_MINUTES = 0;
+/** Default extra minutes after End that a job may still finish (BOM Slots cutoff). */
+export const DEFAULT_CUTOFF_MINUTES = 180;
 export const SHIFT_HOURS = DAY_END_HOUR - DAY_START_HOUR; // 9
-export const CHECK_IN_GRACE_MINUTES = 30; // check-in allowed until 09:30 IST
+export const CHECK_IN_GRACE_MINUTES = 30; // check-in allowed until Start+30 IST
+export const DEFAULT_DAY_START_MINUTE = DAY_START_HOUR * 60;
+export const DEFAULT_DAY_END_MINUTE = DAY_END_HOUR * 60;
 /**
  * Customer-facing slot start grid: every 15 minutes (09:00, 09:15, 09:30, …).
  * A 1h booking at 09:15 occupies 09:15–10:15; next start may be 10:15 (no travel buffer).
