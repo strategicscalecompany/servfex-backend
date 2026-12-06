@@ -468,6 +468,23 @@ const ORDER_LIST_INCLUDE = {
   },
 } as const;
 
+/** Slimmer list include — skip per-row BOM managers (detail/create keep full include). */
+const ORDER_LIST_INCLUDE_SLIM = {
+  ...ORDER_LIST_INCLUDE,
+  vendor: {
+    select: {
+      id: true,
+      userId: true,
+      companyName: true,
+      warehousePhone: true,
+      latitude: true,
+      longitude: true,
+      serviceRadiusKm: true,
+      user: { select: { phone: true, name: true } },
+    },
+  },
+} as const;
+
 const SAFE_USER_SELECT = { id: true, name: true, phone: true, email: true, profilePhotoUrl: true } as const;
 
 // -------------------------------------------------------------
@@ -1549,15 +1566,19 @@ export const getManagerDashboard = async (req: Request, res: Response): Promise<
       return;
     }
 
-    let hubIds: string[];
-    try {
-      ({ hubIds } = await scopedHubIdsForActor(actor, readRequestedHubVendorId(req)));
-    } catch (scopeErr: any) {
-      sendError(res, scopeErr.code || 'FORBIDDEN', scopeErr.message, scopeErr.status || 403);
-      return;
-    }
-    // Always return the full assigned hub list for the HOM dropdown, even when scoped.
+    // Resolve hubs once — reuse for metrics + dropdown (no second full vendor scan).
     const allAssignedHubs = await assignedHubsForActor(actor);
+    const requestedHubId = readRequestedHubVendorId(req);
+    let hubIds: string[];
+    if (requestedHubId) {
+      if (!allAssignedHubs.some((h) => h.id === requestedHubId)) {
+        sendError(res, 'FORBIDDEN', 'You can only view a hub you are assigned to', 403);
+        return;
+      }
+      hubIds = [requestedHubId];
+    } else {
+      hubIds = allAssignedHubs.map((h) => h.id);
+    }
     if (hubIds.length === 0) {
       sendError(res, 'HUB_NOT_ASSIGNED', 'This manager is not assigned to a local provider hub yet', 403);
       return;
@@ -1569,17 +1590,32 @@ export const getManagerDashboard = async (req: Request, res: Response): Promise<
     const startOfToday = new Date();
     startOfToday.setHours(0, 0, 0, 0);
 
-    const [employeeCount, servicesCount, bookings, openBookingsCount, escalations, crewToday] =
-      await Promise.all([
+    const [
+      employeeCount,
+      servicesCount,
+      thirtyDaysJobs,
+      earningsRows,
+      openBookingsCount,
+      complaintsCount,
+      unresolvedComplaints,
+      crewToday,
+    ] = await Promise.all([
         prisma.employeeProfile.count({
           where: { vendorId: { in: hubIds }, user: { deletedAt: null } },
         }),
         prisma.vendorService.count({
           where: { vendorId: { in: hubIds }, isActive: true, service: { isActive: true, deletedAt: null } },
         }),
-        prisma.booking.findMany({
+        prisma.booking.count({
           where: { vendorId: { in: hubIds }, createdAt: { gte: since } },
-          select: { status: true, totalAmount: true, paymentStatus: true },
+        }),
+        prisma.booking.findMany({
+          where: {
+            vendorId: { in: hubIds },
+            createdAt: { gte: since },
+            OR: [{ status: 'COMPLETED' }, { paymentStatus: 'PAID' }],
+          },
+          select: { totalAmount: true },
         }),
         prisma.booking.count({
           where: {
@@ -1587,12 +1623,18 @@ export const getManagerDashboard = async (req: Request, res: Response): Promise<
             status: { notIn: ['COMPLETED', 'CANCELLED'] },
           },
         }),
-        prisma.escalationTicket.findMany({
+        prisma.escalationTicket.count({
           where: {
             createdAt: { gte: since },
             booking: { vendorId: { in: hubIds } },
           },
-          select: { status: true },
+        }),
+        prisma.escalationTicket.count({
+          where: {
+            createdAt: { gte: since },
+            status: { in: ['OPEN', 'ACKNOWLEDGED', 'IN_PROGRESS'] },
+            booking: { vendorId: { in: hubIds } },
+          },
         }),
         prisma.employeeProfile.findMany({
           where: {
@@ -1622,15 +1664,7 @@ export const getManagerDashboard = async (req: Request, res: Response): Promise<
         }),
       ]);
 
-    const thirtyDaysJobs = bookings.length;
-    const completedOrPaid = bookings.filter(
-      (b) => b.status === 'COMPLETED' || b.paymentStatus === 'PAID'
-    );
-    const earnings = sumMoney(completedOrPaid.map((b) => b.totalAmount));
-    const complaintsCount = escalations.length;
-    const unresolvedComplaints = escalations.filter((e) =>
-      ['OPEN', 'ACKNOWLEDGED', 'IN_PROGRESS'].includes(e.status)
-    ).length;
+    const earnings = sumMoney(earningsRows.map((b) => b.totalAmount));
     const resolved = Math.max(0, complaintsCount - unresolvedComplaints);
     const slaRate =
       complaintsCount === 0
@@ -1770,9 +1804,9 @@ function summarizeHubPeriod(
     status: string;
     paymentStatus: string;
     totalAmount: string;
-    expertPayout: string | null;
-    helperPayoutAmount: string | null;
-    leadPayoutAmount: string | null;
+    expertPayout?: string | null;
+    helperPayoutAmount?: string | null;
+    leadPayoutAmount?: string | null;
   }>
 ) {
   const completed = rows.filter((b) => b.status === 'COMPLETED').length;
@@ -1879,15 +1913,6 @@ export const getManagerHubBoard = async (req: Request, res: Response): Promise<v
       },
     } as const;
 
-    // Do NOT filter by scheduledDate in Mongo — some rows have blank/odd dates and vanish from week/month.
-    // Load recent hub jobs, then bucket in IST by scheduledDate with createdAt fallback.
-    const bookings = await prisma.booking.findMany({
-      where: { vendorId: { in: hubIds } },
-      select: hubBoardSelect,
-      orderBy: [{ updatedAt: 'desc' }, { createdAt: 'desc' }],
-      take: 1000,
-    });
-
     const inRange = (ymd: string, a: string, b: string) => Boolean(ymd) && ymd >= a && ymd <= b;
     const dayKey = (b: { scheduledDate?: string | null; createdAt?: Date | null }) => {
       const scheduled = (b.scheduledDate || '').trim();
@@ -1896,9 +1921,66 @@ export const getManagerHubBoard = async (req: Request, res: Response): Promise<v
       return '';
     };
 
-    const todayRows = bookings.filter((b) => dayKey(b) === today);
-    const weekRows = bookings.filter((b) => inRange(dayKey(b), weekBounds.from, weekBounds.to));
-    const monthRows = bookings.filter((b) => inRange(dayKey(b), monthBounds.from, monthBounds.to));
+    const blankOrHoldDate = { in: ['', 'On hold'] as string[] };
+    const periodListOr = [
+      { scheduledDate: { gte: from, lte: to } },
+      {
+        AND: [
+          { scheduledDate: blankOrHoldDate },
+          {
+            createdAt: {
+              gte: new Date(`${from}T00:00:00.000Z`),
+              lte: new Date(`${to}T23:59:59.999Z`),
+            },
+          },
+        ],
+      },
+    ];
+    const monthStatsOr = [
+      { scheduledDate: { gte: monthBounds.from, lte: monthBounds.to } },
+      {
+        AND: [
+          { scheduledDate: blankOrHoldDate },
+          {
+            createdAt: {
+              gte: new Date(`${monthBounds.from}T00:00:00.000Z`),
+              lte: new Date(`${monthBounds.to}T23:59:59.999Z`),
+            },
+          },
+        ],
+      },
+    ];
+
+    // List: date-window + joins (≤120). Search: broader scan. Stats: light month window, no joins.
+    const [bookings, statsSource] = await Promise.all([
+      prisma.booking.findMany({
+        where: {
+          vendorId: { in: hubIds },
+          ...(qRaw ? {} : { OR: periodListOr }),
+        },
+        select: hubBoardSelect,
+        orderBy: [{ updatedAt: 'desc' }, { createdAt: 'desc' }],
+        take: qRaw ? 400 : 120,
+      }),
+      prisma.booking.findMany({
+        where: {
+          vendorId: { in: hubIds },
+          OR: monthStatsOr,
+        },
+        select: {
+          status: true,
+          paymentStatus: true,
+          totalAmount: true,
+          scheduledDate: true,
+          createdAt: true,
+        },
+        take: 500,
+      }),
+    ]);
+
+    const todayRows = statsSource.filter((b) => dayKey(b) === today);
+    const weekRows = statsSource.filter((b) => inRange(dayKey(b), weekBounds.from, weekBounds.to));
+    const monthRows = statsSource.filter((b) => inRange(dayKey(b), monthBounds.from, monthBounds.to));
 
     const normalizeBookingKey = (value: string) =>
       value
@@ -2357,7 +2439,7 @@ export const getVendorOrders = async (req: Request, res: Response): Promise<void
       take: limit,
       skip,
       orderBy: [{ scheduledDate: 'asc' }, { createdAt: 'asc' }],
-      include: ORDER_LIST_INCLUDE,
+      include: ORDER_LIST_INCLUDE_SLIM,
     });
 
     const viewer = {
@@ -2365,11 +2447,10 @@ export const getVendorOrders = async (req: Request, res: Response): Promise<void
       isManager,
       employeeId,
     };
-    const { ensureExpertPayoutPersisted } = await import('../services/vendor-expert-share.service');
+    // List path skips payout persistence (detail/create still write). Avoids N+1 on cold start.
     const sanitizedOrders = await Promise.all(
       orders.map(async (o) => {
-        const withPayout = await ensureExpertPayoutPersisted(o);
-        const base = sanitizeOrderForViewer(withPayout, viewer);
+        const base = sanitizeOrderForViewer(o as any, viewer);
         const primaryId = (o as { visitChainPrimaryId?: string | null }).visitChainPrimaryId || null;
         const cartGroupId = (o as { cartGroupId?: string | null }).cartGroupId || null;
         type ChainRow = {
