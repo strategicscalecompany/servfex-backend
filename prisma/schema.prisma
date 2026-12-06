@@ -95,6 +95,7 @@ enum BookingStatus {
   PENDING
   ACCEPTED
   ASSIGNED
+  ON_HOLD
   ON_THE_WAY
   ARRIVED
   IN_PROGRESS

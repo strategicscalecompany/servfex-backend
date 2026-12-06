@@ -103,12 +103,14 @@ export function isJobPastGrace(
   return now.getTime() > jobGraceDeadline(booking).getTime();
 }
 
-/** True when the booking's planned calendar day is before today (IST). */
+/** True when the booking's planned calendar day is before today (IST). Blank/hold dates are not expired. */
 export function isBookingScheduleDayExpired(
   scheduledDate: string,
   now: Date = new Date()
 ): boolean {
-  return scheduledDate < ymdInBookingTz(now);
+  const day = String(scheduledDate || '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return false;
+  return day < ymdInBookingTz(now);
 }
 
 /** Pro may only start travel/work on the scheduled IST day (or a later day after BOM reschedule). */

@@ -93,6 +93,15 @@ const HUB_RESCHEDULE_STATUSES: BookingStatus[] = [
   'PENDING',
   'ACCEPTED',
   'ASSIGNED',
+  'ON_HOLD',
+  'ON_THE_WAY',
+];
+
+/** BOM can park these jobs without a slot until Schedule (reschedule UI). */
+const HUB_HOLDABLE_STATUSES: BookingStatus[] = [
+  'PENDING',
+  'ACCEPTED',
+  'ASSIGNED',
   'ON_THE_WAY',
 ];
 
@@ -307,11 +316,12 @@ export const hubEditOrderPackagesSchema = z
     { message: 'No changes to save', path: ['customerName'] }
   );
 
-const HUB_EDITABLE_STATUSES: BookingStatus[] = ['PENDING', 'ACCEPTED', 'ASSIGNED'];
+const HUB_EDITABLE_STATUSES: BookingStatus[] = ['PENDING', 'ACCEPTED', 'ASSIGNED', 'ON_HOLD'];
 const HUB_CANCELABLE_STATUSES: BookingStatus[] = [
   'PENDING',
   'ACCEPTED',
   'ASSIGNED',
+  'ON_HOLD',
   'ON_THE_WAY',
 ];
 
@@ -5582,6 +5592,142 @@ export const cancelHubOrder = async (req: Request, res: Response): Promise<void>
   }
 };
 
+/**
+ * BOM Hold: park a hub booking with no calendar slot until Schedule (same UI as Reschedule).
+ * Clears the timed window + assignment so capacity frees immediately. Status → ON_HOLD.
+ */
+export const holdHubOrder = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const userId = req.user!.userId;
+    const id = req.params.id as string;
+    const scoped = await findHubScopedBookingForManager({ bookingId: id, userId, req });
+    if ('error' in scoped && scoped.error) {
+      sendError(res, scoped.error.code, scoped.error.message, scoped.error.status);
+      return;
+    }
+    const booking = scoped.booking!;
+
+    if (booking.status === 'ON_HOLD') {
+      const already = await prisma.booking.findUnique({
+        where: { id },
+        include: ORDER_LIST_INCLUDE,
+      });
+      sendSuccess(
+        res,
+        {
+          order: sanitizeOrderForViewer(already || booking, {
+            isVendor: !!scoped.actor?.isVendor,
+            isManager: !!scoped.actor?.isManager,
+          }),
+          alreadyHeld: true,
+        },
+        200
+      );
+      return;
+    }
+
+    if (!HUB_HOLDABLE_STATUSES.includes(booking.status)) {
+      sendError(
+        res,
+        'CANNOT_HOLD',
+        `Cannot hold a booking that is ${booking.status.toLowerCase().replace(/_/g, ' ')}`,
+        400
+      );
+      return;
+    }
+
+    const previousSlot = `${booking.scheduledDate} (${booking.scheduledTimeSlot})`;
+    const updated = await prisma.$transaction(async (tx) => {
+      if (booking.slotHoldId) {
+        await tx.slotHold.updateMany({
+          where: { id: booking.slotHoldId, status: SlotHoldStatus.ACTIVE },
+          data: { status: SlotHoldStatus.RELEASED },
+        });
+      }
+
+      await tx.bookingCrewMember.deleteMany({ where: { bookingId: id } });
+      await tx.bookingAssignment.updateMany({
+        where: { bookingId: id, status: 'OFFERED' },
+        data: { status: 'CANCELLED', respondedAt: new Date() },
+      });
+
+      return tx.booking.update({
+        where: { id },
+        data: {
+          status: 'ON_HOLD',
+          scheduledDate: '',
+          scheduledTimeSlot: 'On hold',
+          scheduledStartAt: null,
+          scheduledEndAt: null,
+          slotHoldId: null,
+          employeeId: null,
+          helperEmployeeId: null,
+          assignedAt: null,
+          assignmentMethod: null,
+          acceptedAt: null,
+          onTheWayAt: null,
+          arrivedAt: null,
+          dispatchDueAt: null,
+          providerDeadlineAt: null,
+          missedStartNotifiedAt: null,
+          scheduleExpiredNotifiedAt: null,
+          jobOverrunNotifiedAt: null,
+          locationSharingEnabled: false,
+          professionalLastLatitude: null,
+          professionalLastLongitude: null,
+          professionalLastLocationAt: null,
+          statusHistory: {
+            create: {
+              oldStatus: booking.status,
+              newStatus: 'ON_HOLD',
+              changedBy: userId,
+              changedByRole: (scoped.actor?.user?.role as any) || 'OPERATIONS_MANAGER',
+              reason: `Held by Operations Manager — slot released from ${previousSlot}`,
+            },
+          },
+        },
+        include: ORDER_LIST_INCLUDE,
+      });
+    });
+
+    void emitBookingRefresh(id, { reason: 'HELD' });
+
+    const pushTargets = Array.from(
+      new Set(
+        [
+          booking.employee?.userId,
+          booking.helperEmployee?.userId,
+          ...(booking.crewMembers?.map((c) => c.employee?.userId) ?? []),
+        ].filter(Boolean) as string[]
+      )
+    );
+    if (pushTargets.length > 0) {
+      void sendPushToUserIds(pushTargets, {
+        title: 'Booking on hold',
+        body: `${updated.bookingNumber || 'Job'} was put on hold — no slot until the Operations Manager schedules it`,
+        data: {
+          type: 'BOOKING_HELD',
+          bookingId: id,
+          bookingNumber: updated.bookingNumber || '',
+        },
+      });
+    }
+
+    sendSuccess(
+      res,
+      {
+        order: sanitizeOrderForViewer(updated, {
+          isVendor: !!scoped.actor?.isVendor,
+          isManager: !!scoped.actor?.isManager,
+        }),
+      },
+      200
+    );
+  } catch (err: any) {
+    sendError(res, 'INTERNAL_SERVER_ERROR', err.message, 500);
+  }
+};
+
 export const editHubOrderPackages = async (req: Request, res: Response): Promise<void> => {
   try {
     const userId = req.user!.userId;
@@ -6188,7 +6334,8 @@ export const rescheduleHubOrder = async (req: Request, res: Response): Promise<v
     }
 
     // Optional BOM-chosen professional: validate up front so nothing is changed on a bad pick.
-    const REASSIGNABLE_STATUSES = ['PENDING', 'ACCEPTED', 'ASSIGNED'];
+    const REASSIGNABLE_STATUSES = ['PENDING', 'ACCEPTED', 'ASSIGNED', 'ON_HOLD'];
+    const fromHold = booking.status === 'ON_HOLD';
     let chosenEmployee: { id: string; userId: string } | null = null;
     if (employeeId) {
       const emp = await prisma.employeeProfile.findFirst({
@@ -6276,12 +6423,13 @@ export const rescheduleHubOrder = async (req: Request, res: Response): Promise<v
 
     const todayYmd = ymdInBookingTz();
     const wasStale =
+      fromHold ||
       isBookingScheduleDayExpired(booking.scheduledDate) ||
       Boolean((booking as { missedStartNotifiedAt?: Date | null }).missedStartNotifiedAt) ||
       Boolean((booking as { scheduleExpiredNotifiedAt?: Date | null }).scheduleExpiredNotifiedAt) ||
-      booking.scheduledDate < todayYmd;
+      (Boolean(booking.scheduledDate) && booking.scheduledDate < todayYmd);
 
-    // Keep-assignment path only: when we will auto-reassign (stale/missed), skip this check.
+    // Keep-assignment path only: when we will auto-reassign (stale/missed/hold), skip this check.
     // Also skipped when BOM is swapping the professional (the new pro is checked at assign time).
     if (!wasStale && !isExpertChange && (booking.employeeId || booking.helperEmployeeId)) {
       const conflict = await prisma.booking.findFirst({
@@ -6337,6 +6485,7 @@ export const rescheduleHubOrder = async (req: Request, res: Response): Promise<v
         });
       }
 
+      const nextStatus: BookingStatus = fromHold ? 'PENDING' : booking.status;
       const b = await tx.booking.update({
         where: { id },
         data: {
@@ -6345,6 +6494,7 @@ export const rescheduleHubOrder = async (req: Request, res: Response): Promise<v
           scheduledStartAt: startAt,
           scheduledEndAt: endAt,
           slotHoldId: null,
+          status: nextStatus,
           // Fresh window — clear SLA flags so the sweeper can fire again if needed.
           missedStartNotifiedAt: null,
           scheduleExpiredNotifiedAt: null,
@@ -6352,12 +6502,14 @@ export const rescheduleHubOrder = async (req: Request, res: Response): Promise<v
           statusHistory: {
             create: {
               oldStatus: booking.status,
-              newStatus: booking.status,
+              newStatus: nextStatus,
               changedBy: userId,
               changedByRole: (scoped.actor?.user?.role as any) || 'OPERATIONS_MANAGER',
-              reason: wasStale
-                ? `Rescheduled missed/expired job from ${previousSlot} to ${scheduledDate} (${scheduledTimeSlot})`
-                : `Rescheduled from ${previousSlot} to ${scheduledDate} (${scheduledTimeSlot})`,
+              reason: fromHold
+                ? `Scheduled from hold to ${scheduledDate} (${scheduledTimeSlot})`
+                : wasStale
+                  ? `Rescheduled missed/expired job from ${previousSlot} to ${scheduledDate} (${scheduledTimeSlot})`
+                  : `Rescheduled from ${previousSlot} to ${scheduledDate} (${scheduledTimeSlot})`,
             },
           },
         },
@@ -6371,7 +6523,7 @@ export const rescheduleHubOrder = async (req: Request, res: Response): Promise<v
     const assignChosen =
       chosenEmployee != null &&
       REASSIGNABLE_STATUSES.includes(booking.status) &&
-      (isExpertChange || wasStale);
+      (isExpertChange || wasStale || fromHold);
     let expertReassigned = false;
     if (assignChosen && chosenEmployee) {
       try {
@@ -6412,7 +6564,11 @@ export const rescheduleHubOrder = async (req: Request, res: Response): Promise<v
         autoAssignNote = `Rescheduled, but the professional could not be assigned: ${assignErr.message}`;
       }
     }
-    if (!chosenEmployee && wasStale && ['PENDING', 'ACCEPTED', 'ASSIGNED'].includes(booking.status)) {
+    if (
+      !chosenEmployee &&
+      wasStale &&
+      ['PENDING', 'ACCEPTED', 'ASSIGNED', 'ON_HOLD'].includes(booking.status)
+    ) {
       const result = await autoReassignAfterStaleHubReschedule(id, userId);
       autoAssignNote = result.assigned
         ? 'A professional is assigned to the new slot.'
@@ -6420,14 +6576,14 @@ export const rescheduleHubOrder = async (req: Request, res: Response): Promise<v
       if (result.employeeUserId) {
         void sendPushToUserIds([result.employeeUserId], {
           title: 'New job assigned',
-          body: `${updated.bookingNumber || 'Job'} rescheduled to ${scheduledDate} · ${scheduledTimeSlot} and assigned to you`,
+          body: `${updated.bookingNumber || 'Job'} ${fromHold ? 'scheduled' : 'rescheduled'} to ${scheduledDate} · ${scheduledTimeSlot} and assigned to you`,
           data: {
             type: 'BOOKING_ASSIGNED',
             bookingId: id,
             bookingNumber: updated.bookingNumber || '',
             scheduledDate,
             scheduledTimeSlot,
-            reason: 'RESCHEDULED_AUTO_ASSIGN',
+            reason: fromHold ? 'SCHEDULED_FROM_HOLD' : 'RESCHEDULED_AUTO_ASSIGN',
           },
         });
       }
@@ -6437,7 +6593,7 @@ export const rescheduleHubOrder = async (req: Request, res: Response): Promise<v
     if (
       !chosenEmployee &&
       booking.service?.categoryId &&
-      ['PENDING', 'ACCEPTED', 'ASSIGNED'].includes(booking.status)
+      ['PENDING', 'ACCEPTED', 'ASSIGNED', 'ON_HOLD'].includes(booking.status)
     ) {
       const stillUnassigned = await prisma.booking.findUnique({
         where: { id },

@@ -48,6 +48,7 @@ import {
   listRescheduleExperts,
   cancelHubOrder,
   cancelHubOrderSchema,
+  holdHubOrder,
   editHubOrderPackages,
   hubEditOrderPackagesSchema,
   registerVendorSchema,
@@ -184,6 +185,7 @@ router.get('/orders/:id/available-slots', getHubOrderAvailableSlots);
 router.post('/orders/:id/reschedule', validate(hubRescheduleBookingSchema), rescheduleHubOrder);
 router.get('/orders/:id/reschedule-experts', listRescheduleExperts);
 router.post('/orders/:id/cancel', validate(cancelHubOrderSchema), cancelHubOrder);
+router.post('/orders/:id/hold', requireRole('OPERATIONS_MANAGER'), holdHubOrder);
 router.post('/orders/:id/edit-packages', validate(hubEditOrderPackagesSchema), editHubOrderPackages);
 router.patch('/orders/:id/status', validate(updateOrderStatusSchema), updateOrderStatus);
 router.post('/orders/:id/status', validate(updateOrderStatusSchema), updateOrderStatus);
