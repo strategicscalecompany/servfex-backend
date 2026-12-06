@@ -402,7 +402,6 @@ export const vendorListHubSlotSchedules = async (req: Request, res: Response): P
       resolveHubCheckInStart,
       minutesToHhMm,
       defaultHubSchedule,
-      countFutureOpenBookingsForCatalog,
     } = await import('../services/hub-catalog-schedule.service');
 
     const tree = await listHubCatalogTree(vendorId);
@@ -414,18 +413,9 @@ export const vendorListHubSlotSchedules = async (req: Request, res: Response): P
         categoryId: cat.id,
         subCategoryId: null,
       });
-      const catLocked = await countFutureOpenBookingsForCatalog({
-        vendorId,
-        categoryId: cat.id,
-      });
       const subCategories = [];
       for (const sub of cat.subCategories || []) {
         const subResolved = await resolveSchedule({
-          vendorId,
-          categoryId: cat.id,
-          subCategoryId: sub.id,
-        });
-        const subLocked = await countFutureOpenBookingsForCatalog({
           vendorId,
           categoryId: cat.id,
           subCategoryId: sub.id,
@@ -434,16 +424,12 @@ export const vendorListHubSlotSchedules = async (req: Request, res: Response): P
           id: sub.id,
           name: sub.name,
           schedule: schedulePayload(subResolved, minutesToHhMm),
-          openBookingCount: subLocked,
-          scheduleLocked: subLocked > 0,
         });
       }
       categories.push({
         id: cat.id,
         name: cat.name,
         schedule: schedulePayload(catResolved, minutesToHhMm),
-        openBookingCount: catLocked,
-        scheduleLocked: catLocked > 0,
         subCategories,
       });
     }
@@ -478,7 +464,6 @@ export const vendorUpsertHubSlotSchedule = async (req: Request, res: Response): 
     const {
       parseHhMmToMinutes,
       normalizeCutoffMinutes,
-      countFutureOpenBookingsForCatalog,
       resolveSchedule,
       minutesToHhMm,
     } = await import('../services/hub-catalog-schedule.service');
@@ -495,23 +480,9 @@ export const vendorUpsertHubSlotSchedule = async (req: Request, res: Response): 
       return;
     }
 
+    // Existing bookings keep their times; save applies immediately to unbooked
+    // customer / desk / reschedule slot offers via resolveSchedule.
     const subKey = (body.subCategoryId || '').trim();
-    const openCount = await countFutureOpenBookingsForCatalog({
-      vendorId,
-      categoryId: body.categoryId,
-      subCategoryId: subKey || null,
-    });
-    if (openCount > 0) {
-      sendError(
-        res,
-        'SCHEDULE_LOCKED_BY_BOOKINGS',
-        `Cannot change slots while ${openCount} future booking(s) exist for this ${
-          subKey ? 'subcategory' : 'category'
-        }. Finish, hold, cancel, or move them first.`,
-        409
-      );
-      return;
-    }
 
     // Ensure category/sub is on this hub catalog.
     const tree = await listHubCatalogTree(vendorId);
