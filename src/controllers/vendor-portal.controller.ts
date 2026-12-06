@@ -7011,7 +7011,12 @@ export const listRescheduleExperts = async (req: Request, res: Response): Promis
             where: {
               id: { in: [...ids] },
               vendorId: booking.vendorId,
-              expertKind: 'SERVICE_PROFESSIONAL',
+              // Always keep the current assignee visible even if expertKind differs;
+              // other candidates must be service professionals.
+              OR: [
+                { expertKind: 'SERVICE_PROFESSIONAL' },
+                ...(booking.employeeId ? [{ id: booking.employeeId }] : []),
+              ],
             },
             include: {
               user: { select: { name: true, phone: true, profilePhotoUrl: true, status: true, deletedAt: true } },
