@@ -11,6 +11,7 @@ import { findEligibleEmployeeIds, findEligibleEmployeesWithPriority } from './ta
 import { ACTIVE_JOB_STATUSES, haversineKm, isValidCoordinate } from './dispatch.rules';
 import { notifyUsers } from './notify.service';
 import { countFreeEligiblePros, SLOT_TAKEN_MESSAGE } from './slot.engine';
+import { employeeIdsOnApprovedLeave } from './leave.service';
 
 type Tx = Prisma.TransactionClient;
 
@@ -77,13 +78,18 @@ export async function pickCrewForSlot(params: {
   preferEmployeeIds?: string[];
 }): Promise<string[]> {
   const db = params.tx || prisma;
-  const eligibleMatches = await findEligibleEmployeesWithPriority({
+  const eligibleMatchesRaw = await findEligibleEmployeesWithPriority({
     vendorId: params.vendorId,
     categoryId: params.categoryId,
     subCategoryId: params.subCategoryId,
     packageId: params.packageId,
     requireCheckedIn: false,
   });
+  const leaveBlocked = await employeeIdsOnApprovedLeave(
+    eligibleMatchesRaw.map((m) => m.employeeId),
+    ymdInBookingTz(params.startAt)
+  );
+  const eligibleMatches = eligibleMatchesRaw.filter((m) => !leaveBlocked.has(m.employeeId));
   const priorityByEmployee = new Map(
     eligibleMatches.map((m) => [m.employeeId, m.priority] as const)
   );

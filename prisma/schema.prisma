@@ -78,6 +78,19 @@ enum CatalogAssignmentPriority {
   SECONDARY
 }
 
+enum LeaveRequestStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  CANCELLED
+}
+
+enum AttendanceDayStatus {
+  PRESENT
+  ABSENT
+  LEAVE
+}
+
 enum UserStatus {
   ACTIVE
   INACTIVE
@@ -332,6 +345,7 @@ model VendorProfile {
   hubCatalogSchedules HubCatalogSchedule[]
   slotHolds           SlotHold[]
   expertShares        VendorExpertShare[]
+  leaveRequests       LeaveRequest[]
 
   @@index([kycStatus])
   @@index([isActive])
@@ -403,12 +417,58 @@ model EmployeeProfile {
   employeeSubCategories EmployeeSubCategory[]
   employeePackages      EmployeePackage[]
   crewMemberships BookingCrewMember[]
+  leaveRequests         LeaveRequest[]
+  attendanceDays        AttendanceDay[]
 
   @@index([vendorId])
   @@index([isAvailable])
   @@index([vendorId, isAvailable])
   @@index([vendorId, expertKind])
   @@index([acceptingRequests])
+}
+
+/// Expert leave request reviewed by BOM (accept closes slots + blocks check-in for the range).
+model LeaveRequest {
+  id               String             @id @default(uuid()) @map("_id")
+  employeeId       String
+  employee         EmployeeProfile    @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  vendorId         String
+  vendor           VendorProfile      @relation(fields: [vendorId], references: [id], onDelete: Cascade)
+  /// Inclusive IST calendar bounds (yyyy-MM-dd).
+  startDateYmd     String
+  endDateYmd       String
+  reason           String
+  proofUrls        String[]
+  status           LeaveRequestStatus @default(PENDING)
+  reviewedByUserId String?
+  reviewedAt       DateTime?
+  reviewNote       String?
+  createdAt        DateTime           @default(now())
+  updatedAt        DateTime           @updatedAt
+
+  @@index([vendorId, status, createdAt(sort: Desc)])
+  @@index([employeeId, status])
+  @@index([employeeId, startDateYmd, endDateYmd])
+}
+
+/// One hub-attendance day per expert (IST). Written on check-in / check-out / force checkout.
+model AttendanceDay {
+  id               String              @id @default(uuid()) @map("_id")
+  employeeId       String
+  employee         EmployeeProfile     @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  vendorId         String
+  dateYmd          String
+  checkInAt        DateTime?
+  checkOutAt       DateTime?
+  workedMinutes    Int                 @default(0)
+  wasLate          Boolean             @default(false)
+  wasForceCheckout Boolean             @default(false)
+  status           AttendanceDayStatus @default(PRESENT)
+  createdAt        DateTime            @default(now())
+  updatedAt        DateTime            @updatedAt
+
+  @@unique([employeeId, dateYmd])
+  @@index([vendorId, dateYmd])
 }
 
 model ManagerProfile {

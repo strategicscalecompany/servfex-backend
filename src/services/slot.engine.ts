@@ -12,6 +12,7 @@ import {
   ymdInBookingTz,
 } from '../config/scheduling';
 import { findEligibleEmployeeIds, resolveRequiredProfessionals } from './tag.eligibility';
+import { employeeIdsOnApprovedLeave } from './leave.service';
 import { ACTIVE_JOB_STATUSES } from './dispatch.rules';
 import { resolveDayBounds } from './hub-catalog-schedule.service';
 
@@ -243,16 +244,19 @@ export async function countFreeEligiblePros(params: {
   excludeHoldCapacity?: boolean;
   excludeBookingId?: string | null;
 }): Promise<number> {
-  const eligibleIds = await findEligibleEmployeeIds({
+  const dateYmd = ymdInBookingTz(params.startAt);
+  let eligibleIds = await findEligibleEmployeeIds({
     vendorId: params.vendorId,
     categoryId: params.categoryId,
     subCategoryId: params.subCategoryId,
     packageId: params.packageId,
     requireCheckedIn: false,
   });
+  const onLeave = await employeeIdsOnApprovedLeave(eligibleIds, dateYmd);
+  if (onLeave.size > 0) {
+    eligibleIds = eligibleIds.filter((id) => !onLeave.has(id));
+  }
   if (eligibleIds.length === 0) return 0;
-
-  const dateYmd = ymdInBookingTz(params.startAt);
   const { dayStart: windowStart, finishBy: windowEnd } = await resolveDayBounds({
     vendorId: params.vendorId,
     categoryId: params.categoryId,
@@ -389,7 +393,7 @@ export async function generateAvailableSlots(params: {
       )
     : finishBy;
 
-  const eligibleIds =
+  let eligibleIds =
     params.eligibleIds ??
     (await findEligibleEmployeeIds({
       vendorId: params.vendorId,
@@ -398,6 +402,11 @@ export async function generateAvailableSlots(params: {
       packageId: params.packageId,
       requireCheckedIn: false,
     }));
+  // Approved leave closes the pro's slots for that calendar day.
+  const onLeave = await employeeIdsOnApprovedLeave(eligibleIds, params.dateYmd);
+  if (onLeave.size > 0) {
+    eligibleIds = eligibleIds.filter((id) => !onLeave.has(id));
+  }
   const required = Math.max(
     1,
     typeof params.requiredProfessionals === 'number'

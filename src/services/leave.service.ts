@@ -1,0 +1,546 @@
+import { AttendanceDayStatus, LeaveRequestStatus } from '@prisma/client';
+import { prisma } from '../config/prisma';
+import { ymdInBookingTz, atLocalTime } from '../config/scheduling';
+import { DispatchError } from './dispatch.errors';
+import { estimatePayloadBytes, resolveHostedUrl } from '../utils/cloudinary';
+import { notifyUsers } from './notify.service';
+
+const MAX_PROOF_BYTES = 8 * 1024 * 1024;
+const YMD_RE = /^\d{4}-\d{2}-\d{2}$/;
+const SHIFT_HOURS_PER_DAY = 9;
+
+function assertYmd(value: string, field: string): string {
+  const v = String(value || '').trim();
+  if (!YMD_RE.test(v)) {
+    throw new DispatchError('BAD_REQUEST', `${field} must be yyyy-MM-dd`, 400);
+  }
+  return v;
+}
+
+function daysInclusive(startYmd: string, endYmd: string): string[] {
+  const out: string[] = [];
+  const start = atLocalTime(startYmd, 0, 0);
+  const end = atLocalTime(endYmd, 0, 0);
+  for (let t = start.getTime(); t <= end.getTime(); t += 24 * 60 * 60 * 1000) {
+    out.push(ymdInBookingTz(new Date(t)));
+  }
+  return out;
+}
+
+function daysInMonth(year: number, month1to12: number): number {
+  return new Date(Date.UTC(year, month1to12, 0)).getUTCDate();
+}
+
+async function resolveProofUrls(proofImages: string[]): Promise<string[]> {
+  const hosted: string[] = [];
+  for (const raw of proofImages) {
+    const payload = String(raw || '').trim();
+    if (!payload) continue;
+    if (estimatePayloadBytes(payload) > MAX_PROOF_BYTES) {
+      throw new DispatchError('PAYLOAD_TOO_LARGE', 'Each proof file must be 8MB or smaller', 413);
+    }
+    const url = await resolveHostedUrl(payload, 'servfex/leave-proofs');
+    if (!url) {
+      throw new DispatchError('UPLOAD_FAILED', 'Could not store leave proof. Try again.', 502);
+    }
+    hosted.push(url);
+  }
+  if (hosted.length === 0) {
+    throw new DispatchError('PROOF_REQUIRED', 'Upload at least one proof image or document', 400);
+  }
+  return hosted;
+}
+
+async function loadEmployeeForLeave(userId: string) {
+  const profile = await prisma.employeeProfile.findUnique({
+    where: { userId },
+    select: {
+      id: true,
+      vendorId: true,
+      user: { select: { name: true, status: true } },
+      vendor: {
+        select: {
+          id: true,
+          companyName: true,
+          userId: true,
+          managers: {
+            where: { kind: 'OPERATIONS' },
+            select: { userId: true },
+          },
+        },
+      },
+    },
+  });
+  if (!profile) {
+    throw new DispatchError('FORBIDDEN', 'Only Working Professionals can request leave', 403);
+  }
+  if (profile.user.status === 'SUSPENDED') {
+    throw new DispatchError('ACCOUNT_SUSPENDED', 'Your account is suspended. Contact BOM.', 403);
+  }
+  return profile;
+}
+
+export function serializeLeaveRequest(row: {
+  id: string;
+  employeeId: string;
+  vendorId: string;
+  startDateYmd: string;
+  endDateYmd: string;
+  reason: string;
+  proofUrls: string[];
+  status: LeaveRequestStatus;
+  reviewedByUserId: string | null;
+  reviewedAt: Date | null;
+  reviewNote: string | null;
+  createdAt: Date;
+  updatedAt: Date;
+  employee?: { user?: { name?: string | null; phone?: string | null } | null; phone?: string | null } | null;
+}) {
+  return {
+    id: row.id,
+    employeeId: row.employeeId,
+    vendorId: row.vendorId,
+    startDateYmd: row.startDateYmd,
+    endDateYmd: row.endDateYmd,
+    reason: row.reason,
+    proofUrls: row.proofUrls,
+    status: row.status,
+    reviewedByUserId: row.reviewedByUserId,
+    reviewedAt: row.reviewedAt,
+    reviewNote: row.reviewNote,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+    employeeName: row.employee?.user?.name || 'Professional',
+    employeePhone: row.employee?.user?.phone || row.employee?.phone || '',
+  };
+}
+
+/** Approved leave covering this IST calendar day blocks check-in and slot capacity. */
+export async function findApprovedLeaveCoveringDate(employeeId: string, dateYmd: string) {
+  return prisma.leaveRequest.findFirst({
+    where: {
+      employeeId,
+      status: LeaveRequestStatus.APPROVED,
+      startDateYmd: { lte: dateYmd },
+      endDateYmd: { gte: dateYmd },
+    },
+    select: {
+      id: true,
+      startDateYmd: true,
+      endDateYmd: true,
+      reason: true,
+    },
+  });
+}
+
+export async function assertNotOnApprovedLeave(employeeId: string, now: Date = new Date()) {
+  const today = ymdInBookingTz(now);
+  const leave = await findApprovedLeaveCoveringDate(employeeId, today);
+  if (leave) {
+    throw new DispatchError(
+      'ON_LEAVE',
+      `You are on approved leave from ${leave.startDateYmd} to ${leave.endDateYmd}. Check-in opens after leave ends.`,
+      403
+    );
+  }
+}
+
+export async function employeeIdsOnApprovedLeave(
+  employeeIds: string[],
+  dateYmd: string
+): Promise<Set<string>> {
+  if (employeeIds.length === 0) return new Set();
+  const rows = await prisma.leaveRequest.findMany({
+    where: {
+      employeeId: { in: employeeIds },
+      status: LeaveRequestStatus.APPROVED,
+      startDateYmd: { lte: dateYmd },
+      endDateYmd: { gte: dateYmd },
+    },
+    select: { employeeId: true },
+  });
+  return new Set(rows.map((r) => r.employeeId));
+}
+
+export async function recordAttendanceCheckIn(params: {
+  employeeId: string;
+  vendorId: string;
+  at: Date;
+  wasLate: boolean;
+}) {
+  const dateYmd = ymdInBookingTz(params.at);
+  await prisma.attendanceDay.upsert({
+    where: {
+      employeeId_dateYmd: {
+        employeeId: params.employeeId,
+        dateYmd,
+      },
+    },
+    create: {
+      employeeId: params.employeeId,
+      vendorId: params.vendorId,
+      dateYmd,
+      checkInAt: params.at,
+      wasLate: params.wasLate,
+      status: AttendanceDayStatus.PRESENT,
+      workedMinutes: 0,
+    },
+    update: {
+      checkInAt: params.at,
+      wasLate: params.wasLate,
+      status: AttendanceDayStatus.PRESENT,
+      checkOutAt: null,
+      workedMinutes: 0,
+      wasForceCheckout: false,
+    },
+  });
+}
+
+export async function recordAttendanceCheckOut(params: {
+  employeeId: string;
+  vendorId: string;
+  checkInAt: Date | null;
+  at: Date;
+  wasForceCheckout?: boolean;
+}) {
+  const dateYmd = ymdInBookingTz(params.checkInAt || params.at);
+  const checkInAt = params.checkInAt || params.at;
+  const workedMinutes = Math.max(
+    0,
+    Math.round((params.at.getTime() - checkInAt.getTime()) / 60000)
+  );
+  await prisma.attendanceDay.upsert({
+    where: {
+      employeeId_dateYmd: {
+        employeeId: params.employeeId,
+        dateYmd,
+      },
+    },
+    create: {
+      employeeId: params.employeeId,
+      vendorId: params.vendorId,
+      dateYmd,
+      checkInAt,
+      checkOutAt: params.at,
+      workedMinutes,
+      wasForceCheckout: Boolean(params.wasForceCheckout),
+      status: AttendanceDayStatus.PRESENT,
+    },
+    update: {
+      checkOutAt: params.at,
+      workedMinutes,
+      wasForceCheckout: Boolean(params.wasForceCheckout),
+      status: AttendanceDayStatus.PRESENT,
+    },
+  });
+}
+
+export async function requestLeave(params: {
+  userId: string;
+  startDateYmd: string;
+  endDateYmd: string;
+  reason: string;
+  proofImages: string[];
+}) {
+  const startDateYmd = assertYmd(params.startDateYmd, 'startDateYmd');
+  const endDateYmd = assertYmd(params.endDateYmd, 'endDateYmd');
+  if (endDateYmd < startDateYmd) {
+    throw new DispatchError('BAD_REQUEST', 'End date must be on or after start date', 400);
+  }
+  const reason = String(params.reason || '').trim();
+  if (reason.length < 3) {
+    throw new DispatchError('BAD_REQUEST', 'Leave reason must be at least 3 characters', 400);
+  }
+  if (reason.length > 2000) {
+    throw new DispatchError('BAD_REQUEST', 'Leave reason is too long', 400);
+  }
+
+  const profile = await loadEmployeeForLeave(params.userId);
+  const today = ymdInBookingTz(new Date());
+  if (endDateYmd < today) {
+    throw new DispatchError('BAD_REQUEST', 'Leave end date cannot be in the past', 400);
+  }
+
+  const overlap = await prisma.leaveRequest.findFirst({
+    where: {
+      employeeId: profile.id,
+      status: { in: [LeaveRequestStatus.PENDING, LeaveRequestStatus.APPROVED] },
+      startDateYmd: { lte: endDateYmd },
+      endDateYmd: { gte: startDateYmd },
+    },
+    select: { id: true, status: true, startDateYmd: true, endDateYmd: true },
+  });
+  if (overlap) {
+    throw new DispatchError(
+      'LEAVE_OVERLAP',
+      `You already have a ${overlap.status.toLowerCase()} leave from ${overlap.startDateYmd} to ${overlap.endDateYmd}`,
+      409
+    );
+  }
+
+  const proofUrls = await resolveProofUrls(params.proofImages || []);
+  const created = await prisma.leaveRequest.create({
+    data: {
+      employeeId: profile.id,
+      vendorId: profile.vendorId,
+      startDateYmd,
+      endDateYmd,
+      reason,
+      proofUrls,
+      status: LeaveRequestStatus.PENDING,
+    },
+    include: {
+      employee: { select: { phone: true, user: { select: { name: true, phone: true } } } },
+    },
+  });
+
+  const bomIds = [
+    profile.vendor.userId,
+    ...profile.vendor.managers.map((m) => m.userId),
+  ].filter(Boolean) as string[];
+  if (bomIds.length) {
+    void notifyUsers(
+      bomIds,
+      'Leave request',
+      `${profile.user.name} requested leave ${startDateYmd} → ${endDateYmd}`,
+      { type: 'attendance:leave_request', leaveRequestId: created.id, employeeProfileId: profile.id }
+    );
+  }
+
+  return serializeLeaveRequest(created);
+}
+
+export async function listMyLeaveRequests(userId: string) {
+  const profile = await loadEmployeeForLeave(userId);
+  const rows = await prisma.leaveRequest.findMany({
+    where: { employeeId: profile.id },
+    orderBy: { createdAt: 'desc' },
+    take: 50,
+    include: {
+      employee: { select: { phone: true, user: { select: { name: true, phone: true } } } },
+    },
+  });
+  return rows.map(serializeLeaveRequest);
+}
+
+export async function listHubLeaveRequests(managerUserId: string, status?: string) {
+  const manager = await prisma.managerProfile.findUnique({
+    where: { userId: managerUserId },
+    select: { vendorId: true, kind: true },
+  });
+  if (!manager?.vendorId || manager.kind !== 'OPERATIONS') {
+    throw new DispatchError('FORBIDDEN', 'Only Operations Managers can review leave requests', 403);
+  }
+  const statusFilter =
+    status && Object.values(LeaveRequestStatus).includes(status as LeaveRequestStatus)
+      ? (status as LeaveRequestStatus)
+      : undefined;
+  const rows = await prisma.leaveRequest.findMany({
+    where: {
+      vendorId: manager.vendorId,
+      ...(statusFilter ? { status: statusFilter } : {}),
+    },
+    orderBy: { createdAt: 'desc' },
+    take: 100,
+    include: {
+      employee: { select: { phone: true, user: { select: { name: true, phone: true } } } },
+    },
+  });
+  return rows.map(serializeLeaveRequest);
+}
+
+export async function reviewLeaveRequest(params: {
+  managerUserId: string;
+  leaveRequestId: string;
+  decision: 'APPROVED' | 'REJECTED';
+  reviewNote?: string;
+}) {
+  const manager = await prisma.managerProfile.findUnique({
+    where: { userId: params.managerUserId },
+    select: { vendorId: true, kind: true, userId: true },
+  });
+  if (!manager?.vendorId || manager.kind !== 'OPERATIONS') {
+    throw new DispatchError('FORBIDDEN', 'Only Operations Managers can review leave requests', 403);
+  }
+
+  const leave = await prisma.leaveRequest.findUnique({
+    where: { id: params.leaveRequestId },
+    include: {
+      employee: {
+        select: {
+          id: true,
+          userId: true,
+          vendorId: true,
+          phone: true,
+          user: { select: { name: true, phone: true } },
+        },
+      },
+    },
+  });
+  if (!leave || leave.vendorId !== manager.vendorId) {
+    throw new DispatchError('NOT_FOUND', 'Leave request not found', 404);
+  }
+  if (leave.status !== LeaveRequestStatus.PENDING) {
+    throw new DispatchError('INVALID_STATE', `Leave is already ${leave.status.toLowerCase()}`, 409);
+  }
+
+  const now = new Date();
+  const today = ymdInBookingTz(now);
+  const approved = params.decision === 'APPROVED';
+
+  const updated = await prisma.$transaction(async (tx) => {
+    const row = await tx.leaveRequest.update({
+      where: { id: leave.id },
+      data: {
+        status: approved ? LeaveRequestStatus.APPROVED : LeaveRequestStatus.REJECTED,
+        reviewedByUserId: manager.userId,
+        reviewedAt: now,
+        reviewNote: String(params.reviewNote || '').trim() || null,
+      },
+      include: {
+        employee: { select: { phone: true, user: { select: { name: true, phone: true } } } },
+      },
+    });
+
+    if (approved) {
+      const days = daysInclusive(leave.startDateYmd, leave.endDateYmd);
+      for (const dateYmd of days) {
+        await tx.attendanceDay.upsert({
+          where: {
+            employeeId_dateYmd: { employeeId: leave.employeeId, dateYmd },
+          },
+          create: {
+            employeeId: leave.employeeId,
+            vendorId: leave.vendorId,
+            dateYmd,
+            status: AttendanceDayStatus.LEAVE,
+            workedMinutes: 0,
+          },
+          update: {
+            status: AttendanceDayStatus.LEAVE,
+          },
+        });
+      }
+
+      // If leave includes today, take the pro offline for slot capacity immediately.
+      if (leave.startDateYmd <= today && leave.endDateYmd >= today) {
+        await tx.employeeProfile.update({
+          where: { id: leave.employeeId },
+          data: {
+            bomUnavailableAt: now,
+            isAvailable: false,
+            acceptingRequests: false,
+            hubCheckedInAt: null,
+            hubCheckedOutAt: now,
+            lastHubCheckOutAt: now,
+            lateCheckInRequestedAt: null,
+            postShiftReturnDeadlineAt: null,
+          },
+        });
+      }
+    }
+
+    return row;
+  });
+
+  void notifyUsers(
+    [leave.employee.userId],
+    approved ? 'Leave approved' : 'Leave rejected',
+    approved
+      ? `BOM approved your leave ${leave.startDateYmd} → ${leave.endDateYmd}. Slots are closed and check-in is blocked for that period.`
+      : `BOM rejected your leave ${leave.startDateYmd} → ${leave.endDateYmd}.`,
+    { type: 'attendance:leave_review', leaveRequestId: leave.id, status: params.decision }
+  );
+
+  return serializeLeaveRequest(updated);
+}
+
+export async function getMyMonthAttendance(userId: string, monthYmd?: string) {
+  const profile = await loadEmployeeForLeave(userId);
+  const today = ymdInBookingTz(new Date());
+  const anchor = monthYmd && YMD_RE.test(monthYmd) ? monthYmd : today;
+  const year = Number(anchor.slice(0, 4));
+  const month = Number(anchor.slice(5, 7));
+  const monthDays = daysInMonth(year, month);
+  const monthPrefix = `${anchor.slice(0, 7)}-`;
+  const monthStartYmd = `${anchor.slice(0, 7)}-01`;
+  const monthEndYmd = `${anchor.slice(0, 7)}-${String(monthDays).padStart(2, '0')}`;
+
+  const [days, approvedLeaves] = await Promise.all([
+    prisma.attendanceDay.findMany({
+      where: {
+        employeeId: profile.id,
+        dateYmd: { gte: monthStartYmd, lte: monthEndYmd },
+      },
+    }),
+    prisma.leaveRequest.findMany({
+      where: {
+        employeeId: profile.id,
+        status: LeaveRequestStatus.APPROVED,
+        startDateYmd: { lte: monthEndYmd },
+        endDateYmd: { gte: monthStartYmd },
+      },
+      select: { startDateYmd: true, endDateYmd: true },
+    }),
+  ]);
+
+  const leaveDays = new Set<string>();
+  for (const leave of approvedLeaves) {
+    for (const d of daysInclusive(
+      leave.startDateYmd < monthStartYmd ? monthStartYmd : leave.startDateYmd,
+      leave.endDateYmd > monthEndYmd ? monthEndYmd : leave.endDateYmd
+    )) {
+      leaveDays.add(d);
+    }
+  }
+
+  const byYmd = new Map(days.map((d) => [d.dateYmd, d]));
+  let presentDays = 0;
+  let lateCheckIns = 0;
+  let loginMinutes = 0;
+  let leaveDayCount = 0;
+
+  const endCompare = today < monthEndYmd ? today : monthEndYmd;
+  for (const d of daysInclusive(monthStartYmd, endCompare)) {
+    if (leaveDays.has(d) || byYmd.get(d)?.status === AttendanceDayStatus.LEAVE) {
+      leaveDayCount += 1;
+      continue;
+    }
+    const row = byYmd.get(d);
+    if (row?.checkInAt || row?.status === AttendanceDayStatus.PRESENT) {
+      presentDays += 1;
+      if (row.wasLate) lateCheckIns += 1;
+      loginMinutes += row.workedMinutes || 0;
+      // Still checked in today without checkout — count elapsed so far.
+      if (!row.checkOutAt && row.checkInAt && d === today) {
+        loginMinutes += Math.max(
+          0,
+          Math.round((Date.now() - new Date(row.checkInAt).getTime()) / 60000) - (row.workedMinutes || 0)
+        );
+      }
+    }
+  }
+
+  // Absent = elapsed calendar days this month that are not present and not leave.
+  const elapsedDays = daysInclusive(monthStartYmd, endCompare).length;
+  const absentDays = Math.max(0, elapsedDays - presentDays - leaveDayCount);
+  const totalShiftHours = monthDays * SHIFT_HOURS_PER_DAY;
+  const loginHours = Math.round((loginMinutes / 60) * 10) / 10;
+
+  return {
+    monthYmd: monthStartYmd,
+    monthLabel: `${anchor.slice(0, 7)}`,
+    daysInMonth: monthDays,
+    presentDays,
+    absentDays,
+    leaveDays: leaveDayCount,
+    lateCheckIns,
+    loginHours,
+    totalShiftHours,
+    presentLabel: `${presentDays} / ${monthDays}`,
+    loginHoursLabel: `${loginHours} / ${totalShiftHours}`,
+    shiftHoursPerDay: SHIFT_HOURS_PER_DAY,
+    checkInStartHour: 9,
+  };
+}
+

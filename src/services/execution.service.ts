@@ -34,6 +34,11 @@ import {
   syncSharedStartOtpToChain,
 } from './booking-visit-chain';
 import { estimatePayloadBytes, resolveHostedUrl } from '../utils/cloudinary';
+import {
+  assertNotOnApprovedLeave,
+  recordAttendanceCheckIn,
+  recordAttendanceCheckOut,
+} from './leave.service';
 
 const DEFAULT_WORK_RADIUS_METERS = 200;
 const MAX_CHECK_IN_SELFIE_BYTES = 8 * 1024 * 1024;
@@ -1190,6 +1195,7 @@ export async function hubCheckIn(
     where: { userId },
     select: {
       id: true,
+      vendorId: true,
       workRadiusMeters: true,
       hubCheckedInAt: true,
       user: { select: { status: true } },
@@ -1203,6 +1209,7 @@ export async function hubCheckIn(
   if (profile.hubCheckedInAt) {
     return getHubAttendanceStatus(userId);
   }
+  await assertNotOnApprovedLeave(profile.id);
 
   const bounds = await getCheckInWindowBoundsForHub(profile.vendor.id, new Date(), profile.id);
   const phase = await classifyCheckInWindowForHub(profile.vendor.id, new Date(), profile.id);
@@ -1254,6 +1261,12 @@ export async function hubCheckIn(
       isAvailable: true,
       acceptingRequests: true,
     },
+  });
+  await recordAttendanceCheckIn({
+    employeeId: profile.id,
+    vendorId: profile.vendorId,
+    at: now,
+    wasLate: false,
   });
 
   return getHubAttendanceStatus(userId);
@@ -1375,6 +1388,7 @@ export async function hubCheckOut(userId: string, latitude: number, longitude: n
     where: { userId },
     select: {
       id: true,
+      vendorId: true,
       workRadiusMeters: true,
       hubCheckedInAt: true,
       vendor: { select: { latitude: true, longitude: true, companyName: true } },
@@ -1403,6 +1417,7 @@ export async function hubCheckOut(userId: string, latitude: number, longitude: n
   }
   void MIN_SHIFT_HOURS;
   await assertInsideHubRadius(profile, latitude, longitude, 'check out');
+  const checkedInAt = profile.hubCheckedInAt;
   await prisma.employeeProfile.update({
     where: { id: profile.id },
     data: {
@@ -1420,6 +1435,12 @@ export async function hubCheckOut(userId: string, latitude: number, longitude: n
       acceptingRequests: false,
     },
   });
+  await recordAttendanceCheckOut({
+    employeeId: profile.id,
+    vendorId: profile.vendorId,
+    checkInAt: checkedInAt,
+    at: now,
+  });
   return getHubAttendanceStatus(userId);
 }
 
@@ -1432,6 +1453,7 @@ export async function forceCheckoutAndSuspend(employeeProfileId: string, reason:
     select: {
       id: true,
       userId: true,
+      vendorId: true,
       hubCheckedInAt: true,
       user: { select: { name: true } },
       vendor: {
@@ -1449,6 +1471,7 @@ export async function forceCheckoutAndSuspend(employeeProfileId: string, reason:
   if (!profile?.hubCheckedInAt) return false;
 
   const now = new Date();
+  const checkedInAt = profile.hubCheckedInAt;
   await prisma.$transaction([
     prisma.employeeProfile.update({
       where: { id: profile.id },
@@ -1469,6 +1492,13 @@ export async function forceCheckoutAndSuspend(employeeProfileId: string, reason:
       data: { status: 'SUSPENDED' },
     }),
   ]);
+  await recordAttendanceCheckOut({
+    employeeId: profile.id,
+    vendorId: profile.vendorId,
+    checkInAt: checkedInAt,
+    at: now,
+    wasForceCheckout: true,
+  });
 
   // Silent by product rule: no push/info — status is SUSPENDED and hub session cleared.
   logger.info({ employeeProfileId, reason }, 'Force checkout + suspend (silent)');
@@ -1546,6 +1576,7 @@ export async function homForceHubCheckIn(actorUserId: string, employeeProfileId:
   }
 
   await assertHomOwnsEmployeeHub(actor.managerProfile, profile.vendorId);
+  await assertNotOnApprovedLeave(profile.id, now);
 
   const forceBounds = await getCheckInWindowBoundsForHub(profile.vendorId, now, profile.id);
   const phase = await classifyCheckInWindowForHub(profile.vendorId, now, profile.id);
@@ -1594,6 +1625,12 @@ export async function homForceHubCheckIn(actorUserId: string, employeeProfileId:
       data: { status: 'ACTIVE' },
     }),
   ]);
+  await recordAttendanceCheckIn({
+    employeeId: profile.id,
+    vendorId: profile.vendorId,
+    at: now,
+    wasLate: true,
+  });
 
   return getHubAttendanceStatus(profile.userId);
 }
@@ -1731,6 +1768,7 @@ export async function homForceHubCheckOut(actorUserId: string, employeeProfileId
   }
 
   const now = new Date();
+  const checkedInAt = profile.hubCheckedInAt;
   await prisma.employeeProfile.update({
     where: { id: profile.id },
     data: {
@@ -1745,6 +1783,13 @@ export async function homForceHubCheckOut(actorUserId: string, employeeProfileId
       isAvailable: false,
       acceptingRequests: false,
     },
+  });
+  await recordAttendanceCheckOut({
+    employeeId: profile.id,
+    vendorId: profile.vendorId,
+    checkInAt: checkedInAt,
+    at: now,
+    wasForceCheckout: true,
   });
 
   return getHubAttendanceStatus(profile.userId);

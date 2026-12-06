@@ -115,6 +115,15 @@ import {
 } from '../controllers/sales-visit.controller';
 import { requireHubContext } from '../middleware/hubContext';
 import {
+  getHubLeaveRequests,
+  getMyLeaveRequests,
+  getMyMonthAttendanceSummary,
+  postLeaveRequest,
+  postReviewLeaveRequest,
+  requestLeaveSchema,
+  reviewLeaveSchema,
+} from '../controllers/leave.controller';
+import {
   vendorListHubCategories,
   vendorListHubCatalogTree,
   vendorListHubSlotSchedules,
@@ -215,6 +224,16 @@ router.post('/me/hub-check-in', validate(hubCheckInSchema), postHubCheckIn);
 router.post('/me/hub-check-in/late-request', validate(hubCheckInSchema), postLateHubCheckInRequest);
 router.post('/me/hub-check-out', validate(locationPingSchema), postHubCheckOut);
 router.post('/me/hub-location', validate(locationPingSchema), postHubLocation);
+router.get('/me/month-attendance', getMyMonthAttendanceSummary);
+router.get('/me/leave-requests', getMyLeaveRequests);
+router.post('/me/leave-requests', validate(requestLeaveSchema), postLeaveRequest);
+router.get('/leave-requests', requireRole('OPERATIONS_MANAGER'), getHubLeaveRequests);
+router.post(
+  '/leave-requests/:id/review',
+  requireRole('OPERATIONS_MANAGER'),
+  validate(reviewLeaveSchema),
+  postReviewLeaveRequest
+);
 router.patch('/me/availability', validate(availabilitySchema), updateMyAvailability);
 router.patch('/me/upi', validate(upiSchema), updateMyUpi);
 router.get('/escalations', listEscalations);
