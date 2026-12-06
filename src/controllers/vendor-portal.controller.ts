@@ -2064,7 +2064,6 @@ export const getManagerHubBoard = async (req: Request, res: Response): Promise<v
     const attentionTerminal = ['COMPLETED', 'CANCELLED', 'DECLINED'] as const;
     // Attention: open jobs through today (past days + same-day grace); FE keeps Needs reschedule.
     const attentionWhere = {
-      vendorId: { in: hubIds },
       status: { notIn: [...attentionTerminal] },
       scheduledDate: { gte: from, lte: today },
     };
