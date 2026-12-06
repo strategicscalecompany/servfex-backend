@@ -1880,6 +1880,10 @@ function periodBoundsIst(period: string, fromYmd?: string | null, toYmd?: string
   if (p === 'custom' && fromYmd && toYmd && /^\d{4}-\d{2}-\d{2}$/.test(fromYmd) && /^\d{4}-\d{2}-\d{2}$/.test(toYmd)) {
     return fromYmd <= toYmd ? { from: fromYmd, to: toYmd } : { from: toYmd, to: fromYmd };
   }
+  if (p === 'tomorrow') {
+    const tomorrow = addDaysYmd(today, 1);
+    return { from: tomorrow, to: tomorrow };
+  }
   if (p === 'week') return { from: addDaysYmd(today, -6), to: today };
   if (p === 'month') {
     const [y, m] = today.split('-').map(Number);
@@ -1915,8 +1919,8 @@ function summarizeHubPeriod(
 }
 
 /**
- * BOM hub board: searchable/filterable bookings + today/week/month earnings shares.
- * GET /vendor/manager/hub-board?q=&period=today|week|month|custom&from=&to=
+ * BOM hub board: searchable/filterable bookings + period stats.
+ * GET /vendor/manager/hub-board?q=&period=today|tomorrow|week|month|custom&from=&to=
  */
 /**
  * BOM chat inbox — recent hub order conversations.
@@ -2029,22 +2033,32 @@ export const getManagerHubBoard = async (req: Request, res: Response): Promise<v
         ],
       },
     ];
-    const monthStatsOr = [
-      { scheduledDate: { gte: monthBounds.from, lte: monthBounds.to } },
+    // Cover calendar month (legacy cards) + active period (incl. tomorrow / custom outside month).
+    const statsFrom = from < monthBounds.from ? from : monthBounds.from;
+    const statsTo = to > monthBounds.to ? to : monthBounds.to;
+    const statsOr = [
+      { scheduledDate: { gte: statsFrom, lte: statsTo } },
       {
         AND: [
           { scheduledDate: blankOrHoldDate },
           {
             createdAt: {
-              gte: new Date(`${monthBounds.from}T00:00:00.000Z`),
-              lte: new Date(`${monthBounds.to}T23:59:59.999Z`),
+              gte: new Date(`${statsFrom}T00:00:00.000Z`),
+              lte: new Date(`${statsTo}T23:59:59.999Z`),
             },
           },
         ],
       },
+      // Placed tile: created in period even when scheduled elsewhere.
+      {
+        createdAt: {
+          gte: new Date(`${from}T00:00:00.000Z`),
+          lte: new Date(`${to}T23:59:59.999Z`),
+        },
+      },
     ];
 
-    // List: date-window + joins (≤120). Search: broader scan. Stats: light month window, no joins.
+    // List: date-window + joins (≤120). Search: broader scan. Stats: light window, no joins.
     const [bookings, statsSource] = await Promise.all([
       prisma.booking.findMany({
         where: {
@@ -2058,7 +2072,7 @@ export const getManagerHubBoard = async (req: Request, res: Response): Promise<v
       prisma.booking.findMany({
         where: {
           vendorId: { in: hubIds },
-          OR: monthStatsOr,
+          OR: statsOr,
         },
         select: {
           status: true,
@@ -2074,6 +2088,24 @@ export const getManagerHubBoard = async (req: Request, res: Response): Promise<v
     const todayRows = statsSource.filter((b) => dayKey(b) === today);
     const weekRows = statsSource.filter((b) => inRange(dayKey(b), weekBounds.from, weekBounds.to));
     const monthRows = statsSource.filter((b) => inRange(dayKey(b), monthBounds.from, monthBounds.to));
+
+    // Period-scoped dashboard tiles: placed (createdAt day) vs scheduled (schedule day).
+    const createdDayKey = (b: { createdAt?: Date | null }) =>
+      b.createdAt ? ymdInBookingTz(new Date(b.createdAt)) : '';
+    const periodScheduledRows = statsSource.filter((b) => {
+      const scheduled = (b.scheduledDate || '').trim();
+      if (!scheduled || scheduled === 'On hold') return false;
+      return inRange(scheduled, from, to);
+    });
+    const periodPlacedCount = statsSource.filter((b) => inRange(createdDayKey(b), from, to)).length;
+    const periodSummary = summarizeHubPeriod(periodScheduledRows);
+    const periodStats = {
+      placed: periodPlacedCount,
+      scheduled: periodScheduledRows.length,
+      completedOrders: periodSummary.completedOrders,
+      pendingOrders: periodSummary.pendingOrders,
+      cancelledOrders: periodSummary.cancelledOrders,
+    };
 
     const normalizeBookingKey = (value: string) =>
       value
@@ -2158,6 +2190,7 @@ export const getManagerHubBoard = async (req: Request, res: Response): Promise<v
       loaded: bookings.length,
       bookings: filtered.slice(0, 100).map(mapRow),
       bookingCount: filtered.length,
+      periodStats,
       stats: {
         today: summarizeHubPeriod(todayRows),
         week: summarizeHubPeriod(weekRows),
