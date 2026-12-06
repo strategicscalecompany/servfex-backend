@@ -6647,6 +6647,8 @@ export const rescheduleHubOrder = async (req: Request, res: Response): Promise<v
     const REASSIGNABLE_STATUSES = ['PENDING', 'ACCEPTED', 'ASSIGNED', 'ON_HOLD'];
     const fromHold = booking.status === 'ON_HOLD';
     let chosenEmployee: { id: string; userId: string } | null = null;
+    const unavailableMsg = (name: string) =>
+      `${name} is marked unavailable. Choose another available expert or put the booking on hold.`;
     if (employeeId) {
       const emp = await prisma.employeeProfile.findFirst({
         where: {
@@ -6657,6 +6659,16 @@ export const rescheduleHubOrder = async (req: Request, res: Response): Promise<v
       });
       if (!emp) {
         sendError(res, 'EXPERT_NOT_IN_WAREHOUSE', 'Expert does not belong to this hub', 400);
+        return;
+      }
+      // BOM-unavailable: never assign or keep on a new slot (live jobs stay until Hold/reassign).
+      if ((emp as { bomUnavailableAt?: Date | null }).bomUnavailableAt) {
+        sendError(
+          res,
+          'EXPERT_UNAVAILABLE',
+          unavailableMsg(emp.user.name || 'This professional'),
+          409
+        );
         return;
       }
       if (emp.id !== booking.employeeId) {
@@ -6738,6 +6750,24 @@ export const rescheduleHubOrder = async (req: Request, res: Response): Promise<v
       Boolean((booking as { missedStartNotifiedAt?: Date | null }).missedStartNotifiedAt) ||
       Boolean((booking as { scheduleExpiredNotifiedAt?: Date | null }).scheduleExpiredNotifiedAt) ||
       (Boolean(booking.scheduledDate) && booking.scheduledDate < todayYmd);
+
+    // Omitting employeeId keeps the current assignee. Block that when they are BOM-unavailable
+    // unless stale/hold path will clear + auto-claim (and must not restore them later).
+    if (!chosenEmployee && booking.employeeId && !wasStale) {
+      const current = await prisma.employeeProfile.findUnique({
+        where: { id: booking.employeeId },
+        select: { bomUnavailableAt: true, user: { select: { name: true } } },
+      });
+      if (current?.bomUnavailableAt) {
+        sendError(
+          res,
+          'EXPERT_UNAVAILABLE',
+          unavailableMsg(current.user?.name || 'The assigned professional'),
+          409
+        );
+        return;
+      }
+    }
 
     // Keep-assignment path only: when we will auto-reassign (stale/missed/hold), skip this check.
     // Also skipped when BOM is swapping the professional (the new pro is checked at assign time).
@@ -7028,8 +7058,9 @@ export const rescheduleHubOrder = async (req: Request, res: Response): Promise<v
 
 /**
  * Experts BOM can pick while rescheduling: hub pros assigned to this booking's package catalog
- * (direct package / subcategory / category). The currently assigned pro is always listed and
- * flagged `isCurrent`. Optional `startAt` / `endAt` (ISO) flag pros already busy in that window.
+ * (direct package / subcategory / category). Available current assignee is listed as `isCurrent`;
+ * BOM-unavailable pros are never listed (live assignment stays until Hold/reassign).
+ * Optional `startAt` / `endAt` (ISO) flag pros already busy in that window.
  */
 export const listRescheduleExperts = async (req: Request, res: Response): Promise<void> => {
   try {
@@ -7044,7 +7075,11 @@ export const listRescheduleExperts = async (req: Request, res: Response): Promis
     const canChange = ['PENDING', 'ACCEPTED', 'ASSIGNED'].includes(booking.status);
 
     if (!booking.vendorId) {
-      sendSuccess(res, { experts: [], currentEmployeeId: null, canChange: false }, 200);
+      sendSuccess(
+        res,
+        { experts: [], currentEmployeeId: null, canChange: false, currentUnavailable: false },
+        200
+      );
       return;
     }
 
@@ -7058,7 +7093,19 @@ export const listRescheduleExperts = async (req: Request, res: Response): Promis
         })
       : [];
     const ids = new Set<string>(eligibleIds);
-    if (booking.employeeId) ids.add(booking.employeeId);
+
+    // Only force-add current assignee when they are still available for new slots.
+    let currentUnavailable = false;
+    if (booking.employeeId) {
+      const current = await prisma.employeeProfile.findUnique({
+        where: { id: booking.employeeId },
+        select: { bomUnavailableAt: true },
+      });
+      currentUnavailable = Boolean(current?.bomUnavailableAt);
+      if (!currentUnavailable) {
+        ids.add(booking.employeeId);
+      }
+    }
 
     const employees =
       ids.size === 0
@@ -7067,11 +7114,13 @@ export const listRescheduleExperts = async (req: Request, res: Response): Promis
             where: {
               id: { in: [...ids] },
               vendorId: booking.vendorId,
-              // Always keep the current assignee visible even if expertKind differs;
+              // Keep available current assignee even if expertKind differs;
               // other candidates must be service professionals.
               OR: [
                 { expertKind: 'SERVICE_PROFESSIONAL' },
-                ...(booking.employeeId ? [{ id: booking.employeeId }] : []),
+                ...(!currentUnavailable && booking.employeeId
+                  ? [{ id: booking.employeeId }]
+                  : []),
               ],
             },
             include: {
@@ -7104,15 +7153,17 @@ export const listRescheduleExperts = async (req: Request, res: Response): Promis
       }
     }
 
+    const visibleCurrentId = currentUnavailable ? null : booking.employeeId || null;
     const experts = employees
-      .filter((e) => e.id === booking.employeeId || (e.user.status === 'ACTIVE' && !e.user.deletedAt))
+      .filter((e) => !(e as { bomUnavailableAt?: Date | null }).bomUnavailableAt)
+      .filter((e) => e.id === visibleCurrentId || (e.user.status === 'ACTIVE' && !e.user.deletedAt))
       .map((e) => ({
         id: e.id,
         userId: e.userId,
         name: e.user.name || 'Professional',
         phone: e.user.phone || '',
         profilePhotoUrl: e.user.profilePhotoUrl || '',
-        isCurrent: e.id === booking.employeeId,
+        isCurrent: e.id === visibleCurrentId,
         isBusy: busyByEmployee.has(e.id),
         busyBookingNumber: busyByEmployee.get(e.id) || '',
         checkedIn: Boolean(e.hubCheckedInAt),
@@ -7121,7 +7172,12 @@ export const listRescheduleExperts = async (req: Request, res: Response): Promis
 
     sendSuccess(
       res,
-      { experts, currentEmployeeId: booking.employeeId || null, canChange },
+      {
+        experts,
+        currentEmployeeId: visibleCurrentId,
+        canChange,
+        currentUnavailable,
+      },
       200
     );
   } catch (err: any) {

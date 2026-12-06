@@ -1726,34 +1726,53 @@ export async function autoReassignAfterStaleHubReschedule(
       effects.offerToUserId = employeeUserId;
       effects.reason = 'EXPERT_AUTO_ASSIGNED';
     } else if (previousEmployeeId) {
-      // Never leave unassigned PENDING after a stale reschedule — restore prior lead.
-      await tx.booking.update({
-        where: { id: bookingId },
-        data: {
-          status: 'ASSIGNED',
-          employeeId: previousEmployeeId,
-          assignmentMethod: AssignmentMethod.PROVIDER,
-          assignedAt: now,
-          dispatchDueAt: null,
-        },
+      // Restore prior lead only when they are still available for new slots.
+      const previous = await tx.employeeProfile.findUnique({
+        where: { id: previousEmployeeId },
+        select: { bomUnavailableAt: true, userId: true },
       });
-      await recordHistory(
-        tx,
-        bookingId,
-        'PENDING',
-        'ASSIGNED',
-        actorUserId,
-        'VENDOR',
-        'Restored previous professional — no free alternate after reschedule'
-      );
-      assigned = true;
-      const row = await tx.booking.findUnique({
-        where: { id: bookingId },
-        select: { employee: { select: { userId: true } } },
-      });
-      employeeUserId = row?.employee?.userId ?? null;
-      effects.offerToUserId = employeeUserId;
-      effects.reason = 'EXPERT_AUTO_ASSIGNED';
+      if (previous && !previous.bomUnavailableAt) {
+        await tx.booking.update({
+          where: { id: bookingId },
+          data: {
+            status: 'ASSIGNED',
+            employeeId: previousEmployeeId,
+            assignmentMethod: AssignmentMethod.PROVIDER,
+            assignedAt: now,
+            dispatchDueAt: null,
+          },
+        });
+        await recordHistory(
+          tx,
+          bookingId,
+          'PENDING',
+          'ASSIGNED',
+          actorUserId,
+          'VENDOR',
+          'Restored previous professional — no free alternate after reschedule'
+        );
+        assigned = true;
+        employeeUserId = previous.userId ?? null;
+        effects.offerToUserId = employeeUserId;
+        effects.reason = 'EXPERT_AUTO_ASSIGNED';
+      } else {
+        await tx.booking.update({
+          where: { id: bookingId },
+          data: { dispatchDueAt: now },
+        });
+        effects.reason = 'NO_EXPERT_AVAILABLE';
+        await recordHistory(
+          tx,
+          bookingId,
+          'PENDING',
+          'PENDING',
+          'SYSTEM',
+          'SUPER_ADMIN',
+          previous?.bomUnavailableAt
+            ? 'Previous professional is BOM-unavailable — left unassigned after reschedule'
+            : 'No eligible professional after BOM reschedule — armed auto-claim'
+        );
+      }
     } else {
       // Still unassigned: arm dispatch so DIRECT_EXPERT heal / customer dispatch can claim.
       await tx.booking.update({

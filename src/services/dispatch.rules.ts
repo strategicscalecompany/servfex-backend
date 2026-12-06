@@ -231,14 +231,17 @@ export function isExpertEligible(e: ExpertCandidate, maxActiveJobs = MAX_ACTIVE_
   return e.activeJobs < maxActiveJobs;
 }
 
-/** True when the WP can receive an assignment (check-in not required). */
+/** True when the WP can receive a *new* assignment (check-in not required). */
 export function isExpertAssignableNow(e: {
   isAvailable?: boolean | null;
   acceptingRequests?: boolean | null;
+  bomUnavailableAt?: Date | string | null;
   hubCheckedInAt?: Date | string | null;
   user?: { status?: string | null; deletedAt?: Date | string | null } | null;
 }): boolean {
   if (e.user && (e.user.status !== 'ACTIVE' || e.user.deletedAt)) return false;
+  // BOM-forced unavailable: keep live jobs, but never assign newly.
+  if (e.bomUnavailableAt) return false;
   return true;
 }
 
