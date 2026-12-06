@@ -2099,12 +2099,24 @@ export const getManagerHubBoard = async (req: Request, res: Response): Promise<v
     });
     const periodPlacedCount = statsSource.filter((b) => inRange(createdDayKey(b), from, to)).length;
     const periodSummary = summarizeHubPeriod(periodScheduledRows);
+    const ongoingStatuses = new Set([
+      'ON_THE_WAY',
+      'ARRIVED',
+      'IN_PROGRESS',
+      'AWAITING_CUSTOMER_CONFIRMATION',
+      'AWAITING_PAYMENT',
+    ]);
+    const periodOngoingCount = periodScheduledRows.filter((b) =>
+      ongoingStatuses.has(String(b.status || '').toUpperCase())
+    ).length;
     const periodStats = {
       placed: periodPlacedCount,
+      ongoing: periodOngoingCount,
       scheduled: periodScheduledRows.length,
       completedOrders: periodSummary.completedOrders,
       pendingOrders: periodSummary.pendingOrders,
       cancelledOrders: periodSummary.cancelledOrders,
+      all: periodScheduledRows.length,
     };
 
     const normalizeBookingKey = (value: string) =>
