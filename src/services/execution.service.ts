@@ -33,8 +33,25 @@ import {
   syncSharedCompletionOtpToChain,
   syncSharedStartOtpToChain,
 } from './booking-visit-chain';
+import { estimatePayloadBytes, resolveHostedUrl } from '../utils/cloudinary';
 
 const DEFAULT_WORK_RADIUS_METERS = 200;
+const MAX_CHECK_IN_SELFIE_BYTES = 8 * 1024 * 1024;
+
+async function resolveCheckInSelfieUrl(selfieImage: string): Promise<string> {
+  const payload = String(selfieImage || '').trim();
+  if (!payload) {
+    throw new DispatchError('SELFIE_REQUIRED', 'A check-in selfie is required', 400);
+  }
+  if (estimatePayloadBytes(payload) > MAX_CHECK_IN_SELFIE_BYTES) {
+    throw new DispatchError('PAYLOAD_TOO_LARGE', 'Check-in selfie must be 8MB or smaller', 413);
+  }
+  const hosted = await resolveHostedUrl(payload, 'servfex/check-in-selfies');
+  if (!hosted) {
+    throw new DispatchError('SELFIE_UPLOAD_FAILED', 'Could not store check-in selfie. Try again.', 502);
+  }
+  return hosted;
+}
 /** Checkout allowed anytime after check-in once jobs are done (ops may end early). */
 const MIN_SHIFT_HOURS = 0;
 /**
@@ -1159,10 +1176,16 @@ async function assertInsideHubRadius(
   return { radiusM, distanceM };
 }
 
-export async function hubCheckIn(userId: string, latitude: number, longitude: number) {
+export async function hubCheckIn(
+  userId: string,
+  latitude: number,
+  longitude: number,
+  selfieImage: string
+) {
   if (!isValidCoordinate(latitude, longitude)) {
     throw new DispatchError('BAD_REQUEST', 'Valid GPS coordinates are required for hub check-in', 400);
   }
+  const selfieUrl = await resolveCheckInSelfieUrl(selfieImage);
   const profile = await prisma.employeeProfile.findUnique({
     where: { userId },
     select: {
@@ -1219,6 +1242,7 @@ export async function hubCheckIn(userId: string, latitude: number, longitude: nu
       hubCheckedInAt: now,
       hubCheckedOutAt: null,
       lastHubCheckInAt: now,
+      lastHubCheckInSelfieUrl: selfieUrl,
       shiftOverdueNotifiedAt: null,
       lateWorkerFlaggedAt: null,
       lateCheckInRequestedAt: null,
@@ -1236,10 +1260,16 @@ export async function hubCheckIn(userId: string, latitude: number, longitude: nu
 }
 
 /** After 09:30 IST: pro requests BOM force check-in (cannot self check-in). */
-export async function requestLateHubCheckIn(userId: string, latitude: number, longitude: number) {
+export async function requestLateHubCheckIn(
+  userId: string,
+  latitude: number,
+  longitude: number,
+  selfieImage: string
+) {
   if (!isValidCoordinate(latitude, longitude)) {
     throw new DispatchError('BAD_REQUEST', 'Valid GPS coordinates are required for late check-in request', 400);
   }
+  const selfieUrl = await resolveCheckInSelfieUrl(selfieImage);
   const profile = await prisma.employeeProfile.findUnique({
     where: { userId },
     select: {
@@ -1303,6 +1333,7 @@ export async function requestLateHubCheckIn(userId: string, latitude: number, lo
       where: { id: profile.id },
       data: {
         lateCheckInRequestedAt: now,
+        lastHubCheckInSelfieUrl: selfieUrl,
         lastLatitude: latitude,
         lastLongitude: longitude,
         lastLocationAt: now,
@@ -1325,6 +1356,7 @@ export async function requestLateHubCheckIn(userId: string, latitude: number, lo
     await prisma.employeeProfile.update({
       where: { id: profile.id },
       data: {
+        lastHubCheckInSelfieUrl: selfieUrl,
         lastLatitude: latitude,
         lastLongitude: longitude,
         lastLocationAt: now,

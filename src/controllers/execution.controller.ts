@@ -40,6 +40,13 @@ export const locationPingSchema = z.object({
   longitude: z.number(),
 });
 
+/** Self check-in / late request — selfie is required (front-camera capture from expert app). */
+export const hubCheckInSchema = z.object({
+  latitude: z.number(),
+  longitude: z.number(),
+  selfieImage: z.string().trim().min(32).max(12_000_000),
+});
+
 export const chatMessageSchema = z.object({
   body: z.string().min(1).max(2000),
 });
@@ -218,7 +225,8 @@ export const postHubCheckIn = async (req: Request, res: Response): Promise<void>
     const attendance = await hubCheckIn(
       req.user!.userId,
       Number(req.body.latitude),
-      Number(req.body.longitude)
+      Number(req.body.longitude),
+      String(req.body.selfieImage ?? '')
     );
     sendSuccess(res, { attendance });
   } catch (err: any) {
@@ -232,7 +240,8 @@ export const postLateHubCheckInRequest = async (req: Request, res: Response): Pr
     const attendance = await requestLateHubCheckIn(
       req.user!.userId,
       Number(req.body.latitude),
-      Number(req.body.longitude)
+      Number(req.body.longitude),
+      String(req.body.selfieImage ?? '')
     );
     sendSuccess(res, { attendance });
   } catch (err: any) {

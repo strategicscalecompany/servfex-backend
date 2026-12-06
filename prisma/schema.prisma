@@ -374,6 +374,8 @@ model EmployeeProfile {
   hubCheckedOutAt DateTime?
   lastHubCheckInAt DateTime?
   lastHubCheckOutAt DateTime?
+  /// Latest hub check-in selfie (Cloudinary URL) captured on self check-in.
+  lastHubCheckInSelfieUrl String?
   /// Set once when the 10h shift overdue notification is sent.
   shiftOverdueNotifiedAt DateTime?
   /// Set when BOM force-checks in after 09:30, or when attendance punish path red-flags the pro.
