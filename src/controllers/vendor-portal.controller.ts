@@ -2061,10 +2061,10 @@ export const getManagerHubBoard = async (req: Request, res: Response): Promise<v
     ];
 
     const isAttention = (period || '').toLowerCase() === 'attention';
-    const attentionTerminal = ['COMPLETED', 'CANCELLED', 'DECLINED'] as const;
-    // Attention: open jobs through today (past days + same-day grace); FE keeps Needs reschedule.
+    // Attention = pre-start jobs that still need a new slot. Never completed / disputed / cancelled / in-field.
+    const attentionStatuses = ['PENDING', 'ACCEPTED', 'ASSIGNED', 'ON_HOLD'] as const;
     const attentionWhere = {
-      status: { notIn: [...attentionTerminal] },
+      status: { in: [...attentionStatuses] },
       scheduledDate: { gte: from, lte: today },
     };
 
@@ -2099,7 +2099,9 @@ export const getManagerHubBoard = async (req: Request, res: Response): Promise<v
     const weekRows = statsSource.filter((b) => inRange(dayKey(b), weekBounds.from, weekBounds.to));
     const monthRows = statsSource.filter((b) => inRange(dayKey(b), monthBounds.from, monthBounds.to));
 
-    // Period-scoped dashboard tiles: placed (createdAt day) vs scheduled (schedule day).
+    // Period-scoped dashboard tiles (schedule-day window except Bookings=createdAt):
+    // Bookings = placed today; Ongoing = in field; Scheduled = assigned/accepted/on-hold;
+    // Completed / Pending / Cancelled = exact status buckets (Pending ≠ "everything open").
     const createdDayKey = (b: { createdAt?: Date | null }) =>
       b.createdAt ? ymdInBookingTz(new Date(b.createdAt)) : '';
     const periodScheduledRows = statsSource.filter((b) => {
@@ -2108,7 +2110,7 @@ export const getManagerHubBoard = async (req: Request, res: Response): Promise<v
       return inRange(scheduled, from, to);
     });
     const periodPlacedCount = statsSource.filter((b) => inRange(createdDayKey(b), from, to)).length;
-    const periodSummary = summarizeHubPeriod(periodScheduledRows);
+    const statusOf = (b: { status?: string | null }) => String(b.status || '').toUpperCase();
     const ongoingStatuses = new Set([
       'ON_THE_WAY',
       'ARRIVED',
@@ -2116,16 +2118,25 @@ export const getManagerHubBoard = async (req: Request, res: Response): Promise<v
       'AWAITING_CUSTOMER_CONFIRMATION',
       'AWAITING_PAYMENT',
     ]);
+    const scheduledToDoStatuses = new Set(['ACCEPTED', 'ASSIGNED', 'ON_HOLD']);
     const periodOngoingCount = periodScheduledRows.filter((b) =>
-      ongoingStatuses.has(String(b.status || '').toUpperCase())
+      ongoingStatuses.has(statusOf(b))
+    ).length;
+    const periodScheduledToDoCount = periodScheduledRows.filter((b) =>
+      scheduledToDoStatuses.has(statusOf(b))
+    ).length;
+    const periodCompletedCount = periodScheduledRows.filter((b) => statusOf(b) === 'COMPLETED').length;
+    const periodPendingCount = periodScheduledRows.filter((b) => statusOf(b) === 'PENDING').length;
+    const periodCancelledCount = periodScheduledRows.filter(
+      (b) => statusOf(b) === 'CANCELLED' || statusOf(b) === 'DECLINED'
     ).length;
     const periodStats = {
       placed: periodPlacedCount,
       ongoing: periodOngoingCount,
-      scheduled: periodScheduledRows.length,
-      completedOrders: periodSummary.completedOrders,
-      pendingOrders: periodSummary.pendingOrders,
-      cancelledOrders: periodSummary.cancelledOrders,
+      scheduled: periodScheduledToDoCount,
+      completedOrders: periodCompletedCount,
+      pendingOrders: periodPendingCount,
+      cancelledOrders: periodCancelledCount,
       all: periodScheduledRows.length,
     };
 
@@ -2177,7 +2188,7 @@ export const getManagerHubBoard = async (req: Request, res: Response): Promise<v
             return (
               Boolean(day) &&
               day <= today &&
-              !attentionTerminal.includes(st as (typeof attentionTerminal)[number])
+              (attentionStatuses as readonly string[]).includes(st)
             );
           })
         : bookings.filter((b) => inRange(dayKey(b), from, to));
@@ -2188,29 +2199,53 @@ export const getManagerHubBoard = async (req: Request, res: Response): Promise<v
       return db.localeCompare(da);
     });
 
-    const mapRow = (b: (typeof bookings)[number]) => ({
-      id: b.id,
-      bookingNumber: b.bookingNumber,
-      status: b.status,
-      scheduledDate: dayKey(b) || b.scheduledDate,
-      scheduledTimeSlot: b.scheduledTimeSlot,
-      serviceName: b.package?.name || b.service?.name || 'Service',
-      customerName: b.customer?.user?.name || '',
-      customerPhone: b.customer?.user?.phone || '',
-      customerEmail: b.customer?.user?.email || '',
-      totalAmount: b.totalAmount,
-      employeeName: b.employee?.user?.name || '',
-      pastJobGrace: isJobPastGrace(
-        {
-          scheduledDate: dayKey(b) || b.scheduledDate,
-          scheduledTimeSlot: b.scheduledTimeSlot,
-          scheduledStartAt: b.scheduledStartAt,
-          scheduledEndAt: b.scheduledEndAt,
-        },
-        new Date()
-      ),
-      scheduleDayExpired: isBookingScheduleDayExpired(dayKey(b) || b.scheduledDate),
-    });
+    const hubTerminalOrSettled = new Set([
+      'COMPLETED',
+      'CANCELLED',
+      'DECLINED',
+      'DISPUTED',
+    ]);
+    const hubOpenField = new Set([
+      'ON_THE_WAY',
+      'ARRIVED',
+      'IN_PROGRESS',
+      'AWAITING_CUSTOMER_CONFIRMATION',
+      'AWAITING_PAYMENT',
+    ]);
+    const mapRow = (b: (typeof bookings)[number]) => {
+      const st = String(b.status || '').toUpperCase();
+      const settled = hubTerminalOrSettled.has(st);
+      const day = dayKey(b) || b.scheduledDate;
+      const pastGrace =
+        !settled &&
+        hubOpenField.has(st) &&
+        isJobPastGrace(
+          {
+            scheduledDate: day,
+            scheduledTimeSlot: b.scheduledTimeSlot,
+            scheduledStartAt: b.scheduledStartAt,
+            scheduledEndAt: b.scheduledEndAt,
+          },
+          new Date()
+        );
+      return {
+        id: b.id,
+        bookingNumber: b.bookingNumber,
+        status: b.status,
+        scheduledDate: day,
+        scheduledTimeSlot: b.scheduledTimeSlot,
+        serviceName: b.package?.name || b.service?.name || 'Service',
+        customerName: b.customer?.user?.name || '',
+        customerPhone: b.customer?.user?.phone || '',
+        customerEmail: b.customer?.user?.email || '',
+        totalAmount: b.totalAmount,
+        employeeName: b.employee?.user?.name || '',
+        pastJobGrace: Boolean(pastGrace),
+        scheduleDayExpired: settled
+          ? false
+          : isBookingScheduleDayExpired(day),
+      };
+    };
 
     // Short private cache helps soft/SWR GETs; clients still FORCE_NETWORK on pull.
     res.setHeader('Cache-Control', 'private, max-age=15');
