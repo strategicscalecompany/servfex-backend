@@ -1,23 +1,75 @@
 import { prisma } from '../config/prisma';
+import { ymdInBookingTz } from '../config/scheduling';
 import { asDecimal, toMoney } from '../utils/money';
 
 export type ExpertShareScopeType = 'CATEGORY' | 'SUBCATEGORY' | 'PACKAGE';
+
+/** Reserved non-working days per calendar month (hidden from expert UI). */
+export const WORKING_LEAVES_PER_MONTH = 4;
+
+export function daysInCalendarMonth(year: number, month1to12: number): number {
+  return new Date(Date.UTC(year, month1to12, 0)).getUTCDate();
+}
+
+export function maxWorkingDaysForMonth(year: number, month1to12: number): number {
+  return Math.max(0, daysInCalendarMonth(year, month1to12) - WORKING_LEAVES_PER_MONTH);
+}
+
+export function maxWorkingDaysForYmd(ymd: string): number {
+  const year = Number(ymd.slice(0, 4));
+  const month = Number(ymd.slice(5, 7));
+  return maxWorkingDaysForMonth(year, month);
+}
+
+export function currentMonthMaxWorkingDays(now: Date = new Date()): number {
+  return maxWorkingDaysForYmd(ymdInBookingTz(now));
+}
 
 export type ResolvedExpertShare = {
   expertPercent: string | null;
   inheritedFrom: ExpertShareScopeType | null;
 };
 
-function normalizePercent(raw: unknown): string | null {
+export type ShareFieldSet = {
+  expertPercent: string | null;
+  requiredWorkingDays: number | null;
+  incentivePercent: string | null;
+};
+
+export type ResolvedIncentiveShare = ShareFieldSet & {
+  expertPercentFrom: ExpertShareScopeType | null;
+  requiredWorkingDaysFrom: ExpertShareScopeType | null;
+  incentivePercentFrom: ExpertShareScopeType | null;
+};
+
+function normalizePercent(raw: unknown, label = 'Expert percent'): string | null {
   if (raw === null || raw === undefined || raw === '') return null;
   const n = asDecimal(String(raw));
   if (n.lt(0) || n.gt(100)) {
-    throw Object.assign(new Error('Expert percent must be between 0 and 100'), {
+    throw Object.assign(new Error(`${label} must be between 0 and 100`), {
       code: 'BAD_REQUEST',
       status: 400,
     });
   }
   return n.toFixed(2);
+}
+
+function normalizeWorkingDays(raw: unknown, maxDays: number): number | null {
+  if (raw === null || raw === undefined || raw === '') return null;
+  const n = typeof raw === 'number' ? raw : Number(String(raw).trim());
+  if (!Number.isFinite(n) || !Number.isInteger(n)) {
+    throw Object.assign(new Error('Working days must be a whole number'), {
+      code: 'BAD_REQUEST',
+      status: 400,
+    });
+  }
+  if (n < 1 || n > maxDays) {
+    throw Object.assign(
+      new Error(`Working days must be between 1 and ${maxDays} this month`),
+      { code: 'BAD_REQUEST', status: 400 }
+    );
+  }
+  return n;
 }
 
 /**
@@ -27,53 +79,11 @@ export async function resolveExpertPercent(
   vendorId: string | null | undefined,
   packageId: string | null | undefined
 ): Promise<ResolvedExpertShare> {
-  if (!vendorId || !packageId) {
-    return { expertPercent: null, inheritedFrom: null };
-  }
-
-  const pkg = await prisma.servicePackage.findUnique({
-    where: { id: packageId },
-    select: {
-      id: true,
-      service: { select: { categoryId: true, subCategoryId: true } },
-    },
-  });
-  if (!pkg?.service) {
-    return { expertPercent: null, inheritedFrom: null };
-  }
-
-  const categoryId = pkg.service.categoryId;
-  const subCategoryId = pkg.service.subCategoryId;
-
-  const shares = await prisma.vendorExpertShare.findMany({
-    where: {
-      vendorId,
-      OR: [
-        { scopeType: 'PACKAGE', scopeId: packageId },
-        ...(subCategoryId ? [{ scopeType: 'SUBCATEGORY' as const, scopeId: subCategoryId }] : []),
-        { scopeType: 'CATEGORY', scopeId: categoryId },
-      ],
-    },
-    select: { scopeType: true, scopeId: true, expertPercent: true },
-  });
-
-  const byKey = new Map(shares.map((s) => [`${s.scopeType}:${s.scopeId}`, s.expertPercent]));
-
-  const pkgShare = byKey.get(`PACKAGE:${packageId}`);
-  if (pkgShare != null) {
-    return { expertPercent: toMoney(pkgShare), inheritedFrom: 'PACKAGE' };
-  }
-  if (subCategoryId) {
-    const subShare = byKey.get(`SUBCATEGORY:${subCategoryId}`);
-    if (subShare != null) {
-      return { expertPercent: toMoney(subShare), inheritedFrom: 'SUBCATEGORY' };
-    }
-  }
-  const catShare = byKey.get(`CATEGORY:${categoryId}`);
-  if (catShare != null) {
-    return { expertPercent: toMoney(catShare), inheritedFrom: 'CATEGORY' };
-  }
-  return { expertPercent: null, inheritedFrom: null };
+  const full = await resolveIncentiveShareFields(vendorId, { packageId });
+  return {
+    expertPercent: full.expertPercent,
+    inheritedFrom: full.expertPercentFrom,
+  };
 }
 
 export function computeExpertPayoutFromPercent(
@@ -174,52 +184,179 @@ export async function ensureExpertPayoutPersisted<T extends {
   };
 }
 
-type ShareMap = Map<string, string>;
+type StoredShare = ShareFieldSet;
+
+type ShareMap = Map<string, StoredShare>;
 
 function shareKey(scopeType: string, scopeId: string) {
   return `${scopeType}:${scopeId}`;
 }
 
-function effectiveForPackage(
+function emptyShare(): StoredShare {
+  return { expertPercent: null, requiredWorkingDays: null, incentivePercent: null };
+}
+
+function pickFieldCascade<K extends keyof ShareFieldSet>(
+  levels: Array<{ scope: ExpertShareScopeType; fields: StoredShare | undefined }>,
+  key: K
+): { value: ShareFieldSet[K]; from: ExpertShareScopeType | null } {
+  for (const level of levels) {
+    const v = level.fields?.[key];
+    if (v != null && v !== ('' as unknown)) {
+      return { value: v as ShareFieldSet[K], from: level.scope };
+    }
+  }
+  return { value: null as ShareFieldSet[K], from: null };
+}
+
+function resolveFromLevels(
+  levels: Array<{ scope: ExpertShareScopeType; fields: StoredShare | undefined }>
+): ResolvedIncentiveShare {
+  const pct = pickFieldCascade(levels, 'expertPercent');
+  const days = pickFieldCascade(levels, 'requiredWorkingDays');
+  const inc = pickFieldCascade(levels, 'incentivePercent');
+  return {
+    expertPercent: pct.value,
+    requiredWorkingDays: days.value,
+    incentivePercent: inc.value,
+    expertPercentFrom: pct.from,
+    requiredWorkingDaysFrom: days.from,
+    incentivePercentFrom: inc.from,
+  };
+}
+
+function levelsForPackage(
   shareMap: ShareMap,
   packageId: string,
   subCategoryId: string | null,
   categoryId: string
-): ResolvedExpertShare {
-  const pkg = shareMap.get(shareKey('PACKAGE', packageId));
-  if (pkg != null) return { expertPercent: pkg, inheritedFrom: 'PACKAGE' };
-  if (subCategoryId) {
-    const sub = shareMap.get(shareKey('SUBCATEGORY', subCategoryId));
-    if (sub != null) return { expertPercent: sub, inheritedFrom: 'SUBCATEGORY' };
+) {
+  return [
+    { scope: 'PACKAGE' as const, fields: shareMap.get(shareKey('PACKAGE', packageId)) },
+    ...(subCategoryId
+      ? [
+          {
+            scope: 'SUBCATEGORY' as const,
+            fields: shareMap.get(shareKey('SUBCATEGORY', subCategoryId)),
+          },
+        ]
+      : []),
+    { scope: 'CATEGORY' as const, fields: shareMap.get(shareKey('CATEGORY', categoryId)) },
+  ];
+}
+
+function levelsForSubcategory(shareMap: ShareMap, subCategoryId: string, categoryId: string) {
+  return [
+    { scope: 'SUBCATEGORY' as const, fields: shareMap.get(shareKey('SUBCATEGORY', subCategoryId)) },
+    { scope: 'CATEGORY' as const, fields: shareMap.get(shareKey('CATEGORY', categoryId)) },
+  ];
+}
+
+function levelsForCategory(shareMap: ShareMap, categoryId: string) {
+  return [{ scope: 'CATEGORY' as const, fields: shareMap.get(shareKey('CATEGORY', categoryId)) }];
+}
+
+async function loadShareMap(vendorId: string): Promise<ShareMap> {
+  const shares = await prisma.vendorExpertShare.findMany({
+    where: { vendorId },
+    select: {
+      scopeType: true,
+      scopeId: true,
+      expertPercent: true,
+      requiredWorkingDays: true,
+      incentivePercent: true,
+    },
+  });
+  const map: ShareMap = new Map();
+  for (const s of shares) {
+    map.set(shareKey(s.scopeType, s.scopeId), {
+      expertPercent: s.expertPercent != null ? toMoney(s.expertPercent) : null,
+      requiredWorkingDays: s.requiredWorkingDays ?? null,
+      incentivePercent: s.incentivePercent != null ? toMoney(s.incentivePercent) : null,
+    });
   }
-  const cat = shareMap.get(shareKey('CATEGORY', categoryId));
-  if (cat != null) return { expertPercent: cat, inheritedFrom: 'CATEGORY' };
-  return { expertPercent: null, inheritedFrom: null };
-}
-
-function effectiveForSubcategory(
-  shareMap: ShareMap,
-  subCategoryId: string,
-  categoryId: string
-): ResolvedExpertShare {
-  const sub = shareMap.get(shareKey('SUBCATEGORY', subCategoryId));
-  if (sub != null) return { expertPercent: sub, inheritedFrom: 'SUBCATEGORY' };
-  const cat = shareMap.get(shareKey('CATEGORY', categoryId));
-  if (cat != null) return { expertPercent: cat, inheritedFrom: 'CATEGORY' };
-  return { expertPercent: null, inheritedFrom: null };
-}
-
-function effectiveForCategory(shareMap: ShareMap, categoryId: string): ResolvedExpertShare {
-  const cat = shareMap.get(shareKey('CATEGORY', categoryId));
-  if (cat != null) return { expertPercent: cat, inheritedFrom: 'CATEGORY' };
-  return { expertPercent: null, inheritedFrom: null };
+  return map;
 }
 
 /**
- * Hub-assigned catalog tree with explicit + effective expert shares.
+ * Resolve payout %, working days, and incentive % with independent PACKAGE > SUB > CAT cascade.
+ */
+export async function resolveIncentiveShareFields(
+  vendorId: string | null | undefined,
+  ids: {
+    packageId?: string | null;
+    subCategoryId?: string | null;
+    categoryId?: string | null;
+  }
+): Promise<ResolvedIncentiveShare> {
+  const empty: ResolvedIncentiveShare = {
+    expertPercent: null,
+    requiredWorkingDays: null,
+    incentivePercent: null,
+    expertPercentFrom: null,
+    requiredWorkingDaysFrom: null,
+    incentivePercentFrom: null,
+  };
+  if (!vendorId) return empty;
+
+  let categoryId = ids.categoryId ?? null;
+  let subCategoryId = ids.subCategoryId ?? null;
+  const packageId = ids.packageId ?? null;
+
+  if (packageId && (!categoryId || subCategoryId === undefined)) {
+    const pkg = await prisma.servicePackage.findUnique({
+      where: { id: packageId },
+      select: {
+        id: true,
+        service: { select: { categoryId: true, subCategoryId: true } },
+      },
+    });
+    if (!pkg?.service) return empty;
+    categoryId = pkg.service.categoryId;
+    subCategoryId = pkg.service.subCategoryId;
+  }
+
+  if (!categoryId && !subCategoryId && !packageId) return empty;
+
+  const shareMap = await loadShareMap(vendorId);
+
+  if (packageId && categoryId) {
+    return resolveFromLevels(levelsForPackage(shareMap, packageId, subCategoryId, categoryId));
+  }
+  if (subCategoryId && categoryId) {
+    return resolveFromLevels(levelsForSubcategory(shareMap, subCategoryId, categoryId));
+  }
+  if (categoryId) {
+    return resolveFromLevels(levelsForCategory(shareMap, categoryId));
+  }
+  return empty;
+}
+
+function nodeShareFields(
+  shareMap: ShareMap,
+  scopeType: ExpertShareScopeType,
+  scopeId: string,
+  resolved: ResolvedIncentiveShare
+) {
+  const explicit = shareMap.get(shareKey(scopeType, scopeId)) ?? emptyShare();
+  return {
+    expertPercent: explicit.expertPercent,
+    effectivePercent: resolved.expertPercent,
+    inheritedFrom: resolved.expertPercentFrom,
+    requiredWorkingDays: explicit.requiredWorkingDays,
+    effectiveRequiredWorkingDays: resolved.requiredWorkingDays,
+    requiredWorkingDaysFrom: resolved.requiredWorkingDaysFrom,
+    incentivePercent: explicit.incentivePercent,
+    effectiveIncentivePercent: resolved.incentivePercent,
+    incentivePercentFrom: resolved.incentivePercentFrom,
+  };
+}
+
+/**
+ * Hub-assigned catalog tree with explicit + effective expert shares / incentive fields.
  */
 export async function getExpertShareTree(vendorId: string) {
-  const [hubConfigs, vendorServices, shares] = await Promise.all([
+  const [hubConfigs, vendorServices, shareMap] = await Promise.all([
     prisma.hubPackageConfig.findMany({
       where: { vendorId, isActive: true, package: { isActive: true } },
       select: {
@@ -278,15 +415,8 @@ export async function getExpertShareTree(vendorId: string) {
         },
       },
     }),
-    prisma.vendorExpertShare.findMany({
-      where: { vendorId },
-      select: { scopeType: true, scopeId: true, expertPercent: true },
-    }),
+    loadShareMap(vendorId),
   ]);
-
-  const shareMap: ShareMap = new Map(
-    shares.map((s) => [shareKey(s.scopeType, s.scopeId), toMoney(s.expertPercent)])
-  );
 
   type PkgNode = {
     scopeType: 'PACKAGE';
@@ -296,6 +426,12 @@ export async function getExpertShareTree(vendorId: string) {
     expertPercent: string | null;
     effectivePercent: string | null;
     inheritedFrom: ExpertShareScopeType | null;
+    requiredWorkingDays: number | null;
+    effectiveRequiredWorkingDays: number | null;
+    requiredWorkingDaysFrom: ExpertShareScopeType | null;
+    incentivePercent: string | null;
+    effectiveIncentivePercent: string | null;
+    incentivePercentFrom: ExpertShareScopeType | null;
   };
   type SubNode = {
     scopeType: 'SUBCATEGORY';
@@ -304,6 +440,12 @@ export async function getExpertShareTree(vendorId: string) {
     expertPercent: string | null;
     effectivePercent: string | null;
     inheritedFrom: ExpertShareScopeType | null;
+    requiredWorkingDays: number | null;
+    effectiveRequiredWorkingDays: number | null;
+    requiredWorkingDaysFrom: ExpertShareScopeType | null;
+    incentivePercent: string | null;
+    effectiveIncentivePercent: string | null;
+    incentivePercentFrom: ExpertShareScopeType | null;
     packages: PkgNode[];
   };
   type CatNode = {
@@ -313,6 +455,12 @@ export async function getExpertShareTree(vendorId: string) {
     expertPercent: string | null;
     effectivePercent: string | null;
     inheritedFrom: ExpertShareScopeType | null;
+    requiredWorkingDays: number | null;
+    effectiveRequiredWorkingDays: number | null;
+    requiredWorkingDaysFrom: ExpertShareScopeType | null;
+    incentivePercent: string | null;
+    effectiveIncentivePercent: string | null;
+    incentivePercentFrom: ExpertShareScopeType | null;
     subcategories: SubNode[];
   };
 
@@ -320,14 +468,12 @@ export async function getExpertShareTree(vendorId: string) {
   const ensureCategory = (id: string, name: string) => {
     let cat = categories.get(id);
     if (!cat) {
-      const eff = effectiveForCategory(shareMap, id);
+      const eff = resolveFromLevels(levelsForCategory(shareMap, id));
       cat = {
         scopeType: 'CATEGORY',
         scopeId: id,
         name,
-        expertPercent: shareMap.get(shareKey('CATEGORY', id)) ?? null,
-        effectivePercent: eff.expertPercent,
-        inheritedFrom: eff.inheritedFrom,
+        ...nodeShareFields(shareMap, 'CATEGORY', id, eff),
         subcategories: [],
       };
       categories.set(id, cat);
@@ -337,14 +483,12 @@ export async function getExpertShareTree(vendorId: string) {
   const ensureSub = (cat: CatNode, subId: string, subName: string) => {
     let sub = cat.subcategories.find((s) => s.scopeId === subId);
     if (!sub) {
-      const eff = effectiveForSubcategory(shareMap, subId, cat.scopeId);
+      const eff = resolveFromLevels(levelsForSubcategory(shareMap, subId, cat.scopeId));
       sub = {
         scopeType: 'SUBCATEGORY',
         scopeId: subId,
         name: subName,
-        expertPercent: shareMap.get(shareKey('SUBCATEGORY', subId)) ?? null,
-        effectivePercent: eff.expertPercent,
-        inheritedFrom: eff.inheritedFrom,
+        ...nodeShareFields(shareMap, 'SUBCATEGORY', subId, eff),
         packages: [],
       };
       cat.subcategories.push(sub);
@@ -361,15 +505,13 @@ export async function getExpertShareTree(vendorId: string) {
     const targetSubName = subName || 'General';
     const sub = ensureSub(cat, targetSubId, targetSubName);
     if (sub.packages.some((p) => p.scopeId === pkg.id)) return;
-    const eff = effectiveForPackage(shareMap, pkg.id, subId, cat.scopeId);
+    const eff = resolveFromLevels(levelsForPackage(shareMap, pkg.id, subId, cat.scopeId));
     sub.packages.push({
       scopeType: 'PACKAGE',
       scopeId: pkg.id,
       name: pkg.name,
       unitPrice: pkg.unitPrice,
-      expertPercent: shareMap.get(shareKey('PACKAGE', pkg.id)) ?? null,
-      effectivePercent: eff.expertPercent,
-      inheritedFrom: eff.inheritedFrom,
+      ...nodeShareFields(shareMap, 'PACKAGE', pkg.id, eff),
     });
   };
 
@@ -377,8 +519,6 @@ export async function getExpertShareTree(vendorId: string) {
     discountedPrice?: string | null;
     originalPrice?: string | null;
     price?: string | null;
-    name?: string | null;
-    title?: string | null;
   }) => toMoney(p.discountedPrice || p.originalPrice || p.price || 0);
 
   const packageName = (p: {
@@ -387,10 +527,11 @@ export async function getExpertShareTree(vendorId: string) {
     parentPackage?: { name?: string | null; title?: string | null } | null;
   }) => {
     const base = (p.name || p.title || 'Package').trim();
-    return p.parentPackage ? `${(p.parentPackage.name || p.parentPackage.title || 'Package').trim()} · ${base}` : base;
+    return p.parentPackage
+      ? `${(p.parentPackage.name || p.parentPackage.title || 'Package').trim()} · ${base}`
+      : base;
   };
 
-  // Packages that hold sub-packages are non-bookable groups: shares are set on the sub-packages.
   const groupPackageIds = new Set<string>();
   for (const row of hubConfigs) {
     if (row.package?.parentPackageId) groupPackageIds.add(row.package.parentPackageId);
@@ -440,7 +581,10 @@ export async function getExpertShareTree(vendorId: string) {
     }))
     .sort((a, b) => a.name.localeCompare(b.name));
 
-  return { categories: tree };
+  return {
+    categories: tree,
+    maxWorkingDays: currentMonthMaxWorkingDays(),
+  };
 }
 
 export async function upsertExpertShare(params: {
@@ -448,6 +592,8 @@ export async function upsertExpertShare(params: {
   scopeType: ExpertShareScopeType;
   scopeId: string;
   expertPercent: unknown;
+  requiredWorkingDays?: unknown;
+  incentivePercent?: unknown;
 }) {
   const { vendorId, scopeType, scopeId } = params;
   if (!scopeId?.trim()) {
@@ -457,12 +603,25 @@ export async function upsertExpertShare(params: {
     throw Object.assign(new Error('Invalid scopeType'), { code: 'BAD_REQUEST', status: 400 });
   }
 
-  const percent = normalizePercent(params.expertPercent);
-  if (percent == null) {
+  const maxDays = currentMonthMaxWorkingDays();
+  const percent = normalizePercent(params.expertPercent, 'Expert percent');
+  const incentivePercent = normalizePercent(params.incentivePercent, 'Incentive percent');
+  const requiredWorkingDays = normalizeWorkingDays(params.requiredWorkingDays, maxDays);
+
+  const allCleared = percent == null && incentivePercent == null && requiredWorkingDays == null;
+  if (allCleared) {
     await prisma.vendorExpertShare.deleteMany({
       where: { vendorId, scopeType, scopeId },
     });
-    return { cleared: true, scopeType, scopeId, expertPercent: null };
+    return {
+      cleared: true,
+      scopeType,
+      scopeId,
+      expertPercent: null,
+      requiredWorkingDays: null,
+      incentivePercent: null,
+      maxWorkingDays: maxDays,
+    };
   }
 
   const row = await prisma.vendorExpertShare.upsert({
@@ -474,8 +633,14 @@ export async function upsertExpertShare(params: {
       scopeType,
       scopeId,
       expertPercent: percent,
+      requiredWorkingDays,
+      incentivePercent,
     },
-    update: { expertPercent: percent },
+    update: {
+      expertPercent: percent,
+      requiredWorkingDays,
+      incentivePercent,
+    },
   });
 
   return {
@@ -483,5 +648,8 @@ export async function upsertExpertShare(params: {
     scopeType: row.scopeType,
     scopeId: row.scopeId,
     expertPercent: row.expertPercent,
+    requiredWorkingDays: row.requiredWorkingDays,
+    incentivePercent: row.incentivePercent,
+    maxWorkingDays: maxDays,
   };
 }

@@ -353,14 +353,19 @@ model VendorProfile {
 
 /// Partner-set expert share of order price for a category / subcategory / package.
 model VendorExpertShare {
-  id            String           @id @default(uuid()) @map("_id")
-  vendorId      String
-  vendor        VendorProfile    @relation(fields: [vendorId], references: [id], onDelete: Cascade)
-  scopeType     ExpertShareScope
-  scopeId       String
-  expertPercent String           // "0.00"–"100.00" canonical 2-decimal percent
-  createdAt     DateTime         @default(now())
-  updatedAt     DateTime         @updatedAt
+  id                   String           @id @default(uuid()) @map("_id")
+  vendorId             String
+  vendor               VendorProfile    @relation(fields: [vendorId], references: [id], onDelete: Cascade)
+  scopeType            ExpertShareScope
+  scopeId              String
+  /// "0.00"–"100.00" canonical 2-decimal percent; null when only incentive/days are set.
+  expertPercent        String?
+  /// Monthly present-day target (1 … calendarDays−4). Null inherits from ancestor.
+  requiredWorkingDays  Int?
+  /// Incentive % of full order totalAmount when month days+hours are met.
+  incentivePercent     String?
+  createdAt            DateTime         @default(now())
+  updatedAt            DateTime         @updatedAt
 
   @@unique([vendorId, scopeType, scopeId])
   @@index([vendorId])
@@ -731,7 +736,9 @@ model Booking {
   discountAmount     String               @default("0.00")
   extraCharges       String               @default("0.00")
   totalAmount        String
-  expertPayout       String? 
+  expertPayout       String?
+  /// Incentive rupees (canonical 2-decimal) when month attendance qualifies; else null/0.
+  expertIncentive    String?
   paymentStatus      PaymentStatus        @default(PENDING)
   paymentMethod      PaymentMethod        @default(ONLINE)
   bookingSource      BookingSource        @default(CUSTOMER_APP)

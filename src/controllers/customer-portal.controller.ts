@@ -1835,6 +1835,14 @@ export const confirmBookingCompletion = async (req: Request, res: Response): Pro
     });
 
     await setLocationSharing(id, false);
+    if (nextStatus === 'COMPLETED') {
+      try {
+        const { ensureExpertIncentivePersisted } = await import('../services/expert-incentive.service');
+        await ensureExpertIncentivePersisted(updated, { forceSync: true });
+      } catch {
+        // Non-blocking: month attendance refresh will backfill incentives.
+      }
+    }
     void emitBookingRefresh(id, { reason: nextStatus === 'COMPLETED' ? 'SERVICE_COMPLETED' : 'AWAITING_PAYMENT' });
     sendSuccess(res, { booking: updated, status: nextStatus }, 200);
   } catch (err: any) {

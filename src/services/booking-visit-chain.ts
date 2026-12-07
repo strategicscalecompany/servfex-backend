@@ -26,6 +26,7 @@ export type VisitChainBooking = {
   packageId: string | null;
   vendorId: string | null;
   expertPayout: string | null;
+  expertIncentive: string | null;
   qrChallengeToken: string | null;
   qrChallengeExpiresAt: Date | null;
   qrVerifiedAt: Date | null;
@@ -58,6 +59,7 @@ const CHAIN_SELECT = {
   packageId: true,
   vendorId: true,
   expertPayout: true,
+  expertIncentive: true,
   qrChallengeToken: true,
   qrChallengeExpiresAt: true,
   qrVerifiedAt: true,

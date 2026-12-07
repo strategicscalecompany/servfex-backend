@@ -527,6 +527,54 @@ export async function getMyMonthAttendance(userId: string, monthYmd?: string) {
   const totalShiftHours = monthDays * SHIFT_HOURS_PER_DAY;
   const loginHours = Math.round((loginMinutes / 60) * 10) / 10;
 
+  const {
+    getMonthIncentiveProgress,
+    ensureExpertIncentivePersisted,
+  } = await import('./expert-incentive.service');
+  const incentive = await getMonthIncentiveProgress({
+    employeeId: profile.id,
+    vendorId: profile.vendorId,
+    monthYmd: monthStartYmd,
+  });
+
+  // When the expert qualifies, backfill incentive on this month's completed jobs.
+  if (incentive.qualified && incentive.incentivePercent != null) {
+    const monthStart = atLocalTime(monthStartYmd, 0, 0);
+    const monthEndExclusive = atLocalTime(
+      ymdInBookingTz(new Date(atLocalTime(monthEndYmd, 0, 0).getTime() + 24 * 60 * 60 * 1000)),
+      0,
+      0
+    );
+    const completed = await prisma.booking.findMany({
+      where: {
+        employeeId: profile.id,
+        vendorId: profile.vendorId,
+        status: 'COMPLETED',
+        OR: [
+          { scheduledDate: { gte: monthStartYmd, lte: monthEndYmd } },
+          { updatedAt: { gte: monthStart, lt: monthEndExclusive } },
+        ],
+      },
+      select: {
+        id: true,
+        vendorId: true,
+        packageId: true,
+        employeeId: true,
+        totalAmount: true,
+        expertIncentive: true,
+        status: true,
+        scheduledDate: true,
+        scheduledStartAt: true,
+        customerConfirmedAt: true,
+        updatedAt: true,
+      },
+      take: 200,
+    });
+    await Promise.all(
+      completed.map((row) => ensureExpertIncentivePersisted(row, { forceSync: true }))
+    );
+  }
+
   return {
     monthYmd: monthStartYmd,
     monthLabel: `${anchor.slice(0, 7)}`,
@@ -539,8 +587,16 @@ export async function getMyMonthAttendance(userId: string, monthYmd?: string) {
     totalShiftHours,
     presentLabel: `${presentDays} / ${monthDays}`,
     loginHoursLabel: `${loginHours} / ${totalShiftHours}`,
-    shiftHoursPerDay: SHIFT_HOURS_PER_DAY,
+    shiftHoursPerDay: incentive.shiftHoursPerDay || SHIFT_HOURS_PER_DAY,
     checkInStartHour: 9,
+    maxWorkingDays: incentive.maxWorkingDays,
+    requiredWorkingDays: incentive.requiredWorkingDays,
+    requiredHours: incentive.requiredHours,
+    incentivePercent: incentive.incentivePercent,
+    incentiveLoginHours: incentive.loginHours,
+    incentivePresentDays: incentive.presentDays,
+    incentiveQualified: incentive.qualified,
+    scheduleSource: incentive.scheduleSource,
   };
 }
 

@@ -365,6 +365,14 @@ export const upsertExpertShareSchema = z.object({
     .union([z.string(), z.number(), z.null()])
     .optional()
     .nullable(),
+  requiredWorkingDays: z
+    .union([z.string(), z.number(), z.null()])
+    .optional()
+    .nullable(),
+  incentivePercent: z
+    .union([z.string(), z.number(), z.null()])
+    .optional()
+    .nullable(),
 });
 
 const expertKindSchema = z
@@ -2790,9 +2798,13 @@ export const getVendorOrderById = async (req: Request, res: Response): Promise<v
     }
 
     const { ensureExpertPayoutPersisted } = await import('../services/vendor-expert-share.service');
+    const { ensureExpertIncentivePersisted } = await import('../services/expert-incentive.service');
     // BOM/Partner detail must follow Account expert-share % (not a stale full-fare payout).
     const forcePayoutSync = Boolean(isManager || isVendor);
     let orderWithPayout = await ensureExpertPayoutPersisted(order, {
+      forceSync: forcePayoutSync,
+    });
+    orderWithPayout = await ensureExpertIncentivePersisted(orderWithPayout, {
       forceSync: forcePayoutSync,
     });
 
@@ -2808,11 +2820,16 @@ export const getVendorOrderById = async (req: Request, res: Response): Promise<v
     if (forcePayoutSync && chain.length >= 2) {
       chain = await Promise.all(
         chain.map(async (sibling) => {
-          const synced = await ensureExpertPayoutPersisted(sibling, { forceSync: true });
+          let synced = await ensureExpertPayoutPersisted(sibling, { forceSync: true });
+          synced = await ensureExpertIncentivePersisted(synced, { forceSync: true });
           return {
             ...sibling,
             expertPayout:
               synced.expertPayout != null ? String(synced.expertPayout) : sibling.expertPayout,
+            expertIncentive:
+              synced.expertIncentive != null
+                ? String(synced.expertIncentive)
+                : sibling.expertIncentive ?? null,
           };
         })
       );
@@ -2821,6 +2838,8 @@ export const getVendorOrderById = async (req: Request, res: Response): Promise<v
         orderWithPayout = {
           ...orderWithPayout,
           expertPayout: primarySynced.expertPayout ?? orderWithPayout.expertPayout,
+          expertIncentive:
+            primarySynced.expertIncentive ?? (orderWithPayout as any).expertIncentive ?? null,
         };
       }
     }
@@ -2828,6 +2847,10 @@ export const getVendorOrderById = async (req: Request, res: Response): Promise<v
     const visitChainExpertPayout =
       chain.length >= 2
         ? toMoney(sumMoney(chain.map((c) => c.expertPayout ?? 0)))
+        : null;
+    const visitChainExpertIncentive =
+      chain.length >= 2
+        ? toMoney(sumMoney(chain.map((c) => (c as any).expertIncentive ?? 0)))
         : null;
 
     const sanitizedOrder = sanitizeOrderForViewer(orderWithPayout, viewer);
@@ -2872,9 +2895,11 @@ export const getVendorOrderById = async (req: Request, res: Response): Promise<v
       ...visitChainDto(chain),
       visitChainTotalAmount: chain.length >= 2 ? sumChainAmount(chain) : sanitizedOrder.totalAmount,
       visitChainExpertPayout,
+      visitChainExpertIncentive,
       ...managerPins,
       expertSharePercent: orderWithPayout.expertSharePercent ?? null,
       expertShareInheritedFrom: orderWithPayout.expertShareInheritedFrom ?? null,
+      incentiveQualified: (orderWithPayout as any).incentiveQualified ?? null,
     });
 
     sendSuccess(res, { order: orderWithPackages }, 200);
@@ -7229,17 +7254,22 @@ export const upsertVendorExpertShare = async (req: Request, res: Response): Prom
       sendError(res, 'FORBIDDEN', 'Only the hub partner can manage expert payout shares', 403);
       return;
     }
-    const { scopeType, scopeId, expertPercent } = req.body as {
-      scopeType: 'CATEGORY' | 'SUBCATEGORY' | 'PACKAGE';
-      scopeId: string;
-      expertPercent?: string | number | null;
-    };
+    const { scopeType, scopeId, expertPercent, requiredWorkingDays, incentivePercent } =
+      req.body as {
+        scopeType: 'CATEGORY' | 'SUBCATEGORY' | 'PACKAGE';
+        scopeId: string;
+        expertPercent?: string | number | null;
+        requiredWorkingDays?: string | number | null;
+        incentivePercent?: string | number | null;
+      };
     const { upsertExpertShare } = await import('../services/vendor-expert-share.service');
     const result = await upsertExpertShare({
       vendorId: actor.vendorId,
       scopeType,
       scopeId,
       expertPercent,
+      requiredWorkingDays,
+      incentivePercent,
     });
     const { getExpertShareTree } = await import('../services/vendor-expert-share.service');
     const tree = await getExpertShareTree(actor.vendorId);
