@@ -211,8 +211,9 @@ export async function getMonthIncentiveProgress(params: {
     });
   }
 
+  // Default target = max working days for the month (calendarDays − 4) when partner has not set one.
   const requiredWorkingDays = effectiveRequiredWorkingDays(
-    share?.requiredWorkingDays ?? null,
+    share?.requiredWorkingDays ?? maxWorkingDays,
     monthStartYmd
   );
   const requiredHours =

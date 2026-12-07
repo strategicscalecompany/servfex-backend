@@ -527,6 +527,29 @@ export async function getMyMonthAttendance(userId: string, monthYmd?: string) {
   const totalShiftHours = monthDays * SHIFT_HOURS_PER_DAY;
   const loginHours = Math.round((loginMinutes / 60) * 10) / 10;
 
+  const dayCells: Array<{
+    day: number;
+    dateYmd: string;
+    status: 'PRESENT' | 'ABSENT' | 'LEAVE' | 'FUTURE';
+  }> = [];
+  for (const d of daysInclusive(monthStartYmd, monthEndYmd)) {
+    const dayNum = Number(d.slice(8, 10));
+    if (d > today) {
+      dayCells.push({ day: dayNum, dateYmd: d, status: 'FUTURE' });
+      continue;
+    }
+    if (leaveDays.has(d) || byYmd.get(d)?.status === AttendanceDayStatus.LEAVE) {
+      dayCells.push({ day: dayNum, dateYmd: d, status: 'LEAVE' });
+      continue;
+    }
+    const row = byYmd.get(d);
+    if (row?.checkInAt || row?.status === AttendanceDayStatus.PRESENT) {
+      dayCells.push({ day: dayNum, dateYmd: d, status: 'PRESENT' });
+    } else {
+      dayCells.push({ day: dayNum, dateYmd: d, status: 'ABSENT' });
+    }
+  }
+
   const {
     getMonthIncentiveProgress,
     ensureExpertIncentivePersisted,
@@ -597,6 +620,7 @@ export async function getMyMonthAttendance(userId: string, monthYmd?: string) {
     incentivePresentDays: incentive.presentDays,
     incentiveQualified: incentive.qualified,
     scheduleSource: incentive.scheduleSource,
+    dayCells,
   };
 }
 
