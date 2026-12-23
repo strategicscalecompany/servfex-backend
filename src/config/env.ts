@@ -54,7 +54,7 @@ const envSchema = z.object({
   START_OTP_EXPIRY_MINUTES: z.string().default('180').transform((val) => parseInt(val, 10)),
   START_OTP_LOCKOUT_MINUTES: z.string().default('1').transform((val) => parseInt(val, 10)),
   MISSED_CALL_ESCALATION_THRESHOLD: z.string().default('4').transform((val) => parseInt(val, 10)),
-  LOCATION_PING_MIN_INTERVAL_MS: z.string().default('8000').transform((val) => parseInt(val, 10)),
+  LOCATION_PING_MIN_INTERVAL_MS: z.string().default('4000').transform((val) => parseInt(val, 10)),
 
   // Temporary Expert testing workflow. Set to "false" to restore the original auto-dispatch
   // and unrestricted Expert portal behaviour without deleting any code.
