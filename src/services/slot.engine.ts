@@ -151,14 +151,19 @@ function hubCatalogMatchOr(params: {
   subCategoryId?: string | null;
   packageId?: string | null;
 }): Array<Record<string, unknown>> {
-  // Match by category (and optionally sub / package) so BOM PHONE_HUB jobs and customer
-  // app bookings in the same catalog share one capacity + Booked list — for every service.
-  const catalogOr: Array<Record<string, unknown>> = [
-    { service: { categoryId: params.categoryId } },
-  ];
-  if (params.subCategoryId) {
-    catalogOr.push({ service: { subCategoryId: params.subCategoryId } });
-  }
+  // BOM PHONE_HUB jobs and customer app bookings in the same subcategory share one
+  // capacity + Booked list. Sibling subcategories have their own pros and must not
+  // block each other, so match the subcategory (or category-without-sub) only.
+  const catalogOr: Array<Record<string, unknown>> = params.subCategoryId
+    ? [{ service: { subCategoryId: params.subCategoryId } }]
+    : [
+        {
+          service: {
+            categoryId: params.categoryId,
+            OR: [{ subCategoryId: null }, { subCategoryId: { isSet: false } }],
+          },
+        },
+      ];
   if (params.packageId) {
     catalogOr.push({ packageId: params.packageId });
   }
@@ -178,10 +183,14 @@ async function loadHubCatalogBookings(params: {
 }): Promise<
   Array<{
     id: string;
+    status: BookingStatus;
     scheduledDate: string;
     scheduledTimeSlot: string | null;
     scheduledStartAt: Date | null;
     scheduledEndAt: Date | null;
+    employeeId: string | null;
+    helperEmployeeId: string | null;
+    crewMembers: Array<{ employeeId: string }>;
   }>
 > {
   return prisma.booking.findMany({
@@ -204,12 +213,47 @@ async function loadHubCatalogBookings(params: {
     },
     select: {
       id: true,
+      status: true,
       scheduledDate: true,
       scheduledTimeSlot: true,
       scheduledStartAt: true,
       scheduledEndAt: true,
+      employeeId: true,
+      helperEmployeeId: true,
+      crewMembers: { where: { status: 'ASSIGNED' }, select: { employeeId: true } },
     },
   });
+}
+
+type HubCatalogWindow = {
+  start: Date;
+  end: Date;
+  status: BookingStatus;
+  crewIds: string[];
+};
+
+/**
+ * Overlapping catalog jobs that still need a seat from this eligible pool.
+ * Jobs already on an eligible pro's busy calendar are counted in freePros;
+ * jobs crewed only by pros outside the pool do not consume this pool.
+ */
+function countPoolSeatsTaken(
+  windows: HubCatalogWindow[],
+  eligibleSet: Set<string>,
+  startAt: Date,
+  endAt: Date
+): number {
+  let taken = 0;
+  for (const w of windows) {
+    if (!(startAt.getTime() < w.end.getTime() && endAt.getTime() > w.start.getTime())) continue;
+    if (w.crewIds.length === 0) {
+      taken++;
+      continue;
+    }
+    if (!w.crewIds.some((id) => eligibleSet.has(id))) continue;
+    if (!BUSY_STATUSES.includes(w.status)) taken++;
+  }
+  return taken;
 }
 
 async function loadHubCatalogWindows(params: {
@@ -221,16 +265,27 @@ async function loadHubCatalogWindows(params: {
   dayEnd: Date;
   dateYmd: string;
   excludeBookingId?: string | null;
-}): Promise<Array<{ start: Date; end: Date }>> {
+}): Promise<HubCatalogWindow[]> {
   const rows = await loadHubCatalogBookings(params);
   return rows
     .filter((b) => b.scheduledStartAt && b.scheduledEndAt)
-    .map((b) => ({ start: b.scheduledStartAt as Date, end: b.scheduledEndAt as Date }));
+    .map((b) => ({
+      start: b.scheduledStartAt as Date,
+      end: b.scheduledEndAt as Date,
+      status: b.status,
+      crewIds: [
+        ...new Set(
+          [b.employeeId, b.helperEmployeeId, ...b.crewMembers.map((c) => c.employeeId)].filter(
+            (id): id is string => !!id
+          )
+        ),
+      ],
+    }));
 }
 
 /**
  * Free parallel seats for a window — shared by customer Book and BOM desk.
- * min(eligible pros free on calendar, hub headcount − overlapping catalog jobs).
+ * Eligible pros free on calendar − overlapping catalog jobs that still need a pool seat.
  */
 export async function countFreeEligiblePros(params: {
   vendorId: string;
@@ -290,11 +345,13 @@ export async function countFreeEligiblePros(params: {
     }
   }
 
-  const seatsTaken = catalogWindows.filter(
-    (w) =>
-      params.startAt.getTime() < w.end.getTime() && params.endAt.getTime() > w.start.getTime()
-  ).length;
-  let free = Math.min(freePros, Math.max(0, eligibleIds.length - seatsTaken));
+  const seatsTaken = countPoolSeatsTaken(
+    catalogWindows,
+    new Set(eligibleIds),
+    params.startAt,
+    params.endAt
+  );
+  let free = Math.max(0, freePros - seatsTaken);
 
   // Customer browse/confirm no longer reserves via pre-holds. Hold subtraction is opt-in only.
   if (params.excludeHoldCapacity === false) {
@@ -418,8 +475,8 @@ export async function generateAvailableSlots(params: {
         })
   );
 
-  // Capacity = eligible pros free on calendar, capped by hub catalog jobs in that window
-  // (BOM desk + customer share the same pool via loadHubCatalogWindows).
+  // Capacity = eligible pros free on calendar, minus same-subcategory jobs in that window
+  // not yet on an eligible pro's calendar (BOM desk + customer share this pool).
   const [busy, completedEarly, catalogWindows] = await Promise.all([
     loadBusyIntervals(eligibleIds, dayStart, busyHorizon, params.excludeBookingId),
     isToday
@@ -452,6 +509,7 @@ export async function generateAvailableSlots(params: {
     }),
   ]);
 
+  const eligibleSet = new Set(eligibleIds);
   const countFreeForWindow = (startAt: Date, endAt: Date): number => {
     let freePros = 0;
     for (const id of eligibleIds) {
@@ -465,10 +523,8 @@ export async function generateAvailableSlots(params: {
         freePros++;
       }
     }
-    const seatsTaken = catalogWindows.filter(
-      (w) => startAt.getTime() < w.end.getTime() && endAt.getTime() > w.start.getTime()
-    ).length;
-    return Math.min(freePros, Math.max(0, eligibleIds.length - seatsTaken));
+    const seatsTaken = countPoolSeatsTaken(catalogWindows, eligibleSet, startAt, endAt);
+    return Math.max(0, freePros - seatsTaken);
   };
 
   const slots: SlotCandidate[] = [];
