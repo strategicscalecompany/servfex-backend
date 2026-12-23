@@ -227,6 +227,11 @@ enum SlotHoldStatus {
   RELEASED
 }
 
+enum PayoutAdjustmentType {
+  ADD
+  DEDUCT
+}
+
 enum CrewMemberRole {
   LEAD
   MEMBER
@@ -739,6 +744,8 @@ model Booking {
   expertPayout       String?
   /// Incentive rupees (canonical 2-decimal) when month attendance qualifies; else null/0.
   expertIncentive    String?
+  /// Signed net of partner Add/Deduct payout adjustments (canonical 2-decimal). Already included in expertPayout.
+  expertPayoutAdjustment String?
   paymentStatus      PaymentStatus        @default(PENDING)
   paymentMethod      PaymentMethod        @default(ONLINE)
   bookingSource      BookingSource        @default(CUSTOMER_APP)
@@ -827,6 +834,7 @@ model Booking {
   crewMembers        BookingCrewMember[]
   lineItems          BookingLineItem[]
   packageChangeRequests BookingPackageChangeRequest[]
+  payoutAdjustments  PayoutAdjustment[]
 
   @@index([customerId])
   @@index([vendorId])
@@ -1234,6 +1242,25 @@ model AuditLog {
   @@index([superAdminId])
   @@index([entityType, entityId])
   @@index([createdAt])
+}
+
+/// Partner Add/Deduct on a completed booking's expert payout, with the remark shown on the order.
+model PayoutAdjustment {
+  id              String               @id @default(uuid()) @map("_id")
+  bookingId       String
+  booking         Booking              @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  employeeId      String
+  vendorId        String
+  type            PayoutAdjustmentType
+  amount          String
+  remark          String
+  payoutBefore    String
+  payoutAfter     String
+  createdByUserId String
+  createdAt       DateTime             @default(now())
+
+  @@index([bookingId])
+  @@index([employeeId, createdAt(sort: Desc)])
 }
 
 

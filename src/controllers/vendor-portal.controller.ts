@@ -479,6 +479,10 @@ const ORDER_LIST_INCLUDE = {
       },
     },
   },
+  payoutAdjustments: {
+    select: { id: true, type: true, amount: true, remark: true, createdAt: true },
+    orderBy: { createdAt: 'desc' },
+  },
 } as const;
 
 /**
@@ -7333,6 +7337,226 @@ export const getOrderSuggestedExpertPayout = async (req: Request, res: Response)
         inheritedFrom: resolved.inheritedFrom,
         suggestedPayout,
         totalAmount: toMoney(booking.totalAmount),
+      },
+      200
+    );
+  } catch (err: any) {
+    sendError(res, err.code || 'INTERNAL_SERVER_ERROR', err.message, err.status || 500);
+  }
+};
+
+export const createPayoutAdjustmentSchema = z.object({
+  type: z.enum(['ADD', 'DEDUCT']),
+  amount: z.coerce.number().positive().max(1_000_000),
+  remark: z.string().trim().min(3).max(300),
+});
+
+const PAYOUT_ADJUSTMENT_SELECT = {
+  id: true,
+  type: true,
+  amount: true,
+  remark: true,
+  payoutBefore: true,
+  payoutAfter: true,
+  createdAt: true,
+} as const;
+
+/** Partner Add/Deduct on a completed booking's expert payout (POST /vendor/orders/:id/payout-adjustments). */
+export const createPayoutAdjustment = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const actor = await resolvePortalActor(req.user!.userId);
+    if (!actor.isVendor) {
+      sendError(res, 'FORBIDDEN', 'Only the hub partner can adjust expert payouts', 403);
+      return;
+    }
+    let hubIds: string[];
+    try {
+      ({ hubIds } = await scopedHubIdsForActor(actor, readRequestedHubVendorId(req)));
+    } catch (scopeErr: any) {
+      sendError(res, scopeErr.code || 'FORBIDDEN', scopeErr.message, scopeErr.status || 403);
+      return;
+    }
+    if (hubIds.length === 0) {
+      sendError(res, 'HUB_NOT_ASSIGNED', 'No partner hub found for this account', 403);
+      return;
+    }
+
+    const id = req.params.id as string;
+    const { type, amount, remark } = req.body as z.infer<typeof createPayoutAdjustmentSchema>;
+    const delta = new Prisma.Decimal(Number(amount).toFixed(2));
+
+    const result = await prisma.$transaction(async (tx) => {
+      const booking = await tx.booking.findFirst({
+        where: { id, vendorId: { in: hubIds } },
+        select: {
+          id: true,
+          status: true,
+          vendorId: true,
+          employeeId: true,
+          expertPayout: true,
+          expertPayoutAdjustment: true,
+        },
+      });
+      if (!booking) {
+        throw Object.assign(new Error('Order not found'), { code: 'NOT_FOUND', status: 404 });
+      }
+      if (booking.status !== 'COMPLETED') {
+        throw Object.assign(new Error('Only completed orders can be adjusted'), {
+          code: 'ORDER_NOT_COMPLETED',
+          status: 409,
+        });
+      }
+      if (!booking.employeeId) {
+        throw Object.assign(new Error('This order has no assigned professional'), {
+          code: 'NO_EXPERT_ASSIGNED',
+          status: 409,
+        });
+      }
+
+      const before = asDecimal(booking.expertPayout);
+      const signed = type === 'DEDUCT' ? delta.negated() : delta;
+      const after = before.plus(signed);
+      if (after.lt(0)) {
+        throw Object.assign(
+          new Error(`Deduction exceeds the current payout of ₹${toMoney(before)}`),
+          { code: 'PAYOUT_BELOW_ZERO', status: 400 }
+        );
+      }
+      const netAdjustment = asDecimal(booking.expertPayoutAdjustment).plus(signed);
+
+      // Guard against a concurrent adjustment changing the payout between read and write.
+      const updated = await tx.booking.updateMany({
+        where: { id: booking.id, expertPayout: booking.expertPayout },
+        data: {
+          expertPayout: toMoney(after),
+          expertPayoutAdjustment: toMoney(netAdjustment),
+        },
+      });
+      if (updated.count !== 1) {
+        throw Object.assign(new Error('Payout changed while saving. Please retry.'), {
+          code: 'CONFLICT',
+          status: 409,
+        });
+      }
+
+      const adjustment = await tx.payoutAdjustment.create({
+        data: {
+          bookingId: booking.id,
+          employeeId: booking.employeeId,
+          vendorId: booking.vendorId!,
+          type,
+          amount: toMoney(delta),
+          remark,
+          payoutBefore: toMoney(before),
+          payoutAfter: toMoney(after),
+          createdByUserId: req.user!.userId,
+        },
+        select: PAYOUT_ADJUSTMENT_SELECT,
+      });
+
+      return { adjustment, expertPayout: toMoney(after), expertPayoutAdjustment: toMoney(netAdjustment) };
+    });
+
+    void emitBookingRefresh(id, { reason: 'PAYOUT_ADJUSTED' });
+    sendSuccess(res, { orderId: id, ...result }, 201);
+  } catch (err: any) {
+    sendError(res, err.code || 'INTERNAL_SERVER_ERROR', err.message, err.status || 500);
+  }
+};
+
+function isYmd(value: unknown): value is string {
+  return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value);
+}
+
+/** Partner employee ledger: today stats + completed orders in range (GET /vendor/employees/:id/ledger). */
+export const getEmployeeLedger = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const actor = await resolvePortalActor(req.user!.userId);
+    if (!actor.isVendor && !actor.isManager) {
+      sendError(res, 'FORBIDDEN', 'Only the hub partner or operations manager can view the employee ledger', 403);
+      return;
+    }
+    let hubIds: string[];
+    try {
+      ({ hubIds } = await scopedHubIdsForActor(actor, readRequestedHubVendorId(req)));
+    } catch (scopeErr: any) {
+      sendError(res, scopeErr.code || 'FORBIDDEN', scopeErr.message, scopeErr.status || 403);
+      return;
+    }
+
+    const employeeId = req.params.id as string;
+    const employee = await prisma.employeeProfile.findFirst({
+      where: { id: employeeId, vendorId: { in: hubIds } },
+      select: { id: true, user: { select: { name: true, phone: true, email: true } } },
+    });
+    if (!employee) {
+      sendError(res, 'NOT_FOUND', 'Employee not found in your hub', 404);
+      return;
+    }
+
+    const today = ymdInBookingTz();
+    let from = isYmd(req.query.from) ? req.query.from : today;
+    let to = isYmd(req.query.to) ? req.query.to : today;
+    if (from > to) [from, to] = [to, from];
+
+    const completed = await prisma.booking.findMany({
+      where: {
+        employeeId,
+        vendorId: { in: hubIds },
+        status: 'COMPLETED',
+        OR: [{ scheduledDate: { gte: from, lte: to } }, { scheduledDate: today }],
+      },
+      select: {
+        id: true,
+        bookingNumber: true,
+        scheduledDate: true,
+        scheduledTimeSlot: true,
+        totalAmount: true,
+        expertPayout: true,
+        expertPayoutAdjustment: true,
+        service: { select: { name: true } },
+        package: { select: { name: true } },
+        customer: { select: { user: { select: { name: true } } } },
+        payoutAdjustments: { select: PAYOUT_ADJUSTMENT_SELECT, orderBy: { createdAt: 'desc' } },
+      },
+      orderBy: [{ scheduledDate: 'desc' }, { createdAt: 'desc' }],
+    });
+
+    const todayRows = completed.filter((b) => b.scheduledDate === today);
+    const rangeRows = completed.filter((b) => b.scheduledDate >= from && b.scheduledDate <= to);
+
+    sendSuccess(
+      res,
+      {
+        employee: {
+          id: employee.id,
+          name: employee.user?.name || '',
+          phone: employee.user?.phone || '',
+          email: employee.user?.email || '',
+        },
+        today: {
+          date: today,
+          income: toMoney(sumMoney(todayRows.map((b) => b.expertPayout ?? 0))),
+          completedOrders: todayRows.length,
+        },
+        range: {
+          from,
+          to,
+          income: toMoney(sumMoney(rangeRows.map((b) => b.expertPayout ?? 0))),
+          completedOrders: rangeRows.length,
+        },
+        orders: rangeRows.map((b) => ({
+          id: b.id,
+          bookingNumber: b.bookingNumber,
+          serviceName: b.package?.name || b.service?.name || 'Service',
+          customerName: b.customer?.user?.name || '',
+          scheduledDate: b.scheduledDate,
+          scheduledTimeSlot: b.scheduledTimeSlot,
+          totalAmount: toMoney(b.totalAmount),
+          expertPayout: toMoney(b.expertPayout),
+          expertPayoutAdjustment: toMoney(b.expertPayoutAdjustment),
+          payoutAdjustments: b.payoutAdjustments,
+        })),
       },
       200
     );

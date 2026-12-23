@@ -74,6 +74,9 @@ import {
   upsertVendorExpertShare,
   upsertExpertShareSchema,
   getOrderSuggestedExpertPayout,
+  createPayoutAdjustment,
+  createPayoutAdjustmentSchema,
+  getEmployeeLedger,
 } from '../controllers/vendor-portal.controller';
 import {
   availabilitySchema,
@@ -170,6 +173,11 @@ router.patch('/profile', validate(updateVendorProfileSchema), updateVendorProfil
 router.get('/account/expert-shares', getVendorExpertShares);
 router.put('/account/expert-shares', validate(upsertExpertShareSchema), upsertVendorExpertShare);
 router.get('/orders/:id/suggested-expert-payout', getOrderSuggestedExpertPayout);
+router.post(
+  '/orders/:id/payout-adjustments',
+  validate(createPayoutAdjustmentSchema),
+  createPayoutAdjustment
+);
 router.get('/workflow-config', getVendorWorkflowConfig);
 router.get('/desk/context', getDeskContext);
 router.get('/desk/customer-lookup', lookupDeskCustomer);
@@ -245,6 +253,7 @@ router.post('/employees', validate(createEmployeeSchema), createVendorEmployee);
 router.patch('/employees/:id', validate(updateEmployeeSchema), updateVendorEmployee);
 router.delete('/employees/:id', deleteVendorEmployee);
 router.get('/employees/:id/day-board', getEmployeeDayBoard);
+router.get('/employees/:id/ledger', getEmployeeLedger);
 router.post('/employees/:id/force-check-in', postHomForceCheckIn);
 router.post('/employees/:id/force-check-out', postHomForceCheckOut);
 router.post(

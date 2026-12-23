@@ -1,3 +1,4 @@
+import { Prisma } from '@prisma/client';
 import { prisma } from '../config/prisma';
 import { ymdInBookingTz } from '../config/scheduling';
 import { asDecimal, toMoney } from '../utils/money';
@@ -142,7 +143,7 @@ export async function ensureExpertPayoutPersisted<T extends {
     };
   }
 
-  const money = computeExpertPayoutFromPercent(order.totalAmount ?? 0, resolved.expertPercent);
+  let money = computeExpertPayoutFromPercent(order.totalAmount ?? 0, resolved.expertPercent);
   if (!asDecimal(money).gt(0)) {
     return {
       ...order,
@@ -155,6 +156,20 @@ export async function ensureExpertPayoutPersisted<T extends {
     order.expertPayout != null && String(order.expertPayout).trim() !== ''
       ? asDecimal(order.expertPayout)
       : asDecimal(0);
+  if (existing.gt(0) && !existing.eq(asDecimal(money))) {
+    // Partner Add/Deduct adjustments are already baked into expertPayout; keep them on re-sync.
+    let adjustment = (order as { expertPayoutAdjustment?: string | null }).expertPayoutAdjustment;
+    if (adjustment === undefined) {
+      const row = await prisma.booking.findUnique({
+        where: { id: order.id },
+        select: { expertPayoutAdjustment: true },
+      });
+      adjustment = row?.expertPayoutAdjustment ?? null;
+    }
+    if (adjustment && !asDecimal(adjustment).isZero()) {
+      money = toMoney(Prisma.Decimal.max(asDecimal(money).plus(asDecimal(adjustment)), 0));
+    }
+  }
   const target = asDecimal(money);
   const total = asDecimal(order.totalAmount ?? 0);
   const looksLikeFullFare = existing.gt(0) && total.gt(0) && existing.eq(total);
