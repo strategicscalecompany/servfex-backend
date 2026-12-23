@@ -500,8 +500,7 @@ export async function issueStartOtp(bookingId: string, forceNew = false) {
     throw new DispatchError('OTP_ALREADY_USED', 'Start OTP has already been used', 400);
   }
   const existing = focus.qrChallengeToken;
-  const expired = focus.qrChallengeExpiresAt ? focus.qrChallengeExpiresAt.getTime() < Date.now() : false;
-  if (!forceNew && existing && !expired) {
+  if (!forceNew && existing) {
     return existing;
   }
   const token = generateStartOtp();
@@ -552,14 +551,8 @@ export async function verifyStartOtpForExpert(userId: string, bookingId: string,
   const expectedToken =
     booking.qrChallengeToken ||
     (chain.length >= 2 ? primary.qrChallengeToken : null);
-  const expectedExpires =
-    booking.qrChallengeExpiresAt ||
-    (chain.length >= 2 ? primary.qrChallengeExpiresAt : null);
   if (!expectedToken) {
     throw new DispatchError('BAD_REQUEST', 'No start OTP is active. Ask the customer to open the booking.', 400);
-  }
-  if (expectedExpires && expectedExpires.getTime() < Date.now()) {
-    throw new DispatchError('OTP_EXPIRED', 'Start PIN expired. Ask the customer to refresh it.', 400);
   }
   if (expectedToken !== otp) {
     const attempts = (booking.startOtpAttempts || 0) + 1;
@@ -728,10 +721,7 @@ export async function issueCompletionOtp(bookingId: string, forceNew = false) {
     throw new DispatchError('BAD_REQUEST', `Cannot issue a completion PIN while booking is ${booking.status}`, 400);
   }
   const existing = booking.completionOtpToken;
-  const expired = booking.completionOtpExpiresAt
-    ? booking.completionOtpExpiresAt.getTime() < Date.now()
-    : false;
-  if (!forceNew && existing && !expired) {
+  if (!forceNew && existing) {
     return existing;
   }
   const token = generateCompletionOtp();
@@ -767,7 +757,6 @@ export async function assertCompletionOtpForExpert(
     throw new DispatchError('INVALID_OTP', 'Enter the 4-digit completion PIN shown on the customer app', 400);
   }
   let expected = primary.completionOtpToken || booking.completionOtpToken;
-  const expectedExpires = primary.completionOtpExpiresAt || booking.completionOtpExpiresAt;
   if (!expected) {
     // Lazy-issue if start was verified but token missing (older bookings).
     const issued = await issueCompletionOtp(bookingId, true);
@@ -779,8 +768,6 @@ export async function assertCompletionOtpForExpert(
       );
     }
     expected = issued;
-  } else if (expectedExpires && expectedExpires.getTime() < Date.now()) {
-    throw new DispatchError('OTP_EXPIRED', 'Completion PIN expired. Ask the customer to refresh it.', 400);
   } else if (expected !== otp) {
     const attempts = (booking.completionOtpAttempts || 0) + 1;
     await prisma.booking.update({
