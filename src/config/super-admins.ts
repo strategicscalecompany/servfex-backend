@@ -28,6 +28,7 @@ export function superAdminDisplayName(email: string): string {
   const normalized = normalizeEmail(email);
   if (normalized === 'vamshi.c2002@gmail.com') return 'Vamshi';
   if (normalized === 'strategicscalecompany@gmail.com') return 'Strategic Scale';
+  if (normalized === 'abbupasha61@gmail.com') return 'Abbu Pasha';
   return env.SUPER_ADMIN_NAME;
 }
 

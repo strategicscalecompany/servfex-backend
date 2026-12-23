@@ -82,7 +82,7 @@ const envSchema = z.object({
   SUPER_ADMIN_EMAILS: z
     .string()
     .optional()
-    .default('vamshi.c2002@gmail.com,strategicscalecompany@gmail.com'),
+    .default('vamshi.c2002@gmail.com,strategicscalecompany@gmail.com,abbupasha61@gmail.com'),
   SUPER_ADMIN_PASSWORD: z.string().optional(),
   SUPER_ADMIN_NAME: z.string().optional().default('ServFex Super Admin'),
 });
