@@ -87,7 +87,7 @@ export type CheckInWindowPhase = 'too_early' | 'open' | 'late';
 
 export function getCheckInWindowBounds(now: Date = new Date()) {
   const ymd = ymdInBookingTz(now);
-  const windowStart = atLocalTime(ymd, CHECK_IN_START_HOUR, 0);
+  const windowStart = atLocalTime(ymd, 0, 0);
   const windowEnd = atLocalTime(ymd, CHECK_IN_START_HOUR, CHECK_IN_GRACE_MINUTES);
   return { ymd, windowStart, windowEnd };
 }
@@ -125,8 +125,9 @@ export async function getCheckInWindowBoundsForHub(
     : await resolveHubCheckInStart(vendorId);
   const startH = Math.floor(hub.dayStartMinute / 60);
   const startM = hub.dayStartMinute % 60;
-  const windowStart = atLocalTime(ymd, startH, startM);
-  const windowEnd = new Date(windowStart.getTime() + hub.checkInGraceMinutes * 60 * 1000);
+  const scheduleStart = atLocalTime(ymd, startH, startM);
+  const windowStart = atLocalTime(ymd, 0, 0);
+  const windowEnd = new Date(scheduleStart.getTime() + hub.checkInGraceMinutes * 60 * 1000);
   return { ymd, windowStart, windowEnd };
 }
 
