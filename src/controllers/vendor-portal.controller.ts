@@ -2864,25 +2864,26 @@ export const getVendorOrderById = async (req: Request, res: Response): Promise<v
     } = { startOtp: null, completionOtp: null, pinType: null };
     if (isManager || isVendor) {
       const pinPrimary = chain[0] || order;
-      try {
-        const { issueStartOtp, issueCompletionOtp } = await import('../services/execution.service');
-        if (!pinPrimary.qrVerifiedAt && !customerStartOtpPayload(pinPrimary)) {
-          await issueStartOtp(order.id, false);
+      const pinTerminal = ['COMPLETED', 'CANCELLED', 'DECLINED'].includes(order.status);
+      let startOtp: string | null = null;
+      let completionOtp: string | null = null;
+      // Same issue path as the customer app: reuse a live PIN, regenerate only when expired,
+      // so BOM never shows a stale code that the expert's verify call would reject.
+      if (!pinTerminal) {
+        try {
+          const { issueStartOtp, issueCompletionOtp } = await import('../services/execution.service');
+          if (!pinPrimary.qrVerifiedAt && !order.qrVerifiedAt) {
+            startOtp = await issueStartOtp(order.id, false);
+          } else if (!pinPrimary.completionOtpVerifiedAt && !order.completionOtpVerifiedAt) {
+            completionOtp = await issueCompletionOtp(order.id, false);
+          }
           chain = await loadVisitChain(order.id);
-        } else if (
-          pinPrimary.qrVerifiedAt &&
-          !pinPrimary.completionOtpVerifiedAt &&
-          !customerCompletionOtpPayload(pinPrimary)
-        ) {
-          await issueCompletionOtp(order.id, false);
-          chain = await loadVisitChain(order.id);
+        } catch {
+          const refreshed = chain[0] || pinPrimary;
+          startOtp = customerStartOtpPayload(refreshed);
+          completionOtp = customerCompletionOtpPayload(refreshed);
         }
-      } catch {
-        // Keep returning whatever tokens already exist if issue fails.
       }
-      const refreshed = chain[0] || pinPrimary;
-      const startOtp = customerStartOtpPayload(refreshed);
-      const completionOtp = customerCompletionOtpPayload(refreshed);
       managerPins = {
         startOtp,
         completionOtp,
