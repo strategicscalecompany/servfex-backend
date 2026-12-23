@@ -337,7 +337,8 @@ export const uploadCompletionPhotosSchema = z.object({
 export const uploadBeforePhotosSchema = uploadCompletionPhotosSchema;
 
 export const recordCashSchema = z.object({
-  amount: z.number().positive().optional(),
+  amount: z.number().nonnegative().optional(),
+  notes: z.string().optional(),
 });
 
 export const assignEmployeeOrderSchema = z.object({
@@ -3708,7 +3709,11 @@ export const recordCashCollection = async (req: Request, res: Response): Promise
     }
 
     if (booking.paymentStatus === 'PAID' && booking.cashCollectedAt != null) {
-      sendError(res, 'BAD_REQUEST', 'Cash payment has already been collected and recorded for this order.', 400);
+      sendSuccess(
+        res,
+        { order: booking, message: 'Cash payment already recorded.', alreadyRecorded: true },
+        200
+      );
       return;
     }
 
@@ -3716,7 +3721,8 @@ export const recordCashCollection = async (req: Request, res: Response): Promise
     const visitChain = await loadVisitChain(id);
     const chainIds = visitChain.length >= 2 ? visitChain.map((c) => c.id) : [id];
     const expectedAmount = visitChain.length >= 2 ? sumChainAmount(visitChain) : booking.totalAmount;
-    const collectedAmount = toMoney(amount ?? expectedAmount);
+    const positiveAmount = typeof amount === 'number' && Number.isFinite(amount) && amount > 0 ? amount : undefined;
+    const collectedAmount = toMoney(positiveAmount ?? expectedAmount);
     const isConfirmedByCustomer = booking.customerConfirmedAt != null;
     const nextStatus: BookingStatus = isConfirmedByCustomer ? 'COMPLETED' : booking.status;
     const now = new Date();
