@@ -20,6 +20,14 @@ function isSoftDeleted(user?: { deletedAt?: Date | null } | null): boolean {
   return Boolean(user?.deletedAt);
 }
 
+/**
+ * Only attendance (missed hub checkout) suspends Working Professionals. They keep read access
+ * and can request BOM-approved check-in; dispatch still excludes non-ACTIVE users.
+ */
+export function isAttendanceSuspendedPro(user?: { role?: string | null; status?: string | null } | null): boolean {
+  return user?.status === 'SUSPENDED' && user?.role === 'EMPLOYEE';
+}
+
 function isDatabaseError(err: unknown): boolean {
   return (
     err instanceof Prisma.PrismaClientKnownRequestError ||
@@ -111,7 +119,7 @@ export const authenticate = async (
         return;
       }
 
-      if (user.status === 'SUSPENDED') {
+      if (user.status === 'SUSPENDED' && !isAttendanceSuspendedPro(user)) {
         sendError(res, 'ACCOUNT_SUSPENDED', 'Your ServFex account has been suspended.', 403);
         return;
       }
@@ -284,7 +292,7 @@ export const authenticate = async (
       return;
     }
 
-    if (user.status === 'SUSPENDED') {
+    if (user.status === 'SUSPENDED' && !isAttendanceSuspendedPro(user)) {
       sendError(res, 'ACCOUNT_SUSPENDED', 'Your ServFex account has been suspended.', 403);
       return;
     }

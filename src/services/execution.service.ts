@@ -1132,7 +1132,11 @@ export async function getHubAttendanceStatus(userId: string) {
     acceptingRequests: profile.acceptingRequests,
     checkInWindowPhase: phase,
     canSelfCheckIn: !checkedIn && !suspended && phase === 'open',
-    canRequestLateCheckIn: !checkedIn && !suspended && phase === 'late' && !profile.lateCheckInRequestedAt,
+    canRequestLateCheckIn:
+      !checkedIn &&
+      !profile.lateCheckInRequestedAt &&
+      (suspended ? phase !== 'too_early' : phase === 'late'),
+    checkInNeedsBomApproval: suspended,
     lateCheckInRequested: Boolean(profile.lateCheckInRequestedAt) && !checkedIn,
     lateCheckInRequestedAt: profile.lateCheckInRequestedAt,
     checkInWindowLabel: formatIstCheckInWindowLabel(bounds.windowStart, bounds.windowEnd),
@@ -1179,6 +1183,13 @@ export async function hubCheckIn(
 ) {
   if (!isValidCoordinate(latitude, longitude)) {
     throw new DispatchError('BAD_REQUEST', 'Valid GPS coordinates are required for hub check-in', 400);
+  }
+  const statusRow = await prisma.employeeProfile.findUnique({
+    where: { userId },
+    select: { user: { select: { status: true } } },
+  });
+  if (statusRow?.user.status === 'SUSPENDED') {
+    return requestLateHubCheckIn(userId, latitude, longitude, selfieImage);
   }
   const selfieUrl = await resolveCheckInSelfieUrl(selfieImage);
   const profile = await prisma.employeeProfile.findUnique({
@@ -1297,9 +1308,7 @@ export async function requestLateHubCheckIn(
     },
   });
   if (!profile) throw new DispatchError('FORBIDDEN', 'Only Working Professionals and Sales Managers can request late check-in', 403);
-  if (profile.user.status === 'SUSPENDED') {
-    throw new DispatchError('ACCOUNT_SUSPENDED', 'Your account is suspended. Contact your Business Operation Manager.', 403);
-  }
+  const suspended = profile.user.status === 'SUSPENDED';
   if (profile.hubCheckedInAt) {
     return getHubAttendanceStatus(userId);
   }
@@ -1314,13 +1323,21 @@ export async function requestLateHubCheckIn(
     timeZone: 'Asia/Kolkata',
   });
   if (phase === 'too_early') {
+    const lateOpenLabel = lateBounds.windowStart.toLocaleTimeString('en-IN', {
+      hour: 'numeric',
+      minute: '2-digit',
+      hour12: true,
+      timeZone: 'Asia/Kolkata',
+    });
     throw new DispatchError(
       'TOO_EARLY',
-      `Late check-in requests open after ${lateCloseLabel} IST.`,
+      suspended
+        ? `Check-in requests open at ${lateOpenLabel} IST.`
+        : `Late check-in requests open after ${lateCloseLabel} IST.`,
       409
     );
   }
-  if (phase === 'open') {
+  if (phase === 'open' && !suspended) {
     throw new DispatchError(
       'CHECK_IN_WINDOW_OPEN',
       `Check-in window is still open until ${lateCloseLabel} IST. Use Check in at hub.`,
@@ -1350,8 +1367,10 @@ export async function requestLateHubCheckIn(
     if (bomIds.length) {
       void notifyUsers(
         bomIds,
-        'Late check-in request',
-        `${profile.user.name} missed the ${lateWindowLabel} window at ${profile.vendor.companyName} and requested late check-in.`,
+        suspended ? 'Check-in approval needed' : 'Late check-in request',
+        suspended
+          ? `${profile.user.name} is suspended for a missed hub checkout and is requesting check-in at ${profile.vendor.companyName}. Force check-in to approve.`
+          : `${profile.user.name} missed the ${lateWindowLabel} window at ${profile.vendor.companyName} and requested late check-in.`,
         { type: 'attendance:late_check_in_request', employeeUserId: userId, employeeProfileId: profile.id }
       );
     }
@@ -1570,7 +1589,8 @@ export async function homForceHubCheckIn(actorUserId: string, employeeProfileId:
 
   const forceBounds = await getCheckInWindowBoundsForHub(profile.vendorId, now, profile.id);
   const phase = await classifyCheckInWindowForHub(profile.vendorId, now, profile.id);
-  if (phase !== 'late') {
+  const approvingSuspendedPro = profile.user.status === 'SUSPENDED' && phase !== 'too_early';
+  if (phase !== 'late' && !approvingSuspendedPro) {
     const closeLabel = forceBounds.windowEnd.toLocaleTimeString('en-IN', {
       hour: 'numeric',
       minute: '2-digit',

@@ -22,6 +22,7 @@ import {
   resolveGoogleCustomer,
   completeCustomerProfile,
 } from '../services/customer-onboarding.service';
+import { isAttendanceSuspendedPro } from '../middleware/auth';
 
 export const loginSchema = z.object({
   email: z.string().email('Valid email is required'),
@@ -111,7 +112,7 @@ export const login = async (
       }
     }
 
-    if (user.status === 'SUSPENDED') {
+    if (user.status === 'SUSPENDED' && !isAttendanceSuspendedPro(user)) {
       sendError(res, 'ACCOUNT_SUSPENDED', 'Your ServFex account has been suspended.', 403);
       return;
     }
@@ -366,7 +367,7 @@ export const refreshSession = async (
       sendError(res, 'ACCOUNT_DELETED', 'Your ServFex account has been deleted. Please log in again.', 401);
       return;
     }
-    if (user.status === 'SUSPENDED') {
+    if (user.status === 'SUSPENDED' && !isAttendanceSuspendedPro(user)) {
       sendError(res, 'ACCOUNT_SUSPENDED', 'Your ServFex account has been suspended.', 403);
       return;
     }
@@ -526,7 +527,7 @@ export const googleLogin = async (
       return;
     }
 
-    if (user.status === 'SUSPENDED') {
+    if (user.status === 'SUSPENDED' && !isAttendanceSuspendedPro(user)) {
       sendError(res, 'ACCOUNT_SUSPENDED', 'Your ServFex account has been suspended.', 403);
       return;
     }

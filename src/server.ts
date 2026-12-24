@@ -15,6 +15,7 @@ import { ensureMongoSparseUniqueIndexes } from './config/mongo-indexes';
 import { ensureAllowlistedSuperAdmins } from './config/super-admins';
 import { errorHandler } from './middleware/errorHandler';
 import { corsMiddleware } from './middleware/cors';
+import { isAttendanceSuspendedPro } from './middleware/auth';
 import { timingMiddleware } from './middleware/timing.middleware';
 import { verifyAccessToken } from './utils/token';
 import { getFirebaseAuth, isFirebaseConfigured } from './config/firebase';
@@ -118,7 +119,11 @@ io.use(async (socket, next) => {
       user = null;
     }
 
-    if (!user || user.status === 'SUSPENDED' || user.status === 'INACTIVE') {
+    if (
+      !user ||
+      (user.status === 'SUSPENDED' && !isAttendanceSuspendedPro(user)) ||
+      user.status === 'INACTIVE'
+    ) {
       logger.warn({ socketId: socket.id, hasUser: !!user, status: user?.status }, 'Realtime socket rejected: Inactive or suspended user');
       return next(new Error('UNAUTHORIZED'));
     }
