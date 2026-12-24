@@ -520,10 +520,20 @@ export const addCustomerAddress = async (req: Request, res: Response): Promise<v
     const data = req.body;
 
     const newAddress = await prisma.$transaction(async (tx) => {
-      // Customer's first self-save replaces any BOM desk-seeded addresses.
-      await tx.userAddress.deleteMany({
+      // Customer's first self-save replaces unused BOM desk-seeded addresses.
+      // Keep desk addresses that bookings still reference (Booking.addressId is required).
+      const deskAddresses = await tx.userAddress.findMany({
         where: { userId, source: 'DESK_BOM' },
+        select: { id: true, bookings: { select: { id: true }, take: 1 } },
       });
+      const unusedDeskIds = deskAddresses
+        .filter((address) => address.bookings.length === 0)
+        .map((address) => address.id);
+      if (unusedDeskIds.length > 0) {
+        await tx.userAddress.deleteMany({
+          where: { id: { in: unusedDeskIds } },
+        });
+      }
       if (data.isDefault) {
         await tx.userAddress.updateMany({
           where: { userId },
