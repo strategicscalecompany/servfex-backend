@@ -267,7 +267,17 @@ export const getAvailableSlots = async (req: Request, res: Response): Promise<vo
       else if (eligiblePros.length < requiredProfessionals) emptyReason = 'INSUFFICIENT_PROS';
       else emptyReason = 'NO_CAPACITY';
     }
-    const durationLabel = (pkg?.duration || resolved.service.durationText || '').trim() || null;
+    const formatDurationLabel = (mins: number): string => {
+      const h = Math.floor(mins / 60);
+      const m = mins % 60;
+      if (h > 0 && m > 0) return `${h} ${h === 1 ? 'hr' : 'hrs'} ${m} mins`;
+      if (h > 0) return `${h} ${h === 1 ? 'hr' : 'hrs'}`;
+      return `${m} mins`;
+    };
+    const durationLabel =
+      qty > 1
+        ? formatDurationLabel(duration)
+        : (pkg?.duration || resolved.service.durationText || '').trim() || null;
     const mapSlot = (s: (typeof slots)[number]) => ({
       scheduledDate: s.scheduledDate,
       scheduledStartAt: s.startAt.toISOString(),
