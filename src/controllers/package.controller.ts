@@ -827,6 +827,9 @@ export const togglePackageAllowQuantity = async (
       select: { id: true, name: true, allowQuantity: true },
     });
 
+    const { invalidateCatalogCache } = await import('./catalog.controller');
+    invalidateCatalogCache();
+
     sendSuccess(res, { package: updated });
   } catch (error) {
     next(error);
