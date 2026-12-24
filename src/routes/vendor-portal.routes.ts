@@ -77,6 +77,10 @@ import {
   createPayoutAdjustment,
   createPayoutAdjustmentSchema,
   getEmployeeLedger,
+  getMyPendingCash,
+  getHubCashFlow,
+  collectEmployeeCash,
+  collectEmployeeCashSchema,
 } from '../controllers/vendor-portal.controller';
 import {
   availabilitySchema,
@@ -254,6 +258,15 @@ router.patch('/employees/:id', validate(updateEmployeeSchema), updateVendorEmplo
 router.delete('/employees/:id', deleteVendorEmployee);
 router.get('/employees/:id/day-board', getEmployeeDayBoard);
 router.get('/employees/:id/ledger', getEmployeeLedger);
+
+// Cash Flow (Pro Submit Cash + Partner Cash Collection with 4-digit PIN)
+router.get('/cash-flow/my-pending', getMyPendingCash);
+router.get('/cash-flow', getHubCashFlow);
+router.post(
+  '/cash-flow/:employeeId/collect',
+  validate(collectEmployeeCashSchema),
+  collectEmployeeCash
+);
 router.post('/employees/:id/force-check-in', postHomForceCheckIn);
 router.post('/employees/:id/force-check-out', postHomForceCheckOut);
 router.post(

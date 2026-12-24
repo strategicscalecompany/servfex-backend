@@ -7564,3 +7564,260 @@ export const getEmployeeLedger = async (req: Request, res: Response): Promise<vo
     sendError(res, err.code || 'INTERNAL_SERVER_ERROR', err.message, err.status || 500);
   }
 };
+
+function resolveBookingCashAmount(b: {
+  paymentMethod?: string | null;
+  cashCollectedAmount?: string | null;
+  totalAmount?: string | null;
+}): Prisma.Decimal {
+  const collected = asDecimal(b.cashCollectedAmount);
+  if (collected.gt(0)) return collected;
+  if (b.paymentMethod === 'CASH') return asDecimal(b.totalAmount);
+  return asDecimal(0);
+}
+
+/** Pro: pending cash to submit to hub + 4-digit PIN (GET /vendor/cash-flow/my-pending). */
+export const getMyPendingCash = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const actor = await resolvePortalActor(req.user!.userId);
+    if (!actor.employeeId) {
+      sendError(res, 'FORBIDDEN', 'Only field professionals can view their pending cash', 403);
+      return;
+    }
+
+    const bookings = await prisma.booking.findMany({
+      where: {
+        employeeId: actor.employeeId,
+        status: 'COMPLETED',
+        cashSubmittedAt: null,
+        OR: [{ paymentMethod: 'CASH' }, { cashCollectedAmount: { not: null } }],
+      },
+      select: {
+        id: true,
+        bookingNumber: true,
+        scheduledDate: true,
+        paymentMethod: true,
+        cashCollectedAmount: true,
+        totalAmount: true,
+        service: { select: { name: true } },
+        package: { select: { name: true } },
+      },
+      orderBy: [{ scheduledDate: 'desc' }, { createdAt: 'desc' }],
+    });
+
+    const cashOrders = bookings
+      .map((b) => ({ b, amt: resolveBookingCashAmount(b) }))
+      .filter(({ amt }) => amt.gt(0));
+
+    const pendingAmount = sumMoney(cashOrders.map(({ amt }) => amt));
+
+    let pin: string | null = null;
+    if (pendingAmount.gt(0)) {
+      const emp = await prisma.employeeProfile.findUnique({
+        where: { id: actor.employeeId },
+        select: { cashSubmitPin: true },
+      });
+      pin = emp?.cashSubmitPin || null;
+      if (!pin || !/^\d{4}$/.test(pin)) {
+        pin = String(Math.floor(1000 + Math.random() * 9000));
+        await prisma.employeeProfile.update({
+          where: { id: actor.employeeId },
+          data: { cashSubmitPin: pin },
+        });
+      }
+    }
+
+    sendSuccess(
+      res,
+      {
+        pendingAmount: toMoney(pendingAmount),
+        pin,
+        orders: cashOrders.map(({ b, amt }) => ({
+          id: b.id,
+          bookingNumber: b.bookingNumber,
+          serviceName: b.package?.name || b.service?.name || 'Service',
+          scheduledDate: b.scheduledDate,
+          cashAmount: toMoney(amt),
+        })),
+      },
+      200
+    );
+  } catch (err: any) {
+    sendError(res, err.code || 'INTERNAL_SERVER_ERROR', err.message, err.status || 500);
+  }
+};
+
+/** Partner: list all hub employees and their unsubmitted cash (GET /vendor/cash-flow). */
+export const getHubCashFlow = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const actor = await resolvePortalActor(req.user!.userId);
+    if (!actor.isVendor && !actor.isManager) {
+      sendError(res, 'FORBIDDEN', 'Only the hub partner can view cash flow', 403);
+      return;
+    }
+    let hubIds: string[];
+    try {
+      ({ hubIds } = await scopedHubIdsForActor(actor, readRequestedHubVendorId(req)));
+    } catch (scopeErr: any) {
+      sendError(res, scopeErr.code || 'FORBIDDEN', scopeErr.message, scopeErr.status || 403);
+      return;
+    }
+
+    const [employees, pendingBookings] = await Promise.all([
+      prisma.employeeProfile.findMany({
+        where: { vendorId: { in: hubIds } },
+        select: {
+          id: true,
+          user: { select: { name: true, phone: true } },
+        },
+        orderBy: { createdAt: 'desc' },
+      }),
+      prisma.booking.findMany({
+        where: {
+          vendorId: { in: hubIds },
+          status: 'COMPLETED',
+          cashSubmittedAt: null,
+          employeeId: { not: null },
+          OR: [{ paymentMethod: 'CASH' }, { cashCollectedAmount: { not: null } }],
+        },
+        select: {
+          id: true,
+          employeeId: true,
+          paymentMethod: true,
+          cashCollectedAmount: true,
+          totalAmount: true,
+        },
+      }),
+    ]);
+
+    const byEmp = new Map<string, { amount: Prisma.Decimal; count: number }>();
+    for (const b of pendingBookings) {
+      if (!b.employeeId) continue;
+      const amt = resolveBookingCashAmount(b);
+      if (!amt.gt(0)) continue;
+      const prev = byEmp.get(b.employeeId) || { amount: asDecimal(0), count: 0 };
+      byEmp.set(b.employeeId, { amount: prev.amount.plus(amt), count: prev.count + 1 });
+    }
+
+    let totalPending = asDecimal(0);
+    const items = employees.map((emp) => {
+      const entry = byEmp.get(emp.id) || { amount: asDecimal(0), count: 0 };
+      totalPending = totalPending.plus(entry.amount);
+      return {
+        employeeId: emp.id,
+        name: emp.user?.name || '',
+        phone: emp.user?.phone || '',
+        pendingAmount: toMoney(entry.amount),
+        pendingOrdersCount: entry.count,
+      };
+    });
+
+    items.sort((a, b) => Number(b.pendingAmount) - Number(a.pendingAmount));
+
+    sendSuccess(
+      res,
+      {
+        totalCashPending: toMoney(totalPending),
+        employees: items,
+      },
+      200
+    );
+  } catch (err: any) {
+    sendError(res, err.code || 'INTERNAL_SERVER_ERROR', err.message, err.status || 500);
+  }
+};
+
+export const collectEmployeeCashSchema = z.object({
+  pin: z.string().trim().regex(/^\d{4}$/, 'PIN must be a 4-digit number'),
+});
+
+/** Partner: verify pro's 4-digit PIN and mark pending cash collected (POST /vendor/cash-flow/:employeeId/collect). */
+export const collectEmployeeCash = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const actor = await resolvePortalActor(req.user!.userId);
+    if (!actor.isVendor) {
+      sendError(res, 'FORBIDDEN', 'Only the hub partner can collect cash', 403);
+      return;
+    }
+    let hubIds: string[];
+    try {
+      ({ hubIds } = await scopedHubIdsForActor(actor, readRequestedHubVendorId(req)));
+    } catch (scopeErr: any) {
+      sendError(res, scopeErr.code || 'FORBIDDEN', scopeErr.message, scopeErr.status || 403);
+      return;
+    }
+
+    const employeeId = req.params.employeeId as string;
+    const { pin } = req.body as z.infer<typeof collectEmployeeCashSchema>;
+
+    const result = await prisma.$transaction(async (tx) => {
+      const emp = await tx.employeeProfile.findFirst({
+        where: { id: employeeId, vendorId: { in: hubIds } },
+        select: { id: true, cashSubmitPin: true },
+      });
+      if (!emp) {
+        throw Object.assign(new Error('Employee not found in your hub'), {
+          code: 'NOT_FOUND',
+          status: 404,
+        });
+      }
+      if (!emp.cashSubmitPin || emp.cashSubmitPin !== pin) {
+        throw Object.assign(new Error('Invalid 4-digit PIN. Check the PIN on the professional\'s Revenue page.'), {
+          code: 'INVALID_PIN',
+          status: 400,
+        });
+      }
+
+      const pendingBookings = await tx.booking.findMany({
+        where: {
+          employeeId,
+          vendorId: { in: hubIds },
+          status: 'COMPLETED',
+          cashSubmittedAt: null,
+          OR: [{ paymentMethod: 'CASH' }, { cashCollectedAmount: { not: null } }],
+        },
+        select: {
+          id: true,
+          paymentMethod: true,
+          cashCollectedAmount: true,
+          totalAmount: true,
+        },
+      });
+
+      const toCollect = pendingBookings
+        .map((b) => ({ id: b.id, amt: resolveBookingCashAmount(b) }))
+        .filter(({ amt }) => amt.gt(0));
+
+      if (toCollect.length === 0) {
+        throw Object.assign(new Error('No pending cash to collect for this employee'), {
+          code: 'NO_PENDING_CASH',
+          status: 409,
+        });
+      }
+
+      const now = new Date();
+      await tx.booking.updateMany({
+        where: { id: { in: toCollect.map((x) => x.id) }, cashSubmittedAt: null },
+        data: {
+          cashSubmittedAt: now,
+          cashSubmittedByUserId: req.user!.userId,
+        },
+      });
+
+      await tx.employeeProfile.update({
+        where: { id: employeeId },
+        data: { cashSubmitPin: null },
+      });
+
+      return {
+        employeeId,
+        collectedAmount: toMoney(sumMoney(toCollect.map((x) => x.amt))),
+        collectedOrdersCount: toCollect.length,
+      };
+    });
+
+    sendSuccess(res, result, 200);
+  } catch (err: any) {
+    sendError(res, err.code || 'INTERNAL_SERVER_ERROR', err.message, err.status || 500);
+  }
+};

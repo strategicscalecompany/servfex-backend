@@ -429,6 +429,8 @@ model EmployeeProfile {
   crewMemberships BookingCrewMember[]
   leaveRequests         LeaveRequest[]
   attendanceDays        AttendanceDay[]
+  /// 4-digit PIN shown on the Pro's Submit Cash card; verified by Partner on Cash Flow collect.
+  cashSubmitPin         String?
 
   @@index([vendorId])
   @@index([isAvailable])
@@ -770,6 +772,9 @@ model Booking {
   disputeReportedAt      DateTime?
   cashCollectedAmount    String?
   cashCollectedAt        DateTime?
+  /// Set when the hub partner verifies the pro's 4-digit PIN and collects pending cash.
+  cashSubmittedAt        DateTime?
+  cashSubmittedByUserId  String?
 
   // Customer-confirmed exact service location (pinned on the map). Authoritative for routing & navigation.
   serviceLatitude            Float?
