@@ -184,10 +184,7 @@ export async function findEligibleEmployeesWithPriority(params: {
     );
   }
 
-  if (!(await hubHasAnyCatalogAssignments(vendorId))) {
-    return excludeBomUnavailable(await listAllHubPros(employeeWhereBase));
-  }
-
+  // Strict catalog eligibility: never fall back to unassigned hub pros.
   return [];
 }
 
