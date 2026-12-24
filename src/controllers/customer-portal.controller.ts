@@ -1,3 +1,4 @@
+import { randomUUID } from 'crypto';
 import { Request, Response } from 'express';
 import { z } from 'zod';
 import { prisma } from '../config/prisma';
@@ -162,6 +163,11 @@ export const createBookingSchema = z.object({
       const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
       return uuidRegex.test(val) ? val : null;
     }),
+});
+
+export const createCartBookingsSchema = z.object({
+  cartGroupId: z.string().uuid().optional().nullable(),
+  items: z.array(createBookingSchema).min(1).max(10),
 });
 
 export const cancelBookingSchema = z.object({
@@ -1135,76 +1141,22 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
 
     const bookingResult = newBooking;
 
-    // Timed hub bookings already claimed crew inside the transaction.
-    // Untimed hub bookings still need manual assignment.
-    if (matchedVendor?.user && !timedHubClaim) {
-      void notifyUsers(
-        [matchedVendor.user.id],
-        `New booking #${bookingNumber}`,
-        `Hub auto-accepted ${service.name} for ${effectiveDate} (${effectiveSlotLabel}). Assign a checked-in Working Professional.`,
-        { bookingId: newBooking.id, type: 'booking:new' }
-      );
-    } else if (matchedVendor && timedHubClaim && newBooking.employeeId) {
-      const pros = await prisma.employeeProfile.findMany({
-        where: { id: { in: [newBooking.employeeId, newBooking.helperEmployeeId].filter(Boolean) as string[] } },
-        select: { userId: true },
-      });
-      if (pros.length > 0) {
-        void notifyUsers(
-          pros.map((p) => p.userId),
-          `New timed job #${bookingNumber}`,
-          `${service.name} assigned for ${effectiveDate} (${effectiveSlotLabel}).`,
-          { bookingId: newBooking.id, type: 'booking:assignment' }
-        );
-      }
-    }
-
-    const assignedAlready = Boolean(bookingResult.employeeId);
-    const customerConfirmMsg = matchedVendor
-      ? assignedAlready
-        ? `Your order for ${service.name} is confirmed for ${effectiveDate} (${effectiveSlotLabel}). A professional has been assigned.`
-        : `Your order for ${service.name} is confirmed for ${effectiveDate} (${effectiveSlotLabel}). We'll update you when professionals are assigned.`
-      : `Your order for ${service.name} is confirmed. You will be assigned a Working Professional soon.`;
-    prisma.notification.create({
-      data: {
-        title: `Order Confirmed #${bookingNumber}`,
-        message: customerConfirmMsg,
-        target: 'SPECIFIC_USER',
-        targetUserId: userId,
-      },
-    }).catch((e) => console.error('Failed to create customer notification:', e));
-    void notifyUsers(
-      [userId],
-      `Order Confirmed #${bookingNumber}`,
-      customerConfirmMsg,
-      { bookingId: newBooking.id, type: 'booking:confirmed' }
+    const deferNotify = Boolean(
+      (req as Request & { servfexDeferBookingNotify?: boolean }).servfexDeferBookingNotify
     );
-
-    if (admins.length > 0) {
-      prisma.notification.createMany({
-        data: admins.map((admin) => ({
-          title: `New booking #${bookingNumber} routed to provider`,
-          message: `${service.name} on ${effectiveDate} (${effectiveSlotLabel}) in ${address.city || 'area'}. Directly assigned to ${matchedVendor ? (matchedVendor.warehouseName || matchedVendor.companyName) : 'general queue'}.`,
-          target: 'SPECIFIC_USER' as const,
-          targetUserId: admin.id,
-        })),
-      }).catch((e) => console.error('Failed to create admin notifications:', e));
+    if (!deferNotify) {
+      await publishCreatedCustomerBooking({
+        userId,
+        booking: bookingResult,
+        serviceName: service.name,
+        effectiveDate,
+        effectiveSlotLabel,
+        matchedVendor,
+        timedHubClaim,
+        admins,
+        addressCity: address.city,
+      });
     }
-
-    const targetUserIds = [userId];
-    if (matchedVendor?.user?.id) {
-      targetUserIds.push(matchedVendor.user.id);
-    }
-
-    emitBookingEvent('booking:new', {
-      bookingId: bookingResult.id,
-      bookingNumber: bookingResult.bookingNumber,
-      status: bookingResult.status,
-      vendorId: assignedVendorId,
-      booking: bookingResult,
-    }, targetUserIds);
-
-    void emitBookingRefresh(bookingResult.id);
 
     let bookingPayload: Record<string, unknown> = { ...bookingResult };
     if (cartGroupId) {
@@ -1266,6 +1218,280 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
       return;
     }
     sendError(res, 'INTERNAL_SERVER_ERROR', err.message, 500);
+  }
+};
+
+type CaptureResult = { statusCode: number; body: any };
+
+function createCaptureResponse(): { res: Response; captured: CaptureResult } {
+  const captured: CaptureResult = { statusCode: 200, body: null };
+  const res = {
+    status(code: number) {
+      captured.statusCode = code;
+      return this;
+    },
+    json(body: any) {
+      captured.body = body;
+      return this;
+    },
+  };
+  return { res: res as unknown as Response, captured };
+}
+
+async function publishCreatedCustomerBooking(params: {
+  userId: string;
+  booking: any;
+  serviceName: string;
+  effectiveDate: string;
+  effectiveSlotLabel: string;
+  matchedVendor: { user?: { id: string } | null; warehouseName?: string | null; companyName?: string | null } | null;
+  timedHubClaim: boolean;
+  admins: Array<{ id: string }>;
+  addressCity?: string | null;
+}): Promise<void> {
+  const {
+    userId,
+    booking,
+    serviceName,
+    effectiveDate,
+    effectiveSlotLabel,
+    matchedVendor,
+    timedHubClaim,
+    admins,
+    addressCity,
+  } = params;
+  const bookingNumber = booking.bookingNumber as string;
+
+  if (matchedVendor?.user && !timedHubClaim) {
+    void notifyUsers(
+      [matchedVendor.user.id],
+      `New booking #${bookingNumber}`,
+      `Hub auto-accepted ${serviceName} for ${effectiveDate} (${effectiveSlotLabel}). Assign a checked-in Working Professional.`,
+      { bookingId: booking.id, type: 'booking:new' }
+    );
+  } else if (matchedVendor && timedHubClaim && booking.employeeId) {
+    const pros = await prisma.employeeProfile.findMany({
+      where: { id: { in: [booking.employeeId, booking.helperEmployeeId].filter(Boolean) as string[] } },
+      select: { userId: true },
+    });
+    if (pros.length > 0) {
+      void notifyUsers(
+        pros.map((p) => p.userId),
+        `New timed job #${bookingNumber}`,
+        `${serviceName} assigned for ${effectiveDate} (${effectiveSlotLabel}).`,
+        { bookingId: booking.id, type: 'booking:assignment' }
+      );
+    }
+  }
+
+  const assignedAlready = Boolean(booking.employeeId);
+  const customerConfirmMsg = matchedVendor
+    ? assignedAlready
+      ? `Your order for ${serviceName} is confirmed for ${effectiveDate} (${effectiveSlotLabel}). A professional has been assigned.`
+      : `Your order for ${serviceName} is confirmed for ${effectiveDate} (${effectiveSlotLabel}). We'll update you when professionals are assigned.`
+    : `Your order for ${serviceName} is confirmed. You will be assigned a Working Professional soon.`;
+  prisma.notification.create({
+    data: {
+      title: `Order Confirmed #${bookingNumber}`,
+      message: customerConfirmMsg,
+      target: 'SPECIFIC_USER',
+      targetUserId: userId,
+    },
+  }).catch((e) => console.error('Failed to create customer notification:', e));
+  void notifyUsers(
+    [userId],
+    `Order Confirmed #${bookingNumber}`,
+    customerConfirmMsg,
+    { bookingId: booking.id, type: 'booking:confirmed' }
+  );
+
+  if (admins.length > 0) {
+    prisma.notification.createMany({
+      data: admins.map((admin) => ({
+        title: `New booking #${bookingNumber} routed to provider`,
+        message: `${serviceName} on ${effectiveDate} (${effectiveSlotLabel}) in ${addressCity || 'area'}. Directly assigned to ${matchedVendor ? (matchedVendor.warehouseName || matchedVendor.companyName) : 'general queue'}.`,
+        target: 'SPECIFIC_USER' as const,
+        targetUserId: admin.id,
+      })),
+    }).catch((e) => console.error('Failed to create admin notifications:', e));
+  }
+
+  const targetUserIds = [userId];
+  if (matchedVendor?.user?.id) {
+    targetUserIds.push(matchedVendor.user.id);
+  }
+
+  emitBookingEvent('booking:new', {
+    bookingId: booking.id,
+    bookingNumber: booking.bookingNumber,
+    status: booking.status,
+    vendorId: booking.vendorId,
+    booking,
+  }, targetUserIds);
+
+  void emitBookingRefresh(booking.id);
+}
+
+async function rollbackCartCheckoutBookings(
+  userId: string,
+  bookingIds: string[],
+  reason: string
+): Promise<void> {
+  for (const id of bookingIds) {
+    const booking = await prisma.booking.findUnique({
+      where: { id },
+      include: {
+        customer: { select: { id: true, userId: true } },
+        vendor: { select: { userId: true } },
+        employee: { select: { userId: true } },
+        helperEmployee: { select: { userId: true } },
+      },
+    });
+    if (!booking || booking.customer.userId !== userId) continue;
+    if (booking.status === 'CANCELLED') continue;
+    if (['ON_THE_WAY', 'ARRIVED', 'IN_PROGRESS', 'AWAITING_CUSTOMER_CONFIRMATION', 'AWAITING_PAYMENT', 'COMPLETED'].includes(booking.status)) {
+      continue;
+    }
+
+    await prisma.booking.update({
+      where: { id },
+      data: {
+        status: 'CANCELLED',
+        cancellationReason: reason,
+        statusHistory: {
+          create: {
+            oldStatus: booking.status,
+            newStatus: 'CANCELLED',
+            changedBy: userId,
+            changedByRole: 'CUSTOMER',
+            reason,
+          },
+        },
+      },
+    });
+    const profile = await prisma.customerProfile.findUnique({
+      where: { id: booking.customerId },
+      select: { totalBookings: true, totalSpent: true },
+    });
+    if (profile) {
+      const nextSpent = asDecimal(profile.totalSpent).minus(booking.totalAmount);
+      await prisma.customerProfile.update({
+        where: { id: booking.customerId },
+        data: {
+          totalBookings: Math.max(0, (profile.totalBookings || 0) - 1),
+          totalSpent: toMoney(nextSpent.lt(0) ? 0 : nextSpent),
+        },
+      });
+    }
+    await releaseDispatchOnCancel(id);
+    await setLocationSharing(id, false);
+    emitBookingEvent(
+      'booking:updated',
+      {
+        bookingId: booking.id,
+        bookingNumber: booking.bookingNumber,
+        status: 'CANCELLED',
+        vendorId: booking.vendorId,
+      },
+      [booking.vendor?.userId, booking.employee?.userId, booking.helperEmployee?.userId, userId]
+    );
+  }
+}
+
+export const createCartBookings = async (req: Request, res: Response): Promise<void> => {
+  const userId = req.user!.userId;
+  const createdIds: string[] = [];
+  const createdBookings: any[] = [];
+  try {
+    const items = Array.isArray(req.body?.items) ? req.body.items : [];
+    if (items.length === 0) {
+      sendError(res, 'BAD_REQUEST', 'Cart checkout needs at least one service.', 400);
+      return;
+    }
+    const cartGroupId =
+      typeof req.body?.cartGroupId === 'string' && req.body.cartGroupId.trim()
+        ? req.body.cartGroupId.trim()
+        : items.length > 1
+          ? randomUUID()
+          : null;
+
+    const originalBody = req.body;
+    const cartReq = req as Request & { servfexDeferBookingNotify?: boolean };
+    cartReq.servfexDeferBookingNotify = true;
+    try {
+      for (let index = 0; index < items.length; index += 1) {
+        req.body = {
+          ...items[index],
+          cartGroupId: cartGroupId || items[index]?.cartGroupId || null,
+          cartGroupIndex: cartGroupId ? index : items[index]?.cartGroupIndex ?? null,
+        };
+        const { res: captureRes, captured } = createCaptureResponse();
+        await createBooking(req, captureRes);
+
+        const booking = captured.body?.data?.booking;
+        if (captured.statusCode >= 400 || !captured.body?.success || !booking?.id) {
+          await rollbackCartCheckoutBookings(
+            userId,
+            createdIds,
+            'Cart checkout failed — no services were booked'
+          );
+          const code = captured.body?.error?.code || 'CART_CHECKOUT_FAILED';
+          const detail =
+            captured.body?.error?.message ||
+            'Checkout could not be completed, so no services were booked.';
+          sendError(
+            res,
+            code,
+            `Checkout could not be completed, so no services were booked. ${detail}`,
+            captured.statusCode >= 400 ? captured.statusCode : 409
+          );
+          return;
+        }
+        createdIds.push(booking.id);
+        createdBookings.push(booking);
+      }
+    } finally {
+      req.body = originalBody;
+      cartReq.servfexDeferBookingNotify = false;
+    }
+
+    const admins = await prisma.user.findMany({
+      where: { role: 'SUPER_ADMIN', status: 'ACTIVE', deletedAt: null },
+      select: { id: true },
+    });
+    for (const booking of createdBookings) {
+      await publishCreatedCustomerBooking({
+        userId,
+        booking,
+        serviceName: booking.service?.name || 'Service',
+        effectiveDate: booking.scheduledDate,
+        effectiveSlotLabel: booking.scheduledTimeSlot,
+        matchedVendor: booking.vendor
+          ? {
+              user: booking.vendor.userId ? { id: booking.vendor.userId } : null,
+              warehouseName: booking.vendor.warehouseName,
+              companyName: booking.vendor.companyName,
+            }
+          : null,
+        timedHubClaim: Boolean(booking.scheduledStartAt && booking.scheduledEndAt && booking.vendorId),
+        admins,
+        addressCity: booking.address?.city,
+      });
+    }
+
+    sendSuccess(res, { bookings: createdBookings, cartGroupId }, 201);
+  } catch (err: any) {
+    await rollbackCartCheckoutBookings(
+      userId,
+      createdIds,
+      'Cart checkout failed — no services were booked'
+    );
+    sendError(
+      res,
+      err?.code || 'CART_CHECKOUT_FAILED',
+      `Checkout could not be completed, so no services were booked. ${err?.message || 'Please try again.'}`,
+      err?.httpStatus || 500
+    );
   }
 };
 

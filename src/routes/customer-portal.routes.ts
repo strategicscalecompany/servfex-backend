@@ -12,6 +12,7 @@ import {
   deleteCustomerAddress,
   setDefaultCustomerAddress,
   createBooking,
+  createCartBookings,
   getCustomerBookings,
   getCustomerBookingById,
   cancelBooking,
@@ -30,6 +31,7 @@ import {
   updateCustomerProfileSchema,
   addressSchema,
   createBookingSchema,
+  createCartBookingsSchema,
   cancelBookingSchema,
   rescheduleBookingSchema,
   submitReviewSchema,
@@ -88,6 +90,7 @@ router.post('/slots/hold', validate(holdSlotSchema), holdSlot);
 
 // Booking Lifecycle
 router.post('/bookings', validate(createBookingSchema), createBooking);
+router.post('/bookings/cart', validate(createCartBookingsSchema), createCartBookings);
 router.get('/bookings', getCustomerBookings);
 router.get('/bookings/active', getActiveCustomerBooking);
 router.get('/bookings/:id', getCustomerBookingById);
