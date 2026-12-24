@@ -118,7 +118,7 @@ async function loadBusyIntervals(
   };
 
   for (const b of bookings) {
-    const gap = b.package?.timeGapMinutes ?? 0;
+    const gap = b.package?.timeGapMinutes ?? 15;
     pushBusy(b.employeeId, b.scheduledStartAt, b.scheduledEndAt, gap);
     pushBusy(b.helperEmployeeId, b.scheduledStartAt, b.scheduledEndAt, gap);
   }
@@ -127,7 +127,7 @@ async function loadBusyIntervals(
       row.employeeId,
       row.booking.scheduledStartAt,
       row.booking.scheduledEndAt,
-      row.booking.package?.timeGapMinutes ?? 0
+      row.booking.package?.timeGapMinutes ?? 15
     );
   }
 
@@ -282,7 +282,7 @@ async function loadHubCatalogWindows(params: {
   return rows
     .filter((b) => b.scheduledStartAt && b.scheduledEndAt)
     .map((b) => {
-      const gapMs = Math.max(0, b.package?.timeGapMinutes ?? 0) * 60 * 1000;
+      const gapMs = Math.max(0, b.package?.timeGapMinutes ?? 15) * 60 * 1000;
       return {
         start: b.scheduledStartAt as Date,
         end: new Date((b.scheduledEndAt as Date).getTime() + gapMs),

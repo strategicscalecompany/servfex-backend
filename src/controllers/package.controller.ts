@@ -89,7 +89,7 @@ export const createPackageSchema = z.object({
     savingsLabel: z.string().optional(),
     pricePerUnitLabel: z.string().optional(),
     duration: z.string().optional().default('60 mins'),
-    timeGapMinutes: z.coerce.number().int().min(0).max(480).optional().default(0),
+    timeGapMinutes: z.coerce.number().int().min(0).max(480).optional().default(15),
 
     // Media
     cardImage: z.string().optional().nullable(),
@@ -358,7 +358,7 @@ export const createPackage = async (req: Request, res: Response, next: NextFunct
           price: toMoney(discountedPrice),
           // Same source of truth as admin duration label (e.g. "4-5 hours" → 300).
           durationMinutes: durationMinutesFromLabel(duration || '60 mins'),
-          timeGapMinutes: Number.isFinite(Number(req.body.timeGapMinutes)) ? Math.max(0, Math.min(480, Math.trunc(Number(req.body.timeGapMinutes)))) : 0,
+          timeGapMinutes: Number.isFinite(Number(req.body.timeGapMinutes)) ? Math.max(0, Math.min(480, Math.trunc(Number(req.body.timeGapMinutes)))) : 15,
           features: highlights || [],
         },
       });
