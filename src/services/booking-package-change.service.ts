@@ -367,6 +367,7 @@ export async function respondToPackageChange(params: {
     where: { id: params.bookingId },
     select: {
       id: true,
+      status: true,
       customer: { select: { userId: true } },
       packageId: true,
       serviceId: true,
