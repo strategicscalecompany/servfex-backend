@@ -704,3 +704,131 @@ export const deletePackage = async (req: Request, res: Response, next: NextFunct
     next(error);
   }
 };
+
+/**
+ * Super Admin Platform Operations → Add page:
+ * Full Category → Sub-Category → Package → Sub-Package tree with `allowQuantity` toggle.
+ */
+export const getPackageQuantityTree = async (
+  _req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> => {
+  try {
+    const categories = await prisma.serviceCategory.findMany({
+      where: { isActive: true },
+      orderBy: [{ displayOrder: 'asc' }, { name: 'asc' }],
+      select: {
+        id: true,
+        name: true,
+        subCategories: {
+          where: { isActive: true },
+          orderBy: [{ displayOrder: 'asc' }, { name: 'asc' }],
+          select: {
+            id: true,
+            name: true,
+            services: {
+              where: { isActive: true, deletedAt: null },
+              orderBy: { name: 'asc' },
+              select: {
+                id: true,
+                name: true,
+                packages: {
+                  where: { isActive: true },
+                  orderBy: [{ displayOrder: 'asc' }, { createdAt: 'asc' }],
+                  select: {
+                    id: true,
+                    parentPackageId: true,
+                    name: true,
+                    title: true,
+                    discountedPrice: true,
+                    originalPrice: true,
+                    price: true,
+                    duration: true,
+                    durationMinutes: true,
+                    allowQuantity: true,
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+
+    const tree = categories.map((cat) => ({
+      id: cat.id,
+      name: cat.name,
+      subCategories: cat.subCategories.map((sub) => {
+        const allPkgs = sub.services.flatMap((s) =>
+          s.packages.map((p) => ({
+            id: p.id,
+            parentPackageId: p.parentPackageId,
+            serviceName: s.name,
+            name: p.name || p.title || s.name,
+            price: p.discountedPrice || p.originalPrice || p.price || '0',
+            duration: p.duration || `${p.durationMinutes ?? 60} mins`,
+            allowQuantity: Boolean(p.allowQuantity),
+          }))
+        );
+        const byParent = new Map<string, typeof allPkgs>();
+        for (const p of allPkgs) {
+          if (p.parentPackageId) {
+            const list = byParent.get(p.parentPackageId) || [];
+            list.push(p);
+            byParent.set(p.parentPackageId, list);
+          }
+        }
+        const topLevel = allPkgs
+          .filter((p) => !p.parentPackageId)
+          .map((p) => ({
+            ...p,
+            subPackages: byParent.get(p.id) || [],
+          }));
+        return {
+          id: sub.id,
+          name: sub.name,
+          packages: topLevel,
+        };
+      }),
+    }));
+
+    sendSuccess(res, { categories: tree });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const togglePackageAllowQuantitySchema = z.object({
+  allowQuantity: z.boolean(),
+});
+
+export const togglePackageAllowQuantity = async (
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> => {
+  try {
+    const id = String(req.params.id);
+    const { allowQuantity } = req.body as z.infer<typeof togglePackageAllowQuantitySchema>;
+
+    const existing = await prisma.servicePackage.findUnique({
+      where: { id },
+      select: { id: true, name: true, allowQuantity: true },
+    });
+    if (!existing) {
+      sendError(res, 'NOT_FOUND', 'Package not found', 404);
+      return;
+    }
+
+    const updated = await prisma.servicePackage.update({
+      where: { id },
+      data: { allowQuantity },
+      select: { id: true, name: true, allowQuantity: true },
+    });
+
+    sendSuccess(res, { package: updated });
+  } catch (error) {
+    next(error);
+  }
+};

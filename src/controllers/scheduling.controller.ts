@@ -212,11 +212,14 @@ export const getAvailableSlots = async (req: Request, res: Response): Promise<vo
     const pkg = packageId
       ? resolved.service.packages.find((p) => p.id === packageId)
       : pickDefaultBookablePackage(resolved.service.packages);
-    const duration = resolveBookingDurationMinutes({
+    const rawQty = Number(req.query.quantity);
+    const qty = Number.isInteger(rawQty) && rawQty >= 1 && rawQty <= 9 ? rawQty : 1;
+    const baseDuration = resolveBookingDurationMinutes({
       packageDurationMinutes: pkg?.durationMinutes,
       packageDurationText: pkg?.duration,
       serviceDurationText: resolved.service.durationText,
     });
+    const duration = baseDuration * qty;
     // Eligibility once, then capacity — never parallelize generate with a second eligibility scan.
     const eligiblePros = await findEligibleEmployeeIds({
       vendorId: resolved.vendorId,

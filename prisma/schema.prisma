@@ -663,6 +663,8 @@ model ServicePackage {
   displayOrder       Int      @default(0)
   isPopular          Boolean  @default(false)
   isActive           Boolean  @default(true)
+  /// When true, customers and BOM/desk can pick quantity 1..9 (multiplying price & slot duration).
+  allowQuantity      Boolean  @default(false)
   createdAt          DateTime @default(now())
   updatedAt          DateTime @updatedAt
 
@@ -734,6 +736,7 @@ model Booking {
   scheduledEndAt     DateTime?
   slotType           SlotType             @default(NORMAL)
   requiredProfessionals Int               @default(1)
+  quantity           Int                  @default(1)
   slotHoldId         String?
 
   status             BookingStatus        @default(PENDING)

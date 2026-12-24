@@ -170,6 +170,9 @@ import {
   createPackageSchema,
   updatePackageSchema,
   reorderPackagesSchema,
+  getPackageQuantityTree,
+  togglePackageAllowQuantity,
+  togglePackageAllowQuantitySchema,
 } from '../controllers/package.controller';
 
 const router = Router();
@@ -269,6 +272,12 @@ router.post('/packages/:parentId/sub-packages', validate(createPackageSchema), c
 router.patch('/packages/reorder', validate(reorderPackagesSchema), reorderPackages);
 router.get('/packages/:id', getPackageById);
 router.patch('/packages/:id', validate(updatePackageSchema), updatePackage);
+router.patch(
+  '/packages/:id/allow-quantity',
+  validate(togglePackageAllowQuantitySchema),
+  togglePackageAllowQuantity
+);
+router.get('/catalog/quantity-tree', getPackageQuantityTree);
 router.delete('/packages/:id', deletePackage);
 
 // ==========================================

@@ -144,6 +144,7 @@ export const createBookingSchema = z.object({
   scheduledTimeSlot: z.string().min(1, 'Scheduled time slot is required'),
   scheduledStartAt: z.string().min(10).optional().nullable(),
   scheduledEndAt: z.string().min(10).optional().nullable(),
+  quantity: z.coerce.number().int().min(1).max(9).optional().default(1),
   slotHoldId: z.string().uuid().optional().nullable(),
   slotType: z.enum(['NORMAL', 'EXPRESS']).optional(),
   paymentMethod: z.enum(['ONLINE', 'CASH', 'UPI', 'CARD', 'WALLET']).default('ONLINE'),
@@ -666,6 +667,7 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
       scheduledTimeSlot,
       scheduledStartAt: scheduledStartAtRaw,
       scheduledEndAt: scheduledEndAtRaw,
+      quantity: rawQuantity = 1,
       slotHoldId,
       slotType,
       paymentMethod,
@@ -859,6 +861,11 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
 
     // Zero GST / taxes and zero extra commission markup on bookings
     const taxes = new Prisma.Decimal(0);
+    const effectiveQuantity =
+      selectedPackage && (selectedPackage as { allowQuantity?: boolean }).allowQuantity && rawQuantity >= 1 && rawQuantity <= 9
+        ? rawQuantity
+        : 1;
+    basePrice = basePrice.mul(effectiveQuantity);
     const totalAmount = basePrice;
     // BOM Account expert-share % (PACKAGE > SUBCATEGORY > CATEGORY) — required for CUSTOMER_APP.
     const { resolveExpertPayoutMoney } = await import('../services/vendor-expert-share.service');
@@ -965,6 +972,7 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
           scheduledTimeSlot: effectiveSlotLabel,
           scheduledStartAt: timedStart,
           scheduledEndAt: timedEnd,
+          quantity: effectiveQuantity,
           slotType: effectiveSlotType,
           requiredProfessionals,
           slotHoldId: consumedHold?.id || null,

@@ -2438,11 +2438,14 @@ export const getDeskPackageSlots = async (req: Request, res: Response): Promise<
       return;
     }
 
-    const durationMinutes = resolveBookingDurationMinutes({
+    const rawQty = Number(req.query.quantity);
+    const qty = Number.isInteger(rawQty) && rawQty >= 1 && rawQty <= 9 ? rawQty : 1;
+    const baseDurationMinutes = resolveBookingDurationMinutes({
       packageDurationMinutes: pkg.durationMinutes,
       packageDurationText: pkg.duration,
       serviceDurationText: pkg.service.durationText,
     });
+    const durationMinutes = baseDurationMinutes * qty;
     const [slots, bookedWindows, schedule] = await Promise.all([
       generateAvailableSlots({
         vendorId,
