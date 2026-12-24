@@ -91,7 +91,7 @@ async function resolveHubForAddressUncached(serviceId: string, addressId: string
         durationText: true,
         packages: {
           where: { isActive: true },
-          select: { id: true, parentPackageId: true, durationMinutes: true, duration: true },
+          select: { id: true, parentPackageId: true, durationMinutes: true, duration: true, timeGapMinutes: true },
         },
       },
     }),
@@ -278,6 +278,10 @@ export const getAvailableSlots = async (req: Request, res: Response): Promise<vo
       qty > 1
         ? formatDurationLabel(duration)
         : (pkg?.duration || resolved.service.durationText || '').trim() || null;
+    const timeGapMinutes =
+      typeof pkg?.timeGapMinutes === 'number' && pkg.timeGapMinutes >= 0
+        ? pkg.timeGapMinutes
+        : 15;
     const mapSlot = (s: (typeof slots)[number]) => ({
       scheduledDate: s.scheduledDate,
       scheduledStartAt: s.startAt.toISOString(),
@@ -286,6 +290,7 @@ export const getAvailableSlots = async (req: Request, res: Response): Promise<vo
       slotType: s.slotType,
       requiredProfessionals: s.requiredProfessionals,
       availablePros: s.availablePros,
+      timeGapMinutes,
     });
     sendSuccess(res, {
       slots: slots.map(mapSlot),
@@ -293,6 +298,7 @@ export const getAvailableSlots = async (req: Request, res: Response): Promise<vo
       bookedSlots: bookedWindows.map(mapSlot),
       vendorId: resolved.vendorId,
       durationMinutes: duration,
+      timeGapMinutes,
       /** Same admin package label the Super Admin UI shows (e.g. "4-5 hours"). */
       durationLabel,
       requiredProfessionals,
