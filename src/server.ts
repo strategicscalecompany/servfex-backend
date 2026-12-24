@@ -370,10 +370,10 @@ app.use(
 // Rate Limiting on API endpoints (Rule #10 in SECURITY_RULES.md)
 const apiLimiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
-  max: 300, // Limit each IP to 300 requests per 15 mins
+  max: 2000, // Accommodates multiple apps/pros sharing a hub Wi-Fi IP
   standardHeaders: true,
   legacyHeaders: false,
-  skip: (req) => req.method === 'OPTIONS',
+  skip: (req) => req.method === 'OPTIONS' || req.path.endsWith('/location'),
   message: {
     success: false,
     error: {
