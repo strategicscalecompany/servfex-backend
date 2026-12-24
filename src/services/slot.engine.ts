@@ -77,6 +77,7 @@ async function loadBusyIntervals(
         helperEmployeeId: true,
         scheduledStartAt: true,
         scheduledEndAt: true,
+        package: { select: { timeGapMinutes: true } },
       },
     }),
     prisma.bookingCrewMember.findMany({
@@ -95,6 +96,7 @@ async function loadBusyIntervals(
           select: {
             scheduledStartAt: true,
             scheduledEndAt: true,
+            package: { select: { timeGapMinutes: true } },
           },
         },
       },
@@ -104,21 +106,29 @@ async function loadBusyIntervals(
   const pushBusy = (
     id: string | null | undefined,
     start: Date | null,
-    end: Date | null
+    end: Date | null,
+    timeGapMinutes = 0
   ) => {
     if (!id || !map.has(id)) return;
+    const gapMs = Math.max(0, timeGapMinutes || 0) * 60 * 1000;
     map.get(id)!.push({
       start: start || dayStart,
-      end: end || dayEnd,
+      end: end ? new Date(end.getTime() + gapMs) : dayEnd,
     });
   };
 
   for (const b of bookings) {
-    pushBusy(b.employeeId, b.scheduledStartAt, b.scheduledEndAt);
-    pushBusy(b.helperEmployeeId, b.scheduledStartAt, b.scheduledEndAt);
+    const gap = b.package?.timeGapMinutes ?? 0;
+    pushBusy(b.employeeId, b.scheduledStartAt, b.scheduledEndAt, gap);
+    pushBusy(b.helperEmployeeId, b.scheduledStartAt, b.scheduledEndAt, gap);
   }
   for (const row of crewRows) {
-    pushBusy(row.employeeId, row.booking.scheduledStartAt, row.booking.scheduledEndAt);
+    pushBusy(
+      row.employeeId,
+      row.booking.scheduledStartAt,
+      row.booking.scheduledEndAt,
+      row.booking.package?.timeGapMinutes ?? 0
+    );
   }
 
   return map;
@@ -191,6 +201,7 @@ async function loadHubCatalogBookings(params: {
     employeeId: string | null;
     helperEmployeeId: string | null;
     crewMembers: Array<{ employeeId: string }>;
+    package: { timeGapMinutes: number } | null;
   }>
 > {
   return prisma.booking.findMany({
@@ -221,6 +232,7 @@ async function loadHubCatalogBookings(params: {
       employeeId: true,
       helperEmployeeId: true,
       crewMembers: { where: { status: 'ASSIGNED' }, select: { employeeId: true } },
+      package: { select: { timeGapMinutes: true } },
     },
   });
 }
@@ -269,18 +281,21 @@ async function loadHubCatalogWindows(params: {
   const rows = await loadHubCatalogBookings(params);
   return rows
     .filter((b) => b.scheduledStartAt && b.scheduledEndAt)
-    .map((b) => ({
-      start: b.scheduledStartAt as Date,
-      end: b.scheduledEndAt as Date,
-      status: b.status,
-      crewIds: [
-        ...new Set(
-          [b.employeeId, b.helperEmployeeId, ...b.crewMembers.map((c) => c.employeeId)].filter(
-            (id): id is string => !!id
-          )
-        ),
-      ],
-    }));
+    .map((b) => {
+      const gapMs = Math.max(0, b.package?.timeGapMinutes ?? 0) * 60 * 1000;
+      return {
+        start: b.scheduledStartAt as Date,
+        end: new Date((b.scheduledEndAt as Date).getTime() + gapMs),
+        status: b.status,
+        crewIds: [
+          ...new Set(
+            [b.employeeId, b.helperEmployeeId, ...b.crewMembers.map((c) => c.employeeId)].filter(
+              (id): id is string => !!id
+            )
+          ),
+        ],
+      };
+    });
 }
 
 /**

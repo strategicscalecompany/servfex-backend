@@ -89,6 +89,7 @@ export const createPackageSchema = z.object({
     savingsLabel: z.string().optional(),
     pricePerUnitLabel: z.string().optional(),
     duration: z.string().optional().default('60 mins'),
+    timeGapMinutes: z.coerce.number().int().min(0).max(480).optional().default(0),
 
     // Media
     cardImage: z.string().optional().nullable(),
@@ -130,6 +131,7 @@ export const updatePackageSchema = z.object({
     savingsLabel: z.string().optional().nullable(),
     pricePerUnitLabel: z.string().optional().nullable(),
     duration: z.string().optional(),
+    timeGapMinutes: z.coerce.number().int().min(0).max(480).optional(),
     cardImage: z.string().optional().nullable(),
     detailBannerImages: z.array(z.string()).max(4).optional(),
     detailBannerVideo: z.string().optional().nullable(),
@@ -356,6 +358,7 @@ export const createPackage = async (req: Request, res: Response, next: NextFunct
           price: toMoney(discountedPrice),
           // Same source of truth as admin duration label (e.g. "4-5 hours" → 300).
           durationMinutes: durationMinutesFromLabel(duration || '60 mins'),
+          timeGapMinutes: Number.isFinite(Number(req.body.timeGapMinutes)) ? Math.max(0, Math.min(480, Math.trunc(Number(req.body.timeGapMinutes)))) : 0,
           features: highlights || [],
         },
       });
@@ -448,6 +451,9 @@ export const updatePackage = async (req: Request, res: Response, next: NextFunct
                 duration,
                 durationMinutes: durationMinutesFromLabel(duration),
               }
+            : {}),
+          ...(req.body.timeGapMinutes !== undefined
+            ? { timeGapMinutes: Math.max(0, Math.min(480, Math.trunc(Number(req.body.timeGapMinutes) || 0))) }
             : {}),
           ...(uploadedCardImage !== undefined ? { cardImage: uploadedCardImage } : {}),
           ...(uploadedBanners !== undefined ? { detailBannerImages: uploadedBanners } : {}),

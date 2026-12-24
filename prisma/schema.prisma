@@ -665,6 +665,8 @@ model ServicePackage {
   isActive           Boolean  @default(true)
   /// When true, customers and BOM/desk can pick quantity 1..9 (multiplying price & slot duration).
   allowQuantity      Boolean  @default(false)
+  /// Buffer/break time (minutes) held after a booked slot before the next booking can start.
+  timeGapMinutes     Int      @default(0)
   createdAt          DateTime @default(now())
   updatedAt          DateTime @updatedAt
 
