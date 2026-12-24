@@ -223,6 +223,11 @@ export async function loadVisitChain(bookingId: string): Promise<VisitChainBooki
     pool = await loadCartGroupBookings(seed.cartGroupId);
   }
 
+  // Never let a CANCELLED sibling block photos, OTP, or completion on an active booking.
+  if (seed.status !== 'CANCELLED') {
+    pool = pool.filter((r) => r.id === seed.id || r.status !== 'CANCELLED');
+  }
+
   const segment = contiguousVisitSegmentAround(pool, seed.id);
   const resolved = segment.length >= 1 ? segment : [seed as VisitChainBooking];
 
