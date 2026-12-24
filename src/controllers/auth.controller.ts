@@ -5,7 +5,13 @@ import { sendSuccess, sendError } from '../utils/response';
 import { getFirebaseAuth, isFirebaseConfigured } from '../config/firebase';
 import { logger } from '../config/logger';
 import { hashPassword, verifyPassword } from '../utils/password';
-import { generateAccessToken, generateRefreshToken, verifyAccessToken } from '../utils/token';
+import {
+  generateAccessToken,
+  generateRefreshToken,
+  verifyAccessToken,
+  verifyRefreshToken,
+  CUSTOMER_REFRESH_TOKEN_DAYS,
+} from '../utils/token';
 import { generateAndSendEmailOtp, verifyEmailOtp } from '../services/otp.service';
 import { isTestingWorkflowEnabled } from '../config/testing-workflow';
 import {
@@ -321,6 +327,58 @@ export const revokeAllSessions = async (
     logger.info({ userId: req.user.userId, firebaseUid: req.user.firebaseUid }, 'Revoked all user sessions via Firebase');
 
     sendSuccess(res, { message: 'All sessions successfully revoked. Devices must re-authenticate.' });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const refreshSessionSchema = z.object({
+  refreshToken: z.string().min(1, 'Refresh token is required'),
+});
+
+/**
+ * Exchanges a valid refresh token for a new access + refresh token pair (rotation).
+ * Endpoint: POST /api/v1/auth/refresh
+ */
+export const refreshSession = async (
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> => {
+  try {
+    let decoded: { userId?: string; purpose?: string };
+    try {
+      decoded = verifyRefreshToken(req.body.refreshToken);
+    } catch {
+      sendError(res, 'REFRESH_TOKEN_INVALID', 'Session expired. Please log in again.', 401);
+      return;
+    }
+    if (!decoded.userId || decoded.purpose) {
+      sendError(res, 'REFRESH_TOKEN_INVALID', 'Session expired. Please log in again.', 401);
+      return;
+    }
+
+    const user = await prisma.user.findUnique({
+      where: { id: decoded.userId },
+      select: { id: true, email: true, role: true, status: true, deletedAt: true },
+    });
+    if (!user || user.deletedAt) {
+      sendError(res, 'ACCOUNT_DELETED', 'Your ServFex account has been deleted. Please log in again.', 401);
+      return;
+    }
+    if (user.status === 'SUSPENDED') {
+      sendError(res, 'ACCOUNT_SUSPENDED', 'Your ServFex account has been suspended.', 403);
+      return;
+    }
+
+    const payload = { userId: user.id, role: user.role, email: user.email };
+    const token = generateAccessToken(payload);
+    const refreshToken = generateRefreshToken(
+      payload,
+      user.role === 'CUSTOMER' ? CUSTOMER_REFRESH_TOKEN_DAYS : undefined
+    );
+
+    sendSuccess(res, { token, accessToken: token, refreshToken });
   } catch (error) {
     next(error);
   }

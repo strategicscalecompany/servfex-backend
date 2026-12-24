@@ -54,9 +54,13 @@ export const generateAccessToken = (payload: TokenPayload): string => {
   });
 };
 
-export const generateRefreshToken = (payload: TokenPayload): string => {
-  return jwt.sign(payload, env.JWT_REFRESH_SECRET, {
-    expiresIn: `${env.REFRESH_TOKEN_EXPIRES_IN_DAYS}d`,
+/** Customer app sessions stay signed in like consumer apps; refresh rotates on every use. */
+export const CUSTOMER_REFRESH_TOKEN_DAYS = 365;
+
+export const generateRefreshToken = (payload: TokenPayload, expiresInDays?: number): string => {
+  const { userId, role, email } = payload;
+  return jwt.sign({ userId, role, email }, env.JWT_REFRESH_SECRET, {
+    expiresIn: `${expiresInDays ?? env.REFRESH_TOKEN_EXPIRES_IN_DAYS}d`,
   });
 };
 

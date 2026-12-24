@@ -7,6 +7,7 @@ import { uploadToCloudinary } from '../utils/cloudinary';
 import {
   generateAccessToken,
   generateRefreshToken,
+  CUSTOMER_REFRESH_TOKEN_DAYS,
   generateOnboardingToken,
   verifyOnboardingToken,
   OnboardingTokenPayload,
@@ -121,11 +122,14 @@ async function issueSession(user: {
     role: user.role as any,
     email: user.email,
   });
-  const refreshToken = generateRefreshToken({
-    userId: user.id,
-    role: user.role as any,
-    email: user.email,
-  });
+  const refreshToken = generateRefreshToken(
+    {
+      userId: user.id,
+      role: user.role as any,
+      email: user.email,
+    },
+    CUSTOMER_REFRESH_TOKEN_DAYS
+  );
 
   return {
     success: true,

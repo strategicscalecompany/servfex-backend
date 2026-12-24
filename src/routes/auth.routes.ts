@@ -18,6 +18,8 @@ import {
   forgotPasswordVerifyOtpSchema,
   resetPassword,
   resetPasswordSchema,
+  refreshSession,
+  refreshSessionSchema,
 } from '../controllers/auth.controller';
 import { authenticate } from '../middleware/auth';
 import { validate } from '../middleware/validate';
@@ -43,6 +45,9 @@ router.post('/login', validate(loginSchema), login);
 
 // Google Sign-In verification & login
 router.post('/google', validate(googleLoginSchema), googleLogin);
+
+// Silent session renewal (access + rotated refresh token)
+router.post('/refresh', validate(refreshSessionSchema), refreshSession);
 
 // Retrieve authenticated user's PostgreSQL ServFex profile & role
 router.get('/me', authenticate, getCurrentUser);
