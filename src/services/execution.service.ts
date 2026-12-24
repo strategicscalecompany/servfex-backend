@@ -967,54 +967,61 @@ export async function confirmUpiCollection(userId: string, bookingId: string, ut
   }
 
   const chainIds = chain.length >= 2 ? chain.map((c) => c.id) : [bookingId];
-  try {
-    await prisma.$transaction(async (tx) => {
-      await tx.payment.create({
-        data: {
-          bookingId,
-          transactionRef: utr,
-          amount,
-          status: 'PAID',
-          method: 'UPI',
-          gatewayResponse: {
-            collectorUserId: userId,
-            collectionType: 'UPI_UTR',
-            confirmedAt: new Date().toISOString(),
-            visitChainIds: chainIds,
-          },
-        },
-      });
-      await tx.booking.updateMany({
-        where: { id: { in: chainIds } },
-        data: {
-          paymentStatus: 'PAID',
-          paymentMethod: 'UPI',
-        },
-      });
-      for (const id of chainIds) {
-        await tx.bookingStatusHistory.create({
+  for (let attempt = 1; attempt <= 4; attempt++) {
+    try {
+      await prisma.$transaction(async (tx) => {
+        await tx.payment.create({
           data: {
-            bookingId: id,
-            oldStatus: booking.status,
-            newStatus: booking.status,
-            changedBy: userId,
-            changedByRole: 'EMPLOYEE',
-            reason: `UPI collected and reconciled with UTR ${utr} for ₹${amount}${
-              chainIds.length > 1 ? ` (visit chain ${chainIds.length} services)` : ''
-            }`,
+            bookingId,
+            transactionRef: utr,
+            amount,
+            status: 'PAID',
+            method: 'UPI',
+            gatewayResponse: {
+              collectorUserId: userId,
+              collectionType: 'UPI_UTR',
+              confirmedAt: new Date().toISOString(),
+              visitChainIds: chainIds,
+            },
           },
         });
+        await tx.booking.updateMany({
+          where: { id: { in: chainIds } },
+          data: {
+            paymentStatus: 'PAID',
+            paymentMethod: 'UPI',
+          },
+        });
+        for (const id of chainIds) {
+          await tx.bookingStatusHistory.create({
+            data: {
+              bookingId: id,
+              oldStatus: booking.status,
+              newStatus: booking.status,
+              changedBy: userId,
+              changedByRole: 'EMPLOYEE',
+              reason: `UPI collected and reconciled with UTR ${utr} for ₹${amount}${
+                chainIds.length > 1 ? ` (visit chain ${chainIds.length} services)` : ''
+              }`,
+            },
+          });
+        }
+      });
+      break;
+    } catch (err: any) {
+      if (err?.code === 'P2034' && attempt < 4) {
+        await new Promise((r) => setTimeout(r, 150 * attempt));
+        continue;
       }
-    });
-  } catch (err: any) {
-    if (err?.code === 'P2002') {
-      const other = await prisma.payment.findUnique({ where: { transactionRef: utr }, select: { bookingId: true } });
-      if (other?.bookingId === bookingId) {
-        return { bookingId, paymentStatus: 'PAID', amount, utr, alreadyRecorded: true };
+      if (err?.code === 'P2002') {
+        const other = await prisma.payment.findUnique({ where: { transactionRef: utr }, select: { bookingId: true } });
+        if (other?.bookingId === bookingId) {
+          return { bookingId, paymentStatus: 'PAID', amount, utr, alreadyRecorded: true };
+        }
+        throw new DispatchError('DUPLICATE_UTR', 'This UTR is already recorded on another order', 409);
       }
-      throw new DispatchError('DUPLICATE_UTR', 'This UTR is already recorded on another order', 409);
+      throw err;
     }
-    throw err;
   }
 
   for (const id of chainIds) {
