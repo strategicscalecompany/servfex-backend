@@ -235,11 +235,14 @@ export async function proposePackageChange(params: {
       status: 403,
     });
   }
-  if (booking.status !== 'IN_PROGRESS' || !booking.qrVerifiedAt) {
-    throw Object.assign(new Error('Package changes are only allowed after start PIN while work is in progress'), {
-      code: 'INVALID_STATUS',
-      status: 400,
-    });
+  if (booking.status !== 'ARRIVED' || booking.qrVerifiedAt) {
+    throw Object.assign(
+      new Error('Package changes are only allowed after arriving at the customer location and before entering the start PIN'),
+      {
+        code: 'INVALID_STATUS',
+        status: 400,
+      }
+    );
   }
   if (!booking.vendorId || !booking.service?.categoryId) {
     throw Object.assign(new Error('Booking hub or category is missing'), { code: 'BAD_REQUEST', status: 400 });
@@ -430,7 +433,7 @@ export async function respondToPackageChange(params: {
           totalAmount: toMoney(primary.unitPrice),
           statusHistory: {
             create: {
-              newStatus: 'IN_PROGRESS',
+              newStatus: booking.status,
               changedBy: params.customerUserId,
               changedByRole: 'CUSTOMER',
               reason: `PACKAGE_REPLACED:${primary.name}`,
@@ -482,7 +485,7 @@ export async function respondToPackageChange(params: {
           totalAmount: total,
           statusHistory: {
             create: {
-              newStatus: 'IN_PROGRESS',
+              newStatus: booking.status,
               changedBy: params.customerUserId,
               changedByRole: 'CUSTOMER',
               reason: `PACKAGE_ADDED:${proposed.map((p) => p.name).join(', ')}`,
