@@ -1464,6 +1464,8 @@ export async function rejectAssignment(userId: string, bookingId: string, reason
 // No arrival radius: the expert may mark ARRIVED from anywhere.
 // The customer start PIN is then requested to confirm on-site service.
 
+const ARRIVE_MIN_TRAVEL_MS = 10 * 60 * 1000;
+
 /** ASSIGNED|ACCEPTED -> ON_THE_WAY -> ARRIVED, only by the assigned expert. Repeats are idempotent. */
 export async function advanceTravelStatus(
   userId: string,
@@ -1510,6 +1512,25 @@ export async function advanceTravelStatus(
         'Partner hub UPI is not set. Ask the Provider to save the hub UPI ID before starting the journey',
         400
       );
+    }
+
+    // Minimum travel time: ARRIVED is only allowed 10 minutes after ON_THE_WAY.
+    if (target === 'ARRIVED') {
+      const travel = await tx.booking.findUnique({
+        where: { id: bookingId },
+        select: { onTheWayAt: true },
+      });
+      const remainingMs = travel?.onTheWayAt
+        ? travel.onTheWayAt.getTime() + ARRIVE_MIN_TRAVEL_MS - now.getTime()
+        : 0;
+      if (remainingMs > 0) {
+        const mins = Math.ceil(remainingMs / 60000);
+        throw new DispatchError(
+          'ARRIVE_TOO_EARLY',
+          `You can mark arrived 10 minutes after starting the journey. Try again in ${mins} minute${mins === 1 ? '' : 's'}.`,
+          409
+        );
+      }
     }
 
     // No arrival radius: expert can mark ARRIVED from anywhere.
