@@ -672,6 +672,31 @@ function calculateDistanceKm(lat1: number, lon1: number, lat2: number, lon2: num
   return Math.round(R * c * 10) / 10;
 }
 
+function isMongoWriteConflict(err: any): boolean {
+  const msg = String(err?.message || '');
+  return (
+    err?.code === 'P2034' ||
+    err?.code === 112 ||
+    Boolean(err?.errorLabels?.includes?.('TransientTransactionError')) ||
+    /write conflict|transaction.*aborted|TransientTransactionError/i.test(msg)
+  );
+}
+
+/**
+ * Pro GPS pings write the same EmployeeProfile doc the claim transaction stamps, so Mongo can
+ * abort a valid claim with a write conflict. Retry; capacity is re-checked on every attempt.
+ */
+async function withWriteConflictRetry<T>(run: () => Promise<T>, attempts = 4): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await run();
+    } catch (err: any) {
+      if (attempt >= attempts || err?.code === 'SLOT_TAKEN' || !isMongoWriteConflict(err)) throw err;
+      await new Promise((r) => setTimeout(r, 150 * attempt));
+    }
+  }
+}
+
 export const createBooking = async (req: Request, res: Response): Promise<void> => {
   try {
     const userId = req.user!.userId;
@@ -933,7 +958,7 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
 
     const timedHubClaim = Boolean(matchedVendor && timedStart && timedEnd);
 
-    const newBooking = await prisma.$transaction(async (tx) => {
+    const newBooking = await withWriteConflictRetry(() => prisma.$transaction(async (tx) => {
       // Confirm-time: claim free pros for this window before the booking is created.
       // A pro already on an overlapping job cannot be claimed — second Book gets SLOT_TAKEN.
       let claimedCrewIds: string[] = [];
@@ -1131,7 +1156,7 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
       }
 
       return booking;
-    }, { maxWait: 8000, timeout: 15000 });
+    }, { maxWait: 8000, timeout: 15000 }));
 
     // Only arm auto-dispatch for out-of-radius nearest-expert search.
     if (newBooking.dispatchDueAt) {
