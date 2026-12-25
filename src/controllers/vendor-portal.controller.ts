@@ -7482,21 +7482,28 @@ function isYmd(value: unknown): value is string {
 export const getEmployeeLedger = async (req: Request, res: Response): Promise<void> => {
   try {
     const actor = await resolvePortalActor(req.user!.userId);
-    if (!actor.isVendor && !actor.isManager) {
+    const requestedId = req.params.id as string;
+    const isSelfPro = requestedId === 'me' && Boolean(actor.employeeId);
+    if (!isSelfPro && !actor.isVendor && !actor.isManager) {
       sendError(res, 'FORBIDDEN', 'Only the hub partner or operations manager can view the employee ledger', 403);
       return;
     }
-    let hubIds: string[];
-    try {
-      ({ hubIds } = await scopedHubIdsForActor(actor, readRequestedHubVendorId(req)));
-    } catch (scopeErr: any) {
-      sendError(res, scopeErr.code || 'FORBIDDEN', scopeErr.message, scopeErr.status || 403);
-      return;
+
+    let employeeId = requestedId;
+    let hubIds: string[] | null = null;
+    if (isSelfPro) {
+      employeeId = actor.employeeId!;
+    } else {
+      try {
+        ({ hubIds } = await scopedHubIdsForActor(actor, readRequestedHubVendorId(req)));
+      } catch (scopeErr: any) {
+        sendError(res, scopeErr.code || 'FORBIDDEN', scopeErr.message, scopeErr.status || 403);
+        return;
+      }
     }
 
-    const employeeId = req.params.id as string;
     const employee = await prisma.employeeProfile.findFirst({
-      where: { id: employeeId, vendorId: { in: hubIds } },
+      where: hubIds ? { id: employeeId, vendorId: { in: hubIds } } : { id: employeeId },
       select: { id: true, user: { select: { name: true, phone: true, email: true } } },
     });
     if (!employee) {
@@ -7512,7 +7519,7 @@ export const getEmployeeLedger = async (req: Request, res: Response): Promise<vo
     const completed = await prisma.booking.findMany({
       where: {
         employeeId,
-        vendorId: { in: hubIds },
+        ...(hubIds ? { vendorId: { in: hubIds } } : {}),
         status: 'COMPLETED',
         OR: [{ scheduledDate: { gte: from, lte: to } }, { scheduledDate: today }],
       },
