@@ -1260,8 +1260,8 @@ model AuditLog {
 /// Partner Add/Deduct on a completed booking's expert payout, with the remark shown on the order.
 model PayoutAdjustment {
   id              String               @id @default(uuid()) @map("_id")
-  bookingId       String
-  booking         Booking              @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  bookingId       String?
+  booking         Booking?             @relation(fields: [bookingId], references: [id], onDelete: Cascade)
   employeeId      String
   vendorId        String
   type            PayoutAdjustmentType

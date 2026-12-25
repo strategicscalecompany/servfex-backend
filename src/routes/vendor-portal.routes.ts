@@ -75,6 +75,7 @@ import {
   upsertExpertShareSchema,
   getOrderSuggestedExpertPayout,
   createPayoutAdjustment,
+  createEmployeeStandalonePayoutAdjustment,
   createPayoutAdjustmentSchema,
   getEmployeeLedger,
   getMyPendingCash,
@@ -190,6 +191,11 @@ router.post(
   '/orders/:id/payout-adjustments',
   validate(createPayoutAdjustmentSchema),
   createPayoutAdjustment
+);
+router.post(
+  '/employees/:employeeId/payout-adjustments',
+  validate(createPayoutAdjustmentSchema),
+  createEmployeeStandalonePayoutAdjustment
 );
 router.get('/workflow-config', getVendorWorkflowConfig);
 router.get('/desk/context', getDeskContext);

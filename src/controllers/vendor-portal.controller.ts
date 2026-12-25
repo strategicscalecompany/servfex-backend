@@ -7593,6 +7593,53 @@ function isYmd(value: unknown): value is string {
 }
 
 /** Partner employee ledger: today stats + completed orders in range (GET /vendor/employees/:id/ledger). */
+/** Partner standalone Add/Deduct on an employee's payout without selecting an order (POST /vendor/employees/:employeeId/payout-adjustments). */
+export const createEmployeeStandalonePayoutAdjustment = async (
+  req: Request,
+  res: Response
+): Promise<void> => {
+  try {
+    const actor = await resolvePortalActor(req.user!.userId);
+    if (!actor.isVendor) {
+      sendError(res, 'FORBIDDEN', 'Only the hub partner can adjust expert payouts', 403);
+      return;
+    }
+    const { hubIds } = await scopedHubIdsForActor(actor, readRequestedHubVendorId(req));
+    if (hubIds.length === 0) {
+      sendError(res, 'HUB_NOT_ASSIGNED', 'No partner hub found for this account', 403);
+      return;
+    }
+    const employeeId = String(req.params.employeeId || '').trim();
+    const emp = await prisma.employeeProfile.findFirst({
+      where: { id: employeeId, vendorId: { in: hubIds } },
+      select: { id: true, vendorId: true },
+    });
+    if (!emp) {
+      sendError(res, 'NOT_FOUND', 'Employee not found in your hub', 404);
+      return;
+    }
+    const { type, amount, remark } = req.body as z.infer<typeof createPayoutAdjustmentSchema>;
+    const delta = new Prisma.Decimal(Number(amount).toFixed(2));
+    const adjustment = await prisma.payoutAdjustment.create({
+      data: {
+        bookingId: null,
+        employeeId: emp.id,
+        vendorId: emp.vendorId,
+        type,
+        amount: toMoney(delta),
+        remark,
+        payoutBefore: '0.00',
+        payoutAfter: '0.00',
+        createdByUserId: req.user!.userId,
+      },
+      select: PAYOUT_ADJUSTMENT_SELECT,
+    });
+    sendSuccess(res, { adjustment }, 201);
+  } catch (err: any) {
+    sendError(res, err.code || 'INTERNAL_SERVER_ERROR', err.message, err.status || 500);
+  }
+};
+
 export const getEmployeeLedger = async (req: Request, res: Response): Promise<void> => {
   try {
     const actor = await resolvePortalActor(req.user!.userId);
@@ -7661,11 +7708,28 @@ export const getEmployeeLedger = async (req: Request, res: Response): Promise<vo
 
     const todayRows = completed.filter((b) => b.scheduledDate === today);
     const rangeRows = completed.filter((b) => b.scheduledDate >= from && b.scheduledDate <= to);
-    const settlements = await prisma.proPayoutSettlement.findMany({
-      where: { employeeId },
-      select: { amount: true },
-    });
+    const [settlements, standaloneRaw] = await Promise.all([
+      prisma.proPayoutSettlement.findMany({
+        where: { employeeId },
+        select: { amount: true },
+      }),
+      prisma.payoutAdjustment.findMany({
+        where: { employeeId, OR: [{ bookingId: null }, { bookingId: { isSet: false } }] },
+        select: PAYOUT_ADJUSTMENT_SELECT,
+        orderBy: { createdAt: 'desc' },
+      }),
+    ]);
     const settledPayoutTotal = sumMoney(settlements.map((s) => s.amount));
+    const standaloneToday = standaloneRaw.filter((a) => ymdInBookingTz(a.createdAt) === today);
+    const standaloneRange = standaloneRaw.filter((a) => {
+      const d = ymdInBookingTz(a.createdAt);
+      return d >= from && d <= to;
+    });
+    const signedAdjSum = (list: Array<{ type: string; amount: string }>) =>
+      list.reduce(
+        (acc, a) => acc.plus(a.type === 'DEDUCT' ? asDecimal(a.amount).negated() : asDecimal(a.amount)),
+        asDecimal(0)
+      );
 
     sendSuccess(
       res,
@@ -7679,15 +7743,20 @@ export const getEmployeeLedger = async (req: Request, res: Response): Promise<vo
         settledPayout: toMoney(settledPayoutTotal),
         today: {
           date: today,
-          income: toMoney(sumMoney(todayRows.map((b) => resolveProBookingPayout(b, employeeId)))),
+          income: toMoney(
+            sumMoney(todayRows.map((b) => resolveProBookingPayout(b, employeeId))).plus(signedAdjSum(standaloneToday))
+          ),
           completedOrders: todayRows.length,
         },
         range: {
           from,
           to,
-          income: toMoney(sumMoney(rangeRows.map((b) => resolveProBookingPayout(b, employeeId)))),
+          income: toMoney(
+            sumMoney(rangeRows.map((b) => resolveProBookingPayout(b, employeeId))).plus(signedAdjSum(standaloneRange))
+          ),
           completedOrders: rangeRows.length,
         },
+        standaloneAdjustments: standaloneRange,
         orders: rangeRows.map((b) => ({
           id: b.id,
           bookingNumber: b.bookingNumber,
@@ -8425,7 +8494,7 @@ export const collectEmployeeCash = async (req: Request, res: Response): Promise<
 
 /** Helper: compute an employee's all-time totalEarnings, cashUsed (unsubmitted + shortfalls), settledPayout, pendingPayout. */
 async function computeEmployeePayoutSummary(employeeId: string, hubIds: string[]) {
-  const [completed, unsubmittedCash, settlements] = await Promise.all([
+  const [completed, unsubmittedCash, settlements, standaloneAdjs] = await Promise.all([
     prisma.booking.findMany({
       where: {
         vendorId: { in: hubIds },
@@ -8459,6 +8528,10 @@ async function computeEmployeePayoutSummary(employeeId: string, hubIds: string[]
       select: { amount: true, createdAt: true },
       orderBy: { createdAt: 'desc' },
     }),
+    prisma.payoutAdjustment.findMany({
+      where: { employeeId, OR: [{ bookingId: null }, { bookingId: { isSet: false } }] },
+      select: { type: true, amount: true, createdAt: true },
+    }),
   ]);
 
   const currentMonthPrefix = ymdInBookingTz(new Date()).slice(0, 7);
@@ -8478,6 +8551,13 @@ async function computeEmployeePayoutSummary(employeeId: string, hubIds: string[]
         shortfallTotal = shortfallTotal.plus(amt);
         if (inThisMonth) monthShortfall = monthShortfall.plus(amt);
       }
+    }
+  }
+  for (const adj of standaloneAdjs) {
+    const signed = adj.type === 'DEDUCT' ? asDecimal(adj.amount).negated() : asDecimal(adj.amount);
+    netIncome = netIncome.plus(signed);
+    if (ymdInBookingTz(adj.createdAt).startsWith(currentMonthPrefix)) {
+      monthNetIncome = monthNetIncome.plus(signed);
     }
   }
   const cashMap = resolveCashAmountsById(unsubmittedCash);
