@@ -7797,6 +7797,26 @@ function encodeCashSubmitState(pin: string, confirmedAmount?: Prisma.Decimal | n
   return confirmedAmount && confirmedAmount.gt(0) ? `${pin}|${toMoney(confirmedAmount)}` : pin;
 }
 
+function isCashWriteConflict(err: any): boolean {
+  const msg = String(err?.message || '');
+  return (
+    err?.code === 'P2034' ||
+    err?.code === 112 ||
+    /write conflict|deadlock|TransientTransactionError/i.test(msg)
+  );
+}
+
+async function retryCashWriteConflict<T>(run: () => Promise<T>, attempts = 4): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await run();
+    } catch (err: any) {
+      if (attempt >= attempts || !isCashWriteConflict(err)) throw err;
+      await new Promise((r) => setTimeout(r, 150 * attempt));
+    }
+  }
+}
+
 export const confirmCashSubmitAmountSchema = z.object({
   amount: z.union([z.number(), z.string()]).transform((v) => Number(v)).refine(
     (n) => Number.isFinite(n) && n > 0,
@@ -7877,10 +7897,12 @@ export const confirmCashSubmitAmount = async (req: Request, res: Response): Prom
 
     const existing = parseCashSubmitState(emp.cashSubmitPin);
     const pin = existing?.pin || String(Math.floor(1000 + Math.random() * 9000));
-    await prisma.employeeProfile.update({
-      where: { id: emp.id },
-      data: { cashSubmitPin: encodeCashSubmitState(pin, confirmedDec) },
-    });
+    await retryCashWriteConflict(() =>
+      prisma.employeeProfile.update({
+        where: { id: emp.id },
+        data: { cashSubmitPin: encodeCashSubmitState(pin, confirmedDec) },
+      })
+    );
 
     const remainingDec = pendingTotal.minus(confirmedDec);
     if (emp.userId) {
@@ -7970,10 +7992,12 @@ export const requestCashSubmit = async (req: Request, res: Response): Promise<vo
     const pendingAmount = toMoney(sumMoney(cashOrders.map((x) => x.amt)));
     const pin = String(Math.floor(1000 + Math.random() * 9000));
 
-    await prisma.employeeProfile.update({
-      where: { id: emp.id },
-      data: { cashSubmitPin: pin },
-    });
+    await retryCashWriteConflict(() =>
+      prisma.employeeProfile.update({
+        where: { id: emp.id },
+        data: { cashSubmitPin: pin },
+      })
+    );
 
     if (emp.vendor?.userId) {
       emitCashSubmitRequest(emp.vendor.userId, {
@@ -8014,7 +8038,8 @@ export const verifyCashSubmit = async (req: Request, res: Response): Promise<voi
 
     const { pin } = req.body as z.infer<typeof verifyCashSubmitSchema>;
 
-    const result = await prisma.$transaction(async (tx) => {
+    const result = await retryCashWriteConflict(() =>
+      prisma.$transaction(async (tx) => {
       const emp = await tx.employeeProfile.findUnique({
         where: { id: actor.employeeId! },
         select: {
@@ -8049,17 +8074,20 @@ export const verifyCashSubmit = async (req: Request, res: Response): Promise<voi
         },
         select: {
           id: true,
+          vendorId: true,
           paymentMethod: true,
           cashCollectedAmount: true,
           cashCollectedAt: true,
           totalAmount: true,
+          expertPayout: true,
+          expertPayoutAdjustment: true,
         },
-        orderBy: [{ createdAt: 'asc' }],
+        orderBy: [{ createdAt: 'desc' }],
       });
 
       const collectAmounts = resolveCashAmountsById(pendingBookings);
       const toCollect = pendingBookings
-        .map((b) => ({ id: b.id, amt: collectAmounts.get(b.id) ?? asDecimal(0) }))
+        .map((b) => ({ b, amt: collectAmounts.get(b.id) ?? asDecimal(0) }))
         .filter(({ amt }) => amt.gt(0));
 
       if (toCollect.length === 0) {
@@ -8074,44 +8102,46 @@ export const verifyCashSubmit = async (req: Request, res: Response): Promise<voi
         parsedPin.confirmedAmount && parsedPin.confirmedAmount.lt(totalPending)
           ? parsedPin.confirmedAmount
           : totalPending;
+      const shortfall = totalPending.minus(targetAmount);
 
       const now = new Date();
-      if (targetAmount.gte(totalPending)) {
-        await tx.booking.updateMany({
-          where: { id: { in: pendingBookings.map((b) => b.id) }, ...CASH_NOT_SUBMITTED },
+      // Mark all pending cash bookings as submitted; any shortfall is deducted from the pro's
+      // earnings via a DEDUCT PayoutAdjustment so it flows into salary, earnings, and ledger.
+      await tx.booking.updateMany({
+        where: { id: { in: pendingBookings.map((b) => b.id) }, ...CASH_NOT_SUBMITTED },
+        data: {
+          cashSubmittedAt: now,
+          cashSubmittedByUserId: req.user!.userId,
+        },
+      });
+
+      if (shortfall.gt(0)) {
+        const anchor = toCollect[0].b;
+        const before = asDecimal(anchor.expertPayout ?? 0);
+        const after = before.minus(shortfall);
+        const netAdjustment = asDecimal(anchor.expertPayoutAdjustment ?? 0).minus(shortfall);
+
+        await tx.booking.update({
+          where: { id: anchor.id },
           data: {
-            cashSubmittedAt: now,
-            cashSubmittedByUserId: req.user!.userId,
+            expertPayout: toMoney(after),
+            expertPayoutAdjustment: toMoney(netAdjustment),
           },
         });
-      } else {
-        // Partial cash handover: settle oldest bookings fully and reduce the remaining one.
-        let left = targetAmount;
-        const fullIds: string[] = [];
-        let partialUpdate: { id: string; newRemaining: string } | null = null;
-        for (const item of toCollect) {
-          if (!left.gt(0)) break;
-          if (left.gte(item.amt)) {
-            fullIds.push(item.id);
-            left = left.minus(item.amt);
-          } else {
-            partialUpdate = { id: item.id, newRemaining: toMoney(item.amt.minus(left)) };
-            left = asDecimal(0);
-          }
-        }
-        if (fullIds.length > 0) {
-          await tx.booking.updateMany({
-            where: { id: { in: fullIds }, ...CASH_NOT_SUBMITTED },
+
+        if (anchor.vendorId) {
+          await tx.payoutAdjustment.create({
             data: {
-              cashSubmittedAt: now,
-              cashSubmittedByUserId: req.user!.userId,
+              bookingId: anchor.id,
+              employeeId: emp.id,
+              vendorId: anchor.vendorId,
+              type: 'DEDUCT',
+              amount: toMoney(shortfall),
+              remark: `Cash handover shortfall (submitted ₹${toMoney(targetAmount)} of ₹${toMoney(totalPending)})`,
+              payoutBefore: toMoney(before),
+              payoutAfter: toMoney(after),
+              createdByUserId: req.user!.userId,
             },
-          });
-        }
-        if (partialUpdate) {
-          await tx.booking.update({
-            where: { id: partialUpdate.id },
-            data: { cashCollectedAmount: partialUpdate.newRemaining },
           });
         }
       }
@@ -8121,9 +8151,11 @@ export const verifyCashSubmit = async (req: Request, res: Response): Promise<voi
         employeeName: emp.user?.name || 'Professional',
         vendorUserId: emp.vendor?.userId || null,
         collectedAmount: toMoney(targetAmount),
+        shortfallDeducted: shortfall.gt(0) ? toMoney(shortfall) : '0.00',
         collectedOrdersCount: toCollect.length,
       };
-    });
+    })
+    );
 
     // Clear the one-time PIN outside the transaction so concurrent pro GPS pings
     // updating EmployeeProfile cannot abort the handover with a Mongo write conflict.
