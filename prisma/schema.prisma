@@ -1427,6 +1427,7 @@ model ProPayoutSettlement {
   employeeId   String
   employee     EmployeeProfile @relation(fields: [employeeId], references: [id], onDelete: Cascade)
   amount       String
+  proofImage   String?
   paidByUserId String
   createdAt    DateTime        @default(now())
 

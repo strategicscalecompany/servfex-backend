@@ -8438,6 +8438,7 @@ async function computeEmployeePayoutSummary(employeeId: string, hubIds: string[]
         expertPayout: true,
         leadPayoutAmount: true,
         helperPayoutAmount: true,
+        updatedAt: true,
         payoutAdjustments: { select: { type: true, amount: true, remark: true } },
       },
     }),
@@ -8455,28 +8456,48 @@ async function computeEmployeePayoutSummary(employeeId: string, hubIds: string[]
     }),
     prisma.proPayoutSettlement.findMany({
       where: { employeeId },
-      select: { amount: true },
+      select: { amount: true, createdAt: true },
+      orderBy: { createdAt: 'desc' },
     }),
   ]);
 
+  const currentMonthPrefix = ymdInBookingTz(new Date()).slice(0, 7);
   let netIncome = asDecimal(0);
   let shortfallTotal = asDecimal(0);
+  let monthNetIncome = asDecimal(0);
+  let monthShortfall = asDecimal(0);
   for (const b of completed) {
-    netIncome = netIncome.plus(resolveProBookingPayout(b, employeeId));
+    const share = resolveProBookingPayout(b, employeeId);
+    netIncome = netIncome.plus(share);
+    const bYmd = ymdInBookingTz(b.updatedAt || new Date());
+    const inThisMonth = bYmd.startsWith(currentMonthPrefix);
+    if (inThisMonth) monthNetIncome = monthNetIncome.plus(share);
     for (const adj of b.payoutAdjustments) {
       if (adj.type === 'DEDUCT' && /^Cash handover shortfall/i.test((adj.remark || '').trim())) {
-        shortfallTotal = shortfallTotal.plus(asDecimal(adj.amount));
+        const amt = asDecimal(adj.amount);
+        shortfallTotal = shortfallTotal.plus(amt);
+        if (inThisMonth) monthShortfall = monthShortfall.plus(amt);
       }
     }
   }
   const cashMap = resolveCashAmountsById(unsubmittedCash);
   const unsubmittedTotal = sumMoney([...cashMap.values()]);
   const totalEarnings = netIncome.plus(shortfallTotal);
+  const monthEarnings = monthNetIncome.plus(monthShortfall);
   const cashUsed = unsubmittedTotal.plus(shortfallTotal);
   const settledPayout = sumMoney(settlements.map((s) => s.amount));
   const pendingPayout = Prisma.Decimal.max(asDecimal(0), totalEarnings.minus(settledPayout).minus(cashUsed));
+  const lastSettlement = settlements.length > 0 ? settlements[0] : null;
 
-  return { totalEarnings, cashUsed, settledPayout, pendingPayout };
+  return {
+    totalEarnings,
+    monthEarnings,
+    cashUsed,
+    settledPayout,
+    pendingPayout,
+    lastPayoutAmount: lastSettlement ? lastSettlement.amount : null,
+    lastPayoutAt: lastSettlement ? lastSettlement.createdAt.toISOString() : null,
+  };
 }
 
 /** Provider: list hub employees and their pending payout to be paid (GET /vendor/payouts). */
@@ -8513,9 +8534,12 @@ export const getHubPayouts = async (req: Request, res: Response): Promise<void> 
           name: emp.user?.name || 'Technician',
           phone: emp.user?.phone || '',
           totalEarnings: toMoney(s.totalEarnings),
+          monthEarnings: toMoney(s.monthEarnings),
           cashUsed: toMoney(s.cashUsed),
           settledPayout: toMoney(s.settledPayout),
           pendingPayout: toMoney(s.pendingPayout),
+          lastPayoutAmount: s.lastPayoutAmount,
+          lastPayoutAt: s.lastPayoutAt,
           activePin: parsed?.pin || null,
           activeAmount: parsed?.confirmedAmount || null,
         };
@@ -8658,6 +8682,92 @@ export const verifyEmployeePayout = async (req: Request, res: Response): Promise
     });
 
     sendSuccess(res, { employeeId: emp.id, paidAmount, settledPayout }, 200);
+  } catch (err: any) {
+    sendError(res, err.code || 'INTERNAL_SERVER_ERROR', err.message, err.status || 500);
+  }
+};
+
+/** Provider: directly settle a full or partial payout with mandatory proof image (POST /vendor/payouts/:employeeId/settle). */
+export const settleEmployeePayout = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const actor = await resolvePortalActor(req.user!.userId);
+    if (!actor.isVendor && !actor.isManager) {
+      sendError(res, 'FORBIDDEN', 'Only hub partner or operations manager can settle payouts', 403);
+      return;
+    }
+    const { hubIds } = await scopedHubIdsForActor(actor, readRequestedHubVendorId(req));
+    const employeeId = String(req.params.employeeId || '').trim();
+    const emp = await prisma.employeeProfile.findFirst({
+      where: { id: employeeId, vendorId: { in: hubIds } },
+      select: { id: true, userId: true, vendorId: true, user: { select: { name: true } } },
+    });
+    if (!emp) {
+      sendError(res, 'NOT_FOUND', 'Employee not found in your hub', 404);
+      return;
+    }
+
+    const proofImage = String(req.body?.proofImage || '').trim();
+    if (!proofImage) {
+      sendError(res, 'BAD_REQUEST', 'Payment proof image is required', 400);
+      return;
+    }
+
+    const summary = await computeEmployeePayoutSummary(emp.id, hubIds);
+    const rawAmount = req.body?.amount;
+    const payAmt = rawAmount !== undefined && rawAmount !== null && String(rawAmount).trim() !== ''
+      ? asDecimal(String(rawAmount))
+      : summary.pendingPayout;
+    if (payAmt.lte(0)) {
+      sendError(res, 'BAD_REQUEST', 'Amount must be greater than 0', 400);
+      return;
+    }
+    if (payAmt.gt(summary.pendingPayout.plus(0.01))) {
+      sendError(res, 'BAD_REQUEST', `Amount cannot exceed current payout balance (₹${toMoney(summary.pendingPayout)})`, 400);
+      return;
+    }
+
+    const amountStr = toMoney(payAmt);
+    const created = await prisma.proPayoutSettlement.create({
+      data: {
+        vendorId: emp.vendorId,
+        employeeId: emp.id,
+        amount: amountStr,
+        proofImage,
+        paidByUserId: req.user!.userId,
+      },
+      select: { id: true, createdAt: true },
+    });
+
+    const allSettlements = await prisma.proPayoutSettlement.findMany({
+      where: { employeeId: emp.id },
+      select: { amount: true },
+    });
+    const settledPayout = toMoney(sumMoney(allSettlements.map((s) => s.amount)));
+
+    emitPayoutCompleted([emp.userId, req.user!.userId], {
+      employeeId: emp.id,
+      employeeName: emp.user?.name || 'Technician',
+      amount: amountStr,
+      settledPayout,
+    });
+
+    void sendPushToUserIds([emp.userId], {
+      title: 'Payout Received',
+      body: `₹${amountStr} has been settled to your account.`,
+      data: { type: 'PAYOUT_SETTLED', amount: amountStr, settledPayout },
+    });
+
+    sendSuccess(
+      res,
+      {
+        settlementId: created.id,
+        employeeId: emp.id,
+        amount: amountStr,
+        settledPayout,
+        paidAt: created.createdAt.toISOString(),
+      },
+      200
+    );
   } catch (err: any) {
     sendError(res, err.code || 'INTERNAL_SERVER_ERROR', err.message, err.status || 500);
   }
