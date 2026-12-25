@@ -7579,6 +7579,53 @@ function resolveBookingCashAmount(b: {
   return asDecimal(0);
 }
 
+/** Mongo: never-submitted bookings have no cashSubmittedAt field, which `null` alone does not match. */
+const CASH_NOT_SUBMITTED = {
+  OR: [{ cashSubmittedAt: null }, { cashSubmittedAt: { isSet: false } }],
+} satisfies Prisma.BookingWhereInput;
+
+type CashBookingRow = {
+  id: string;
+  paymentMethod?: string | null;
+  cashCollectedAmount?: string | null;
+  cashCollectedAt?: Date | null;
+  totalAmount?: string | null;
+};
+
+/**
+ * Visit-chain cash is stamped on every sibling with the combined amount and one timestamp.
+ * Split it back per booking (or count it once) so the visit is not counted N times.
+ */
+function resolveCashAmountsById(rows: CashBookingRow[]): Map<string, Prisma.Decimal> {
+  const out = new Map<string, Prisma.Decimal>();
+  const groups = new Map<string, CashBookingRow[]>();
+  for (const b of rows) {
+    const collected = asDecimal(b.cashCollectedAmount);
+    if (b.cashCollectedAt && collected.gt(0)) {
+      const key = `${b.cashCollectedAt.getTime()}|${collected.toFixed(2)}`;
+      const list = groups.get(key) || [];
+      list.push(b);
+      groups.set(key, list);
+    } else {
+      out.set(b.id, resolveBookingCashAmount(b));
+    }
+  }
+  for (const members of groups.values()) {
+    if (members.length === 1) {
+      out.set(members[0].id, resolveBookingCashAmount(members[0]));
+      continue;
+    }
+    const collected = asDecimal(members[0].cashCollectedAmount);
+    const totalsSum = sumMoney(members.map((m) => asDecimal(m.totalAmount)));
+    if (totalsSum.eq(collected)) {
+      for (const m of members) out.set(m.id, asDecimal(m.totalAmount));
+    } else {
+      members.forEach((m, idx) => out.set(m.id, idx === 0 ? collected : asDecimal(0)));
+    }
+  }
+  return out;
+}
+
 /** Pro: pending cash to submit to hub + 4-digit PIN (GET /vendor/cash-flow/my-pending). */
 export const getMyPendingCash = async (req: Request, res: Response): Promise<void> => {
   try {
@@ -7592,8 +7639,10 @@ export const getMyPendingCash = async (req: Request, res: Response): Promise<voi
       where: {
         employeeId: actor.employeeId,
         status: 'COMPLETED',
-        cashSubmittedAt: null,
-        OR: [{ paymentMethod: 'CASH' }, { cashCollectedAmount: { not: null } }],
+        AND: [
+          CASH_NOT_SUBMITTED,
+          { OR: [{ paymentMethod: 'CASH' }, { cashCollectedAmount: { not: null } }] },
+        ],
       },
       select: {
         id: true,
@@ -7601,6 +7650,7 @@ export const getMyPendingCash = async (req: Request, res: Response): Promise<voi
         scheduledDate: true,
         paymentMethod: true,
         cashCollectedAmount: true,
+        cashCollectedAt: true,
         totalAmount: true,
         service: { select: { name: true } },
         package: { select: { name: true } },
@@ -7608,8 +7658,9 @@ export const getMyPendingCash = async (req: Request, res: Response): Promise<voi
       orderBy: [{ scheduledDate: 'desc' }, { createdAt: 'desc' }],
     });
 
+    const amounts = resolveCashAmountsById(bookings);
     const cashOrders = bookings
-      .map((b) => ({ b, amt: resolveBookingCashAmount(b) }))
+      .map((b) => ({ b, amt: amounts.get(b.id) ?? asDecimal(0) }))
       .filter(({ amt }) => amt.gt(0));
 
     const pendingAmount = sumMoney(cashOrders.map(({ amt }) => amt));
@@ -7679,24 +7730,28 @@ export const getHubCashFlow = async (req: Request, res: Response): Promise<void>
         where: {
           vendorId: { in: hubIds },
           status: 'COMPLETED',
-          cashSubmittedAt: null,
           employeeId: { not: null },
-          OR: [{ paymentMethod: 'CASH' }, { cashCollectedAmount: { not: null } }],
+          AND: [
+            CASH_NOT_SUBMITTED,
+            { OR: [{ paymentMethod: 'CASH' }, { cashCollectedAmount: { not: null } }] },
+          ],
         },
         select: {
           id: true,
           employeeId: true,
           paymentMethod: true,
           cashCollectedAmount: true,
+          cashCollectedAt: true,
           totalAmount: true,
         },
       }),
     ]);
 
+    const hubAmounts = resolveCashAmountsById(pendingBookings);
     const byEmp = new Map<string, { amount: Prisma.Decimal; count: number }>();
     for (const b of pendingBookings) {
       if (!b.employeeId) continue;
-      const amt = resolveBookingCashAmount(b);
+      const amt = hubAmounts.get(b.id) ?? asDecimal(0);
       if (!amt.gt(0)) continue;
       const prev = byEmp.get(b.employeeId) || { amount: asDecimal(0), count: 0 };
       byEmp.set(b.employeeId, { amount: prev.amount.plus(amt), count: prev.count + 1 });
@@ -7776,19 +7831,23 @@ export const collectEmployeeCash = async (req: Request, res: Response): Promise<
           employeeId,
           vendorId: { in: hubIds },
           status: 'COMPLETED',
-          cashSubmittedAt: null,
-          OR: [{ paymentMethod: 'CASH' }, { cashCollectedAmount: { not: null } }],
+          AND: [
+            CASH_NOT_SUBMITTED,
+            { OR: [{ paymentMethod: 'CASH' }, { cashCollectedAmount: { not: null } }] },
+          ],
         },
         select: {
           id: true,
           paymentMethod: true,
           cashCollectedAmount: true,
+          cashCollectedAt: true,
           totalAmount: true,
         },
       });
 
+      const collectAmounts = resolveCashAmountsById(pendingBookings);
       const toCollect = pendingBookings
-        .map((b) => ({ id: b.id, amt: resolveBookingCashAmount(b) }))
+        .map((b) => ({ id: b.id, amt: collectAmounts.get(b.id) ?? asDecimal(0) }))
         .filter(({ amt }) => amt.gt(0));
 
       if (toCollect.length === 0) {
@@ -7800,7 +7859,7 @@ export const collectEmployeeCash = async (req: Request, res: Response): Promise<
 
       const now = new Date();
       await tx.booking.updateMany({
-        where: { id: { in: toCollect.map((x) => x.id) }, cashSubmittedAt: null },
+        where: { id: { in: pendingBookings.map((b) => b.id) }, ...CASH_NOT_SUBMITTED },
         data: {
           cashSubmittedAt: now,
           cashSubmittedByUserId: req.user!.userId,
