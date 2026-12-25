@@ -79,6 +79,9 @@ import {
   getEmployeeLedger,
   getMyPendingCash,
   getHubCashFlow,
+  requestCashSubmit,
+  verifyCashSubmit,
+  verifyCashSubmitSchema,
   collectEmployeeCash,
   collectEmployeeCashSchema,
 } from '../controllers/vendor-portal.controller';
@@ -261,6 +264,12 @@ router.get('/employees/:id/ledger', getEmployeeLedger);
 
 // Cash Flow (Pro Submit Cash + Partner Cash Collection with 4-digit PIN)
 router.get('/cash-flow/my-pending', getMyPendingCash);
+router.post('/cash-flow/request-submit', requestCashSubmit);
+router.post(
+  '/cash-flow/verify-submit',
+  validate(verifyCashSubmitSchema),
+  verifyCashSubmit
+);
 router.get('/cash-flow', getHubCashFlow);
 router.post(
   '/cash-flow/:employeeId/collect',

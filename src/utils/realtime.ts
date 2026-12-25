@@ -313,3 +313,47 @@ export async function emitBookingRefresh(
     logger.warn({ err }, 'Failed to refresh booking realtime event');
   }
 }
+
+/** Notify the hub partner in real time when a pro taps Submit Cash (shows name, amount, and 4-digit PIN). */
+export const emitCashSubmitRequest = (
+  vendorUserId: string,
+  payload: {
+    employeeId: string;
+    employeeName: string;
+    employeePhone: string;
+    pendingAmount: string;
+    pendingOrdersCount: number;
+    pin: string;
+  }
+): void => {
+  if (!ioInstance || !vendorUserId) return;
+  try {
+    ioInstance.to(`user:${vendorUserId}`).emit('cash:submit-request', {
+      ...payload,
+      at: Date.now(),
+    });
+  } catch (err) {
+    logger.warn({ err, vendorUserId }, 'Failed to emit cash:submit-request');
+  }
+};
+
+/** Notify the hub partner when the pro finishes verifying the 4-digit cash handover PIN. */
+export const emitCashSubmitted = (
+  vendorUserId: string,
+  payload: {
+    employeeId: string;
+    employeeName: string;
+    collectedAmount: string;
+    collectedOrdersCount: number;
+  }
+): void => {
+  if (!ioInstance || !vendorUserId) return;
+  try {
+    ioInstance.to(`user:${vendorUserId}`).emit('cash:submitted', {
+      ...payload,
+      at: Date.now(),
+    });
+  } catch (err) {
+    logger.warn({ err, vendorUserId }, 'Failed to emit cash:submitted');
+  }
+};
