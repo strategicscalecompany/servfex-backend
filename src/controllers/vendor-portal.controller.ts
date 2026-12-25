@@ -1788,19 +1788,42 @@ export const getManagerDashboard = async (req: Request, res: Response): Promise<
         ? 100
         : Number(asDecimal(resolved).div(complaintsCount).times(100).toFixed(1));
 
-    const crewIds = crewToday.map((c) => c.id);
     const completedTodayByEmployee = new Map<string, number>();
-    if (crewIds.length > 0) {
-      const todayKey = startOfToday.toISOString().slice(0, 10);
-      const completedToday = await prisma.booking.findMany({
-        where: {
-          vendorId: { in: hubIds },
-          status: 'COMPLETED',
-          scheduledDate: todayKey,
-          OR: [{ employeeId: { in: crewIds } }, { helperEmployeeId: { in: crewIds } }],
+    const completedToday = await prisma.booking.findMany({
+      where: {
+        vendorId: { in: hubIds },
+        status: 'COMPLETED',
+        scheduledDate: ymdInBookingTz(),
+      },
+      select: { employeeId: true, helperEmployeeId: true },
+    });
+    // Pros who finished jobs today belong on the crew list even without a hub check-in today.
+    const knownCrewIds = new Set(crewToday.map((c) => c.id));
+    const workedTodayIds = [
+      ...new Set(
+        completedToday.flatMap((b) => [b.employeeId, b.helperEmployeeId]).filter((id): id is string => Boolean(id))
+      ),
+    ].filter((id) => !knownCrewIds.has(id));
+    if (workedTodayIds.length > 0) {
+      const extraCrew = await prisma.employeeProfile.findMany({
+        where: { id: { in: workedTodayIds }, user: { deletedAt: null } },
+        select: {
+          id: true,
+          hubCheckedInAt: true,
+          hubCheckedOutAt: true,
+          lastHubCheckInAt: true,
+          lastHubCheckOutAt: true,
+          lateWorkerFlaggedAt: true,
+          lateCheckInRequestedAt: true,
+          postShiftReturnDeadlineAt: true,
+          completedJobs: true,
+          user: { select: { name: true, phone: true, status: true } },
         },
-        select: { employeeId: true, helperEmployeeId: true },
       });
+      crewToday.push(...extraCrew);
+    }
+    const crewIds = crewToday.map((c) => c.id);
+    if (crewIds.length > 0) {
       for (const b of completedToday) {
         if (b.employeeId && crewIds.includes(b.employeeId)) {
           completedTodayByEmployee.set(
@@ -2604,7 +2627,8 @@ export const getVendorOrders = async (req: Request, res: Response): Promise<void
     const { user, isVendor, isManager, employeeId, isSalesManager } = actor;
     // Experts need every assigned booking (any scheduled date) — allow a higher page size.
     const isExpertViewer = Boolean(user?.employeeProfile && !isVendor && !isManager && !isSalesManager);
-    const maxLimit = isExpertViewer ? 500 : 100;
+    const isHubViewer = isVendor || isManager;
+    const maxLimit = isExpertViewer || isHubViewer ? 500 : 100;
     const defaultLimit = isExpertViewer ? 500 : 20;
     const limit = Math.min(
       Math.max(parseInt(String(req.query.limit || String(defaultLimit)), 10) || defaultLimit, 1),
@@ -2662,13 +2686,17 @@ export const getVendorOrders = async (req: Request, res: Response): Promise<void
       where.status = statusQuery as BookingStatus;
     }
 
-    const orders = await prisma.booking.findMany({
+    // Hub lists keep the newest window (today's jobs must never fall off a capped page), returned oldest-first.
+    const fetched = await prisma.booking.findMany({
       where,
       take: limit,
       skip,
-      orderBy: [{ scheduledDate: 'asc' }, { createdAt: 'asc' }],
+      orderBy: isHubViewer
+        ? [{ scheduledDate: 'desc' }, { createdAt: 'desc' }]
+        : [{ scheduledDate: 'asc' }, { createdAt: 'asc' }],
       include: ORDER_LIST_INCLUDE_SLIM,
     });
+    const orders = isHubViewer ? fetched.reverse() : fetched;
 
     const viewer = {
       isVendor,
@@ -4141,10 +4169,54 @@ export const getVendorEmployees = async (req: Request, res: Response): Promise<v
     const startOfToday = new Date();
     startOfToday.setHours(0, 0, 0, 0);
 
+    // Same windows/rules as the pro's own ledger: IST scheduledDate, today / last 7 / last 30 days.
+    const statsToday = ymdInBookingTz();
+    const [sy, sm, sd] = statsToday.split('-').map(Number);
+    const ymdDaysAgo = (n: number) => new Date(Date.UTC(sy, sm - 1, sd - n)).toISOString().slice(0, 10);
+    const statsWeekFrom = ymdDaysAgo(6);
+    const statsMonthFrom = ymdDaysAgo(29);
+    const employeeIds = employees.map((e) => e.id);
+    const statsRows =
+      employeeIds.length > 0
+        ? await prisma.booking.findMany({
+            where: {
+              status: 'COMPLETED',
+              scheduledDate: { gte: statsMonthFrom, lte: statsToday },
+              OR: [{ employeeId: { in: employeeIds } }, { helperEmployeeId: { in: employeeIds } }],
+            },
+            select: { employeeId: true, helperEmployeeId: true, scheduledDate: true, expertPayout: true },
+          })
+        : [];
+    type PeriodStats = { orders: number; earnings: Prisma.Decimal };
+    const emptyStats = (): Record<'today' | 'week' | 'month', PeriodStats> => ({
+      today: { orders: 0, earnings: asDecimal(0) },
+      week: { orders: 0, earnings: asDecimal(0) },
+      month: { orders: 0, earnings: asDecimal(0) },
+    });
+    const statsByEmployee = new Map<string, ReturnType<typeof emptyStats>>();
+    const addStat = (empId: string, date: string, payout: Prisma.Decimal) => {
+      const s = statsByEmployee.get(empId) || emptyStats();
+      const buckets: PeriodStats[] = [s.month];
+      if (date >= statsWeekFrom) buckets.push(s.week);
+      if (date === statsToday) buckets.push(s.today);
+      for (const bucket of buckets) {
+        bucket.orders += 1;
+        bucket.earnings = bucket.earnings.plus(payout);
+      }
+      statsByEmployee.set(empId, s);
+    };
+    for (const b of statsRows) {
+      if (b.employeeId) addStat(b.employeeId, b.scheduledDate, asDecimal(b.expertPayout ?? 0));
+      if (b.helperEmployeeId && b.helperEmployeeId !== b.employeeId) {
+        addStat(b.helperEmployeeId, b.scheduledDate, asDecimal(0));
+      }
+    }
+
     sendSuccess(
       res,
       {
         employees: employees.map((emp) => {
+          const stats = statsByEmployee.get(emp.id) || emptyStats();
           const checkedIn = Boolean(emp.hubCheckedInAt);
           const checkedOutToday =
             !checkedIn &&
@@ -4178,6 +4250,12 @@ export const getVendorEmployees = async (req: Request, res: Response): Promise<v
             lastLatitude: emp.lastLatitude ?? null,
             lastLongitude: emp.lastLongitude ?? null,
             lastLocationAt: emp.lastLocationAt ?? null,
+            ordersToday: stats.today.orders,
+            ordersWeek: stats.week.orders,
+            ordersMonth: stats.month.orders,
+            earningsToday: toMoney(stats.today.earnings),
+            earningsWeek: toMoney(stats.week.earnings),
+            earningsMonth: toMoney(stats.month.earnings),
           };
         }),
         houseOfMasters,
