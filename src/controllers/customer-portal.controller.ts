@@ -994,6 +994,15 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
             httpStatus: 409,
           });
         }
+        // Lock crew docs first: pro GPS pings write EmployeeProfile every few seconds, and a
+        // late in-transaction write to the same doc aborts the claim with a Mongo write conflict.
+        const crewLockAt = new Date();
+        for (const crewId of claimedCrewIds) {
+          await tx.employeeProfile.update({
+            where: { id: crewId },
+            data: { lastAssignedAt: crewLockAt },
+          });
+        }
       }
 
       const createStatus =
