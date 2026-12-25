@@ -2535,6 +2535,28 @@ function resolveHubManagerPhone(order: any): string {
   return String(order?.vendor?.user?.phone || '').trim();
 }
 
+/** Per-pro payout share on a booking (lead vs helper when split, else full expertPayout). */
+function resolveProBookingPayout(
+  b: {
+    employeeId?: string | null;
+    helperEmployeeId?: string | null;
+    expertPayout?: string | null;
+    leadPayoutAmount?: string | null;
+    helperPayoutAmount?: string | null;
+  },
+  empId: string
+): Prisma.Decimal {
+  const isHelper = Boolean(b.helperEmployeeId && b.helperEmployeeId === empId && b.employeeId !== empId);
+  const hasSplit = Boolean(b.helperEmployeeId && b.helperEmployeeId !== b.employeeId);
+  if (isHelper) {
+    return asDecimal(b.helperPayoutAmount ?? 0);
+  }
+  if (hasSplit && b.leadPayoutAmount != null && asDecimal(b.leadPayoutAmount).gt(0)) {
+    return asDecimal(b.leadPayoutAmount);
+  }
+  return asDecimal(b.expertPayout ?? 0);
+}
+
 function sanitizeOrderForViewer(order: any, viewer: { isVendor: boolean; employeeId?: string; isManager?: boolean }) {
   if (!order) return order;
   const withoutOtp = stripStartOtp(order);
@@ -2550,6 +2572,10 @@ function sanitizeOrderForViewer(order: any, viewer: { isVendor: boolean; employe
 
   const exactAllowed = canSeeExactLocation(role, order.status);
   const hideCustomerContact = !viewer.isVendor && !viewer.isManager;
+  const proShareOverride =
+    !viewer.isVendor && !viewer.isManager && isAssigned && viewer.employeeId && order.helperEmployeeId
+      ? { expertPayout: toMoney(resolveProBookingPayout(order, viewer.employeeId)) }
+      : {};
 
   const sanitizedCustomer = hideCustomerContact && order.customer
     ? {
@@ -2592,7 +2618,7 @@ function sanitizeOrderForViewer(order: any, viewer: { isVendor: boolean; employe
   };
 
   if (exactAllowed) {
-    return stripStartOtp({ ...withoutOtp, customer: sanitizedCustomer, hubManagerPhone, ...scheduleFlags });
+    return stripStartOtp({ ...withoutOtp, ...proShareOverride, customer: sanitizedCustomer, hubManagerPhone, ...scheduleFlags });
   }
 
   const sanitizedAddress = order.address
@@ -2608,6 +2634,7 @@ function sanitizeOrderForViewer(order: any, viewer: { isVendor: boolean; employe
 
   return stripStartOtp({
     ...withoutOtp,
+    ...proShareOverride,
     address: sanitizedAddress,
     customer: sanitizedCustomer,
     serviceLatitude: approximateCoordinate(order.serviceLatitude),
@@ -4184,7 +4211,14 @@ export const getVendorEmployees = async (req: Request, res: Response): Promise<v
               scheduledDate: { gte: statsMonthFrom, lte: statsToday },
               OR: [{ employeeId: { in: employeeIds } }, { helperEmployeeId: { in: employeeIds } }],
             },
-            select: { employeeId: true, helperEmployeeId: true, scheduledDate: true, expertPayout: true },
+            select: {
+              employeeId: true,
+              helperEmployeeId: true,
+              scheduledDate: true,
+              expertPayout: true,
+              leadPayoutAmount: true,
+              helperPayoutAmount: true,
+            },
           })
         : [];
     type PeriodStats = { orders: number; earnings: Prisma.Decimal };
@@ -4206,9 +4240,9 @@ export const getVendorEmployees = async (req: Request, res: Response): Promise<v
       statsByEmployee.set(empId, s);
     };
     for (const b of statsRows) {
-      if (b.employeeId) addStat(b.employeeId, b.scheduledDate, asDecimal(b.expertPayout ?? 0));
+      if (b.employeeId) addStat(b.employeeId, b.scheduledDate, resolveProBookingPayout(b, b.employeeId));
       if (b.helperEmployeeId && b.helperEmployeeId !== b.employeeId) {
-        addStat(b.helperEmployeeId, b.scheduledDate, asDecimal(0));
+        addStat(b.helperEmployeeId, b.scheduledDate, resolveProBookingPayout(b, b.helperEmployeeId));
       }
     }
 
@@ -7596,18 +7630,24 @@ export const getEmployeeLedger = async (req: Request, res: Response): Promise<vo
 
     const completed = await prisma.booking.findMany({
       where: {
-        employeeId,
         ...(hubIds ? { vendorId: { in: hubIds } } : {}),
         status: 'COMPLETED',
-        OR: [{ scheduledDate: { gte: from, lte: to } }, { scheduledDate: today }],
+        AND: [
+          { OR: [{ employeeId }, { helperEmployeeId: employeeId }] },
+          { OR: [{ scheduledDate: { gte: from, lte: to } }, { scheduledDate: today }] },
+        ],
       },
       select: {
         id: true,
         bookingNumber: true,
+        employeeId: true,
+        helperEmployeeId: true,
         scheduledDate: true,
         scheduledTimeSlot: true,
         totalAmount: true,
         expertPayout: true,
+        leadPayoutAmount: true,
+        helperPayoutAmount: true,
         expertPayoutAdjustment: true,
         service: { select: { name: true } },
         package: { select: { name: true } },
@@ -7631,13 +7671,13 @@ export const getEmployeeLedger = async (req: Request, res: Response): Promise<vo
         },
         today: {
           date: today,
-          income: toMoney(sumMoney(todayRows.map((b) => b.expertPayout ?? 0))),
+          income: toMoney(sumMoney(todayRows.map((b) => resolveProBookingPayout(b, employeeId)))),
           completedOrders: todayRows.length,
         },
         range: {
           from,
           to,
-          income: toMoney(sumMoney(rangeRows.map((b) => b.expertPayout ?? 0))),
+          income: toMoney(sumMoney(rangeRows.map((b) => resolveProBookingPayout(b, employeeId)))),
           completedOrders: rangeRows.length,
         },
         orders: rangeRows.map((b) => ({
@@ -7648,7 +7688,7 @@ export const getEmployeeLedger = async (req: Request, res: Response): Promise<vo
           scheduledDate: b.scheduledDate,
           scheduledTimeSlot: b.scheduledTimeSlot,
           totalAmount: toMoney(b.totalAmount),
-          expertPayout: toMoney(b.expertPayout),
+          expertPayout: toMoney(resolveProBookingPayout(b, employeeId)),
           expertPayoutAdjustment: toMoney(b.expertPayoutAdjustment),
           payoutAdjustments: b.payoutAdjustments,
         })),
