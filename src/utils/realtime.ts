@@ -337,6 +337,27 @@ export const emitCashSubmitRequest = (
   }
 };
 
+/** Notify the pro in real time when the hub partner confirms/edits the cash submission amount. */
+export const emitCashAmountConfirmed = (
+  employeeUserId: string,
+  payload: {
+    employeeId: string;
+    confirmedAmount: string;
+    pendingAmount: string;
+    remainingAmount: string;
+  }
+): void => {
+  if (!ioInstance || !employeeUserId) return;
+  try {
+    ioInstance.to(`user:${employeeUserId}`).emit('cash:amount-confirmed', {
+      ...payload,
+      at: Date.now(),
+    });
+  } catch (err) {
+    logger.warn({ err, employeeUserId }, 'Failed to emit cash:amount-confirmed');
+  }
+};
+
 /** Notify the hub partner when the pro finishes verifying the 4-digit cash handover PIN. */
 export const emitCashSubmitted = (
   vendorUserId: string,

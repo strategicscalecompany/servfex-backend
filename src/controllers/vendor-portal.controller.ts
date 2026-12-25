@@ -7,6 +7,7 @@ import {
   emitBookingEvent,
   emitUserEvent,
   emitCashSubmitRequest,
+  emitCashAmountConfirmed,
   emitCashSubmitted,
 } from '../utils/realtime';
 import {
@@ -7758,7 +7759,7 @@ export const getHubCashFlow = async (req: Request, res: Response): Promise<void>
         phone: emp.user?.phone || '',
         pendingAmount: toMoney(entry.amount),
         pendingOrdersCount: entry.count,
-        activePin: entry.amount.gt(0) ? emp.cashSubmitPin || null : null,
+        activePin: entry.amount.gt(0) ? parseCashSubmitState(emp.cashSubmitPin)?.pin || null : null,
       };
     });
 
@@ -7769,6 +7770,136 @@ export const getHubCashFlow = async (req: Request, res: Response): Promise<void>
       {
         totalCashPending: toMoney(totalPending),
         employees: items,
+      },
+      200
+    );
+  } catch (err: any) {
+    sendError(res, err.code || 'INTERNAL_SERVER_ERROR', err.message, err.status || 500);
+  }
+};
+
+/** Encodes optional provider-confirmed partial amount alongside the 4-digit PIN (e.g. "4764|2000.00"). */
+function parseCashSubmitState(raw: string | null | undefined): {
+  pin: string;
+  confirmedAmount: Prisma.Decimal | null;
+} | null {
+  if (!raw) return null;
+  const [pinPart, amtPart] = String(raw).split('|');
+  if (!pinPart || !/^\d{4}$/.test(pinPart)) return null;
+  if (amtPart && /^\d+(\.\d{1,2})?$/.test(amtPart)) {
+    const dec = asDecimal(amtPart);
+    if (dec.gt(0)) return { pin: pinPart, confirmedAmount: dec };
+  }
+  return { pin: pinPart, confirmedAmount: null };
+}
+
+function encodeCashSubmitState(pin: string, confirmedAmount?: Prisma.Decimal | null): string {
+  return confirmedAmount && confirmedAmount.gt(0) ? `${pin}|${toMoney(confirmedAmount)}` : pin;
+}
+
+export const confirmCashSubmitAmountSchema = z.object({
+  amount: z.union([z.number(), z.string()]).transform((v) => Number(v)).refine(
+    (n) => Number.isFinite(n) && n > 0,
+    'Amount must be greater than 0'
+  ),
+});
+
+/**
+ * Partner: confirm or reduce the cash handover amount before sharing the 4-digit PIN with the pro
+ * (POST /vendor/cash-flow/:employeeId/confirm-amount). Emits the confirmed amount to the pro in real time.
+ */
+export const confirmCashSubmitAmount = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const actor = await resolvePortalActor(req.user!.userId);
+    if (!actor.isVendor) {
+      sendError(res, 'FORBIDDEN', 'Only the hub partner can confirm cash submission amount', 403);
+      return;
+    }
+    let hubIds: string[];
+    try {
+      ({ hubIds } = await scopedHubIdsForActor(actor, readRequestedHubVendorId(req)));
+    } catch (scopeErr: any) {
+      sendError(res, scopeErr.code || 'FORBIDDEN', scopeErr.message, scopeErr.status || 403);
+      return;
+    }
+
+    const employeeId = req.params.employeeId as string;
+    const { amount } = req.body as z.infer<typeof confirmCashSubmitAmountSchema>;
+    const confirmedDec = asDecimal(amount.toFixed(2));
+
+    const [emp, bookings] = await Promise.all([
+      prisma.employeeProfile.findFirst({
+        where: { id: employeeId, vendorId: { in: hubIds } },
+        select: { id: true, userId: true, cashSubmitPin: true },
+      }),
+      prisma.booking.findMany({
+        where: {
+          employeeId,
+          vendorId: { in: hubIds },
+          status: 'COMPLETED',
+          AND: [
+            CASH_NOT_SUBMITTED,
+            { OR: [{ paymentMethod: 'CASH' }, { cashCollectedAmount: { not: null } }] },
+          ],
+        },
+        select: {
+          id: true,
+          paymentMethod: true,
+          cashCollectedAmount: true,
+          cashCollectedAt: true,
+          totalAmount: true,
+        },
+      }),
+    ]);
+
+    if (!emp) {
+      sendError(res, 'NOT_FOUND', 'Employee not found in your hub', 404);
+      return;
+    }
+
+    const amounts = resolveCashAmountsById(bookings);
+    const pendingTotal = sumMoney(
+      bookings.map((b) => amounts.get(b.id) ?? asDecimal(0)).filter((a) => a.gt(0))
+    );
+    if (!pendingTotal.gt(0)) {
+      sendError(res, 'NO_PENDING_CASH', 'No pending cash for this employee', 409);
+      return;
+    }
+    if (confirmedDec.gt(pendingTotal)) {
+      sendError(
+        res,
+        'AMOUNT_EXCEEDS_PENDING',
+        `Amount cannot exceed pending cash (₹${toMoney(pendingTotal)})`,
+        400
+      );
+      return;
+    }
+
+    const existing = parseCashSubmitState(emp.cashSubmitPin);
+    const pin = existing?.pin || String(Math.floor(1000 + Math.random() * 9000));
+    await prisma.employeeProfile.update({
+      where: { id: emp.id },
+      data: { cashSubmitPin: encodeCashSubmitState(pin, confirmedDec) },
+    });
+
+    const remainingDec = pendingTotal.minus(confirmedDec);
+    if (emp.userId) {
+      emitCashAmountConfirmed(emp.userId, {
+        employeeId: emp.id,
+        confirmedAmount: toMoney(confirmedDec),
+        pendingAmount: toMoney(pendingTotal),
+        remainingAmount: toMoney(remainingDec.gt(0) ? remainingDec : asDecimal(0)),
+      });
+    }
+
+    sendSuccess(
+      res,
+      {
+        employeeId: emp.id,
+        pin,
+        confirmedAmount: toMoney(confirmedDec),
+        pendingAmount: toMoney(pendingTotal),
+        remainingAmount: toMoney(remainingDec.gt(0) ? remainingDec : asDecimal(0)),
       },
       200
     );
@@ -7899,7 +8030,8 @@ export const verifyCashSubmit = async (req: Request, res: Response): Promise<voi
           status: 404,
         });
       }
-      if (!emp.cashSubmitPin || emp.cashSubmitPin !== pin) {
+      const parsedPin = parseCashSubmitState(emp.cashSubmitPin);
+      if (!parsedPin || parsedPin.pin !== pin) {
         throw Object.assign(
           new Error("Invalid 4-digit PIN. Ask the Provider for the PIN shown on their screen."),
           { code: 'INVALID_PIN', status: 400 }
@@ -7922,6 +8054,7 @@ export const verifyCashSubmit = async (req: Request, res: Response): Promise<voi
           cashCollectedAt: true,
           totalAmount: true,
         },
+        orderBy: [{ createdAt: 'asc' }],
       });
 
       const collectAmounts = resolveCashAmountsById(pendingBookings);
@@ -7936,20 +8069,58 @@ export const verifyCashSubmit = async (req: Request, res: Response): Promise<voi
         });
       }
 
+      const totalPending = sumMoney(toCollect.map((x) => x.amt));
+      const targetAmount =
+        parsedPin.confirmedAmount && parsedPin.confirmedAmount.lt(totalPending)
+          ? parsedPin.confirmedAmount
+          : totalPending;
+
       const now = new Date();
-      await tx.booking.updateMany({
-        where: { id: { in: pendingBookings.map((b) => b.id) }, ...CASH_NOT_SUBMITTED },
-        data: {
-          cashSubmittedAt: now,
-          cashSubmittedByUserId: req.user!.userId,
-        },
-      });
+      if (targetAmount.gte(totalPending)) {
+        await tx.booking.updateMany({
+          where: { id: { in: pendingBookings.map((b) => b.id) }, ...CASH_NOT_SUBMITTED },
+          data: {
+            cashSubmittedAt: now,
+            cashSubmittedByUserId: req.user!.userId,
+          },
+        });
+      } else {
+        // Partial cash handover: settle oldest bookings fully and reduce the remaining one.
+        let left = targetAmount;
+        const fullIds: string[] = [];
+        let partialUpdate: { id: string; newRemaining: string } | null = null;
+        for (const item of toCollect) {
+          if (!left.gt(0)) break;
+          if (left.gte(item.amt)) {
+            fullIds.push(item.id);
+            left = left.minus(item.amt);
+          } else {
+            partialUpdate = { id: item.id, newRemaining: toMoney(item.amt.minus(left)) };
+            left = asDecimal(0);
+          }
+        }
+        if (fullIds.length > 0) {
+          await tx.booking.updateMany({
+            where: { id: { in: fullIds }, ...CASH_NOT_SUBMITTED },
+            data: {
+              cashSubmittedAt: now,
+              cashSubmittedByUserId: req.user!.userId,
+            },
+          });
+        }
+        if (partialUpdate) {
+          await tx.booking.update({
+            where: { id: partialUpdate.id },
+            data: { cashCollectedAmount: partialUpdate.newRemaining },
+          });
+        }
+      }
 
       return {
         employeeId: emp.id,
         employeeName: emp.user?.name || 'Professional',
         vendorUserId: emp.vendor?.userId || null,
-        collectedAmount: toMoney(sumMoney(toCollect.map((x) => x.amt))),
+        collectedAmount: toMoney(targetAmount),
         collectedOrdersCount: toCollect.length,
       };
     });
