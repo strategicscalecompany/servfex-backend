@@ -378,3 +378,47 @@ export const emitCashSubmitted = (
     logger.warn({ err, vendorUserId }, 'Failed to emit cash:submitted');
   }
 };
+
+/** Notify the pro when the provider initiates a salary payout (pro must enter the provider's PIN). */
+export const emitPayoutRequest = (
+  employeeUserId: string,
+  payload: {
+    employeeId: string;
+    providerName: string;
+    amount: string;
+  }
+): void => {
+  if (!ioInstance || !employeeUserId) return;
+  try {
+    ioInstance.to(`user:${employeeUserId}`).emit('payout:request', {
+      ...payload,
+      at: Date.now(),
+    });
+  } catch (err) {
+    logger.warn({ err, employeeUserId }, 'Failed to emit payout:request');
+  }
+};
+
+/** Notify both provider and pro when a payout PIN is verified and settled. */
+export const emitPayoutCompleted = (
+  userIds: string[],
+  payload: {
+    employeeId: string;
+    employeeName: string;
+    amount: string;
+    settledPayout: string;
+  }
+): void => {
+  if (!ioInstance) return;
+  for (const uid of userIds) {
+    if (!uid) continue;
+    try {
+      ioInstance.to(`user:${uid}`).emit('payout:completed', {
+        ...payload,
+        at: Date.now(),
+      });
+    } catch (err) {
+      logger.warn({ err, uid }, 'Failed to emit payout:completed');
+    }
+  }
+};

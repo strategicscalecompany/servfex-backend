@@ -431,6 +431,9 @@ model EmployeeProfile {
   attendanceDays        AttendanceDay[]
   /// 4-digit PIN shown on the Pro's Submit Cash card; verified by Partner on Cash Flow collect.
   cashSubmitPin         String?
+  /// Pending payout PIN|amount initiated by Provider; verified by Pro to settle payout.
+  payoutConfirmPin      String?
+  payoutSettlements     ProPayoutSettlement[]
 
   @@index([vendorId])
   @@index([isAvailable])
@@ -1416,6 +1419,19 @@ model BookingCrewMember {
   @@unique([bookingId, employeeId])
   @@index([employeeId, status])
   @@index([bookingId, status])
+}
+
+model ProPayoutSettlement {
+  id           String          @id @default(uuid()) @map("_id")
+  vendorId     String
+  employeeId   String
+  employee     EmployeeProfile @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  amount       String
+  paidByUserId String
+  createdAt    DateTime        @default(now())
+
+  @@index([employeeId, createdAt])
+  @@index([vendorId, createdAt])
 }
 
 // ==========================================

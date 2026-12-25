@@ -86,6 +86,9 @@ import {
   verifyCashSubmitSchema,
   collectEmployeeCash,
   collectEmployeeCashSchema,
+  getHubPayouts,
+  initiateEmployeePayout,
+  verifyEmployeePayout,
 } from '../controllers/vendor-portal.controller';
 import {
   availabilitySchema,
@@ -283,6 +286,10 @@ router.post(
   validate(collectEmployeeCashSchema),
   collectEmployeeCash
 );
+// Provider → Pro Payouts (PIN verified by Pro)
+router.get('/payouts', getHubPayouts);
+router.post('/payouts/:employeeId/initiate', initiateEmployeePayout);
+router.post('/payouts/verify', verifyEmployeePayout);
 router.post('/employees/:id/force-check-in', postHomForceCheckIn);
 router.post('/employees/:id/force-check-out', postHomForceCheckOut);
 router.post(

@@ -9,6 +9,8 @@ import {
   emitCashSubmitRequest,
   emitCashAmountConfirmed,
   emitCashSubmitted,
+  emitPayoutRequest,
+  emitPayoutCompleted,
 } from '../utils/realtime';
 import {
   Prisma,
@@ -7659,6 +7661,11 @@ export const getEmployeeLedger = async (req: Request, res: Response): Promise<vo
 
     const todayRows = completed.filter((b) => b.scheduledDate === today);
     const rangeRows = completed.filter((b) => b.scheduledDate >= from && b.scheduledDate <= to);
+    const settlements = await prisma.proPayoutSettlement.findMany({
+      where: { employeeId },
+      select: { amount: true },
+    });
+    const settledPayoutTotal = sumMoney(settlements.map((s) => s.amount));
 
     sendSuccess(
       res,
@@ -7669,6 +7676,7 @@ export const getEmployeeLedger = async (req: Request, res: Response): Promise<vo
           phone: employee.user?.phone || '',
           email: employee.user?.email || '',
         },
+        settledPayout: toMoney(settledPayoutTotal),
         today: {
           date: today,
           income: toMoney(sumMoney(todayRows.map((b) => resolveProBookingPayout(b, employeeId)))),
@@ -8410,6 +8418,246 @@ export const collectEmployeeCash = async (req: Request, res: Response): Promise<
       .catch(() => {});
 
     sendSuccess(res, result, 200);
+  } catch (err: any) {
+    sendError(res, err.code || 'INTERNAL_SERVER_ERROR', err.message, err.status || 500);
+  }
+};
+
+/** Helper: compute an employee's all-time totalEarnings, cashUsed (unsubmitted + shortfalls), settledPayout, pendingPayout. */
+async function computeEmployeePayoutSummary(employeeId: string, hubIds: string[]) {
+  const [completed, unsubmittedCash, settlements] = await Promise.all([
+    prisma.booking.findMany({
+      where: {
+        vendorId: { in: hubIds },
+        status: 'COMPLETED',
+        OR: [{ employeeId }, { helperEmployeeId: employeeId }],
+      },
+      select: {
+        employeeId: true,
+        helperEmployeeId: true,
+        expertPayout: true,
+        leadPayoutAmount: true,
+        helperPayoutAmount: true,
+        payoutAdjustments: { select: { type: true, amount: true, remark: true } },
+      },
+    }),
+    prisma.booking.findMany({
+      where: {
+        employeeId,
+        vendorId: { in: hubIds },
+        status: 'COMPLETED',
+        AND: [
+          CASH_NOT_SUBMITTED,
+          { OR: [{ paymentMethod: 'CASH' }, { cashCollectedAmount: { not: null } }] },
+        ],
+      },
+      select: { id: true, paymentMethod: true, cashCollectedAmount: true, cashCollectedAt: true, totalAmount: true },
+    }),
+    prisma.proPayoutSettlement.findMany({
+      where: { employeeId },
+      select: { amount: true },
+    }),
+  ]);
+
+  let netIncome = asDecimal(0);
+  let shortfallTotal = asDecimal(0);
+  for (const b of completed) {
+    netIncome = netIncome.plus(resolveProBookingPayout(b, employeeId));
+    for (const adj of b.payoutAdjustments) {
+      if (adj.type === 'DEDUCT' && /^Cash handover shortfall/i.test((adj.remark || '').trim())) {
+        shortfallTotal = shortfallTotal.plus(asDecimal(adj.amount));
+      }
+    }
+  }
+  const cashMap = resolveCashAmountsById(unsubmittedCash);
+  const unsubmittedTotal = sumMoney([...cashMap.values()]);
+  const totalEarnings = netIncome.plus(shortfallTotal);
+  const cashUsed = unsubmittedTotal.plus(shortfallTotal);
+  const settledPayout = sumMoney(settlements.map((s) => s.amount));
+  const pendingPayout = Prisma.Decimal.max(asDecimal(0), totalEarnings.minus(settledPayout).minus(cashUsed));
+
+  return { totalEarnings, cashUsed, settledPayout, pendingPayout };
+}
+
+/** Provider: list hub employees and their pending payout to be paid (GET /vendor/payouts). */
+export const getHubPayouts = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const actor = await resolvePortalActor(req.user!.userId);
+    if (!actor.isVendor && !actor.isManager) {
+      sendError(res, 'FORBIDDEN', 'Only hub partner or operations manager can view payouts', 403);
+      return;
+    }
+    const { hubIds } = await scopedHubIdsForActor(actor, readRequestedHubVendorId(req));
+    if (hubIds.length === 0) {
+      sendError(res, 'HUB_NOT_ASSIGNED', 'No hub assigned', 403);
+      return;
+    }
+
+    const employees = await prisma.employeeProfile.findMany({
+      where: { vendorId: { in: hubIds }, user: { deletedAt: null } },
+      select: {
+        id: true,
+        userId: true,
+        payoutConfirmPin: true,
+        user: { select: { name: true, phone: true } },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    const rows = await Promise.all(
+      employees.map(async (emp) => {
+        const s = await computeEmployeePayoutSummary(emp.id, hubIds);
+        const parsed = parseCashSubmitState(emp.payoutConfirmPin);
+        return {
+          employeeId: emp.id,
+          name: emp.user?.name || 'Technician',
+          phone: emp.user?.phone || '',
+          totalEarnings: toMoney(s.totalEarnings),
+          cashUsed: toMoney(s.cashUsed),
+          settledPayout: toMoney(s.settledPayout),
+          pendingPayout: toMoney(s.pendingPayout),
+          activePin: parsed?.pin || null,
+          activeAmount: parsed?.confirmedAmount || null,
+        };
+      })
+    );
+
+    rows.sort((a, b) => Number(b.pendingPayout) - Number(a.pendingPayout));
+    const totalPending = sumMoney(rows.map((r) => r.pendingPayout));
+    sendSuccess(res, { totalPending: toMoney(totalPending), employees: rows }, 200);
+  } catch (err: any) {
+    sendError(res, err.code || 'INTERNAL_SERVER_ERROR', err.message, err.status || 500);
+  }
+};
+
+/** Provider: tap Pay on an employee -> generates 4-digit PIN and sends popup to Pro (POST /vendor/payouts/:employeeId/initiate). */
+export const initiateEmployeePayout = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const actor = await resolvePortalActor(req.user!.userId);
+    if (!actor.isVendor && !actor.isManager) {
+      sendError(res, 'FORBIDDEN', 'Only hub partner or operations manager can initiate payouts', 403);
+      return;
+    }
+    const { hubIds } = await scopedHubIdsForActor(actor, readRequestedHubVendorId(req));
+    const employeeId = String(req.params.employeeId || '').trim();
+    const emp = await prisma.employeeProfile.findFirst({
+      where: { id: employeeId, vendorId: { in: hubIds } },
+      select: { id: true, userId: true, vendorId: true, user: { select: { name: true } } },
+    });
+    if (!emp) {
+      sendError(res, 'NOT_FOUND', 'Employee not found in your hub', 404);
+      return;
+    }
+
+    const summary = await computeEmployeePayoutSummary(emp.id, hubIds);
+    const rawAmount = req.body?.amount;
+    const payAmt = rawAmount !== undefined && rawAmount !== null && String(rawAmount).trim() !== ''
+      ? asDecimal(String(rawAmount))
+      : summary.pendingPayout;
+    if (payAmt.lte(0)) {
+      sendError(res, 'BAD_REQUEST', 'No pending payout to pay', 400);
+      return;
+    }
+    if (payAmt.gt(summary.pendingPayout.plus(0.01))) {
+      sendError(res, 'BAD_REQUEST', `Amount cannot exceed pending payout (₹${toMoney(summary.pendingPayout)})`, 400);
+      return;
+    }
+
+    const pin = String(Math.floor(1000 + Math.random() * 9000));
+    const amountStr = toMoney(payAmt);
+    await retryCashWriteConflict(() =>
+      prisma.employeeProfile.update({
+        where: { id: emp.id },
+        data: { payoutConfirmPin: encodeCashSubmitState(pin, payAmt) },
+      })
+    );
+
+    const providerName = actor.user?.name || 'Provider';
+    emitPayoutRequest(emp.userId, {
+      employeeId: emp.id,
+      providerName,
+      amount: amountStr,
+    });
+
+    sendSuccess(
+      res,
+      {
+        employeeId: emp.id,
+        employeeName: emp.user?.name || 'Technician',
+        amount: amountStr,
+        pin,
+      },
+      200
+    );
+  } catch (err: any) {
+    sendError(res, err.code || 'INTERNAL_SERVER_ERROR', err.message, err.status || 500);
+  }
+};
+
+/** Pro: enter the 4-digit PIN from Provider to confirm payout received (POST /vendor/payouts/verify). */
+export const verifyEmployeePayout = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const actor = await resolvePortalActor(req.user!.userId);
+    if (!actor.employeeId) {
+      sendError(res, 'FORBIDDEN', 'Only field professionals can verify payouts', 403);
+      return;
+    }
+    const pin = String(req.body?.pin || '').trim();
+    if (!/^\d{4}$/.test(pin)) {
+      sendError(res, 'BAD_REQUEST', 'Enter a valid 4-digit PIN', 400);
+      return;
+    }
+
+    const emp = await prisma.employeeProfile.findUnique({
+      where: { id: actor.employeeId },
+      select: {
+        id: true,
+        userId: true,
+        vendorId: true,
+        payoutConfirmPin: true,
+        user: { select: { name: true } },
+        vendor: { select: { userId: true } },
+      },
+    });
+    if (!emp) {
+      sendError(res, 'NOT_FOUND', 'Employee profile not found', 404);
+      return;
+    }
+
+    const state = parseCashSubmitState(emp.payoutConfirmPin);
+    if (!state || state.pin !== pin || !state.confirmedAmount) {
+      sendError(res, 'INVALID_PIN', 'Incorrect payout PIN. Check with your provider.', 400);
+      return;
+    }
+
+    const paidAmount = toMoney(state.confirmedAmount);
+    await prisma.proPayoutSettlement.create({
+      data: {
+        vendorId: emp.vendorId,
+        employeeId: emp.id,
+        amount: paidAmount,
+        paidByUserId: emp.vendor?.userId || emp.userId,
+      },
+    });
+
+    prisma.employeeProfile
+      .update({ where: { id: emp.id }, data: { payoutConfirmPin: null } })
+      .catch(() => {});
+
+    const allSettlements = await prisma.proPayoutSettlement.findMany({
+      where: { employeeId: emp.id },
+      select: { amount: true },
+    });
+    const settledPayout = toMoney(sumMoney(allSettlements.map((s) => s.amount)));
+
+    emitPayoutCompleted([emp.userId, emp.vendor?.userId || ''], {
+      employeeId: emp.id,
+      employeeName: emp.user?.name || 'Technician',
+      amount: paidAmount,
+      settledPayout,
+    });
+
+    sendSuccess(res, { employeeId: emp.id, paidAmount, settledPayout }, 200);
   } catch (err: any) {
     sendError(res, err.code || 'INTERNAL_SERVER_ERROR', err.message, err.status || 500);
   }
