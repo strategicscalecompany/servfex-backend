@@ -36,6 +36,9 @@ const envSchema = z.object({
   FCM_PROJECT_ID: z.string().optional(),
   FCM_SERVER_KEY: z.string().optional(),
   GOOGLE_MAPS_API_KEY: z.string().optional(),
+  // Android Maps SDK key served to the mobile apps (GET /geo/android-maps-key).
+  // Falls back to GOOGLE_MAPS_API_KEY when unset, so one key in BE .env is enough.
+  ANDROID_MAPS_API_KEY: z.string().optional(),
 
   // Agora RTC Configuration (no defaults: credentials must come from the environment only)
   AGORA_APP_ID: z.string().optional(),

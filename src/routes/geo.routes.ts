@@ -5,7 +5,29 @@ import { authenticate } from '../middleware/auth';
 
 const router = Router();
 
-// Protect all Geo endpoints from unauthenticated access (Finding F-08)
+/**
+ * GET /api/v1/geo/android-maps-key
+ * Public on purpose: the Android apps fetch their Maps SDK key from the backend .env
+ * at startup instead of baking a rotating key into each APK. The key itself is
+ * restricted in Google Cloud Console to the ServFex Android packages + SHA-1.
+ */
+router.get('/android-maps-key', (_req: Request, res: Response): void => {
+  const apiKey = env.ANDROID_MAPS_API_KEY || env.GOOGLE_MAPS_API_KEY;
+  if (!apiKey) {
+    res.status(503).json({
+      success: false,
+      error: { code: 'KEY_NOT_CONFIGURED', message: 'Android Maps API key is not configured' },
+    });
+    return;
+  }
+  res.setHeader('Cache-Control', 'public, max-age=300');
+  res.status(200).json({
+    success: true,
+    data: { mapsApiKey: apiKey, googleMapsApiKey: apiKey },
+  });
+});
+
+// Protect all other Geo endpoints from unauthenticated access (Finding F-08)
 router.use(authenticate);
 
 // Configurable bounded timeout for all outgoing geo queries (Google Maps & OSM)
