@@ -7711,7 +7711,8 @@ export const getEmployeeLedger = async (req: Request, res: Response): Promise<vo
     const [settlements, standaloneRaw] = await Promise.all([
       prisma.proPayoutSettlement.findMany({
         where: { employeeId },
-        select: { amount: true },
+        select: { id: true, amount: true, createdAt: true },
+        orderBy: { createdAt: 'desc' },
       }),
       prisma.payoutAdjustment.findMany({
         where: { employeeId, OR: [{ bookingId: null }, { bookingId: { isSet: false } }] },
@@ -7741,6 +7742,11 @@ export const getEmployeeLedger = async (req: Request, res: Response): Promise<vo
           email: employee.user?.email || '',
         },
         settledPayout: toMoney(settledPayoutTotal),
+        settlements: settlements.map((s) => ({
+          id: s.id,
+          amount: toMoney(s.amount),
+          paidAt: s.createdAt.toISOString(),
+        })),
         today: {
           date: today,
           income: toMoney(
