@@ -7945,11 +7945,6 @@ export const verifyCashSubmit = async (req: Request, res: Response): Promise<voi
         },
       });
 
-      await tx.employeeProfile.update({
-        where: { id: emp.id },
-        data: { cashSubmitPin: null },
-      });
-
       return {
         employeeId: emp.id,
         employeeName: emp.user?.name || 'Professional',
@@ -7958,6 +7953,15 @@ export const verifyCashSubmit = async (req: Request, res: Response): Promise<voi
         collectedOrdersCount: toCollect.length,
       };
     });
+
+    // Clear the one-time PIN outside the transaction so concurrent pro GPS pings
+    // updating EmployeeProfile cannot abort the handover with a Mongo write conflict.
+    prisma.employeeProfile
+      .update({
+        where: { id: result.employeeId },
+        data: { cashSubmitPin: null },
+      })
+      .catch(() => {});
 
     if (result.vendorUserId) {
       emitCashSubmitted(result.vendorUserId, {
@@ -8063,17 +8067,19 @@ export const collectEmployeeCash = async (req: Request, res: Response): Promise<
         },
       });
 
-      await tx.employeeProfile.update({
-        where: { id: employeeId },
-        data: { cashSubmitPin: null },
-      });
-
       return {
         employeeId,
         collectedAmount: toMoney(sumMoney(toCollect.map((x) => x.amt))),
         collectedOrdersCount: toCollect.length,
       };
     });
+
+    prisma.employeeProfile
+      .update({
+        where: { id: employeeId },
+        data: { cashSubmitPin: null },
+      })
+      .catch(() => {});
 
     sendSuccess(res, result, 200);
   } catch (err: any) {
