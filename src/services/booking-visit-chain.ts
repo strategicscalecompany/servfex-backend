@@ -33,6 +33,9 @@ export type VisitChainBooking = {
   completionOtpToken: string | null;
   completionOtpExpiresAt: Date | null;
   completionOtpVerifiedAt: Date | null;
+  completionRequestedAt: Date | null;
+  customerConfirmedAt: Date | null;
+  statusHistory?: Array<{ createdAt: Date }>;
   beforePhotoUrls: string[];
   completionPhotoUrls: string[];
   paymentStatus: string;
@@ -66,6 +69,14 @@ const CHAIN_SELECT = {
   completionOtpToken: true,
   completionOtpExpiresAt: true,
   completionOtpVerifiedAt: true,
+  completionRequestedAt: true,
+  customerConfirmedAt: true,
+  statusHistory: {
+    where: { newStatus: 'IN_PROGRESS' },
+    orderBy: { createdAt: 'asc' },
+    take: 1,
+    select: { createdAt: true },
+  },
   beforePhotoUrls: true,
   completionPhotoUrls: true,
   paymentStatus: true,
@@ -365,6 +376,12 @@ export function visitChainDto(chain: VisitChainBooking[]) {
           completionPhotoCount: countValidCompletionPhotos(b.completionPhotoUrls),
           beforePhotosReady: hasRequiredBeforePhotos(b.beforePhotoUrls),
           completionPhotosReady: hasRequiredCompletionPhotos(b.completionPhotoUrls),
+          workStartedAt:
+            b.statusHistory?.[0]?.createdAt ||
+            (['IN_PROGRESS', 'AWAITING_CUSTOMER_CONFIRMATION', 'AWAITING_PAYMENT', 'COMPLETED'].includes(b.status)
+              ? b.qrVerifiedAt
+              : null),
+          workEndedAt: b.completionRequestedAt || b.customerConfirmedAt || b.completionOtpVerifiedAt,
         }))
       : [],
   };
