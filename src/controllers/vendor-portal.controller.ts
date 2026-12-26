@@ -2978,6 +2978,13 @@ export const getVendorOrderById = async (req: Request, res: Response): Promise<v
       expertSharePercent: orderWithPayout.expertSharePercent ?? null,
       expertShareInheritedFrom: orderWithPayout.expertShareInheritedFrom ?? null,
       incentiveQualified: (orderWithPayout as any).incentiveQualified ?? null,
+      canReviewCustomer:
+        chain.length > 0 &&
+        chain.every((row) => row.status === 'COMPLETED') &&
+        chain.every((row) => row.paymentStatus === 'PAID' || Boolean(row.cashCollectedAt)) &&
+        !chain.some((row) => Boolean(row.proCustomerReviewedAt)) &&
+        Boolean(employeeId) &&
+        (order.employeeId === employeeId || order.helperEmployeeId === employeeId),
     });
 
     sendSuccess(res, { order: orderWithPackages }, 200);
@@ -5765,6 +5772,78 @@ export const createHubBooking = async (req: Request, res: Response): Promise<voi
       sendError(res, err.code, err.message, err.httpStatus);
       return;
     }
+    sendError(res, 'INTERNAL_SERVER_ERROR', err.message, 500);
+  }
+};
+
+export const customerReviewSchema = z.object({
+  rating: z.number().int().min(1).max(5),
+  comment: z.string().max(500).optional(),
+});
+
+export const submitCustomerReviewByPro = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const userId = req.user!.userId;
+    const id = req.params.id as string;
+    const rating = Number(req.body?.rating);
+    const comment = typeof req.body?.comment === 'string' ? req.body.comment.trim() : '';
+
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      include: { employeeProfile: true },
+    });
+    if (!user?.employeeProfile) {
+      sendError(res, 'FORBIDDEN', 'Only the assigned professional can review the customer', 403);
+      return;
+    }
+
+    const booking = await prisma.booking.findFirst({
+      where: {
+        id,
+        OR: [
+          { employeeId: user.employeeProfile.id },
+          { helperEmployeeId: user.employeeProfile.id },
+        ],
+      },
+    });
+    if (!booking) {
+      sendError(res, 'NOT_FOUND', 'Order not found or not assigned to you', 404);
+      return;
+    }
+
+    const { loadVisitChain } = await import('../services/booking-visit-chain');
+    const chain = await loadVisitChain(id);
+    const members = chain.length >= 1 ? chain : [booking];
+    if (members.some((row) => row.status !== 'COMPLETED')) {
+      sendError(res, 'BAD_REQUEST', 'Customer review opens after the whole booking is completed', 400);
+      return;
+    }
+    const unpaid = members.some((row) => row.paymentStatus !== 'PAID' && !row.cashCollectedAt);
+    if (unpaid) {
+      sendError(res, 'BAD_REQUEST', 'Customer review opens after payment is completed', 400);
+      return;
+    }
+    if (members.some((row) => (row as any).proCustomerReviewedAt)) {
+      sendError(res, 'BAD_REQUEST', 'You have already reviewed this customer for this booking', 400);
+      return;
+    }
+
+    const reviewedAt = new Date();
+    await prisma.booking.updateMany({
+      where: { id: { in: members.map((row) => row.id) } },
+      data: {
+        proCustomerRating: rating,
+        proCustomerComment: comment || null,
+        proCustomerReviewedAt: reviewedAt,
+      },
+    });
+
+    sendSuccess(res, {
+      rating,
+      comment: comment || null,
+      reviewedAt: reviewedAt.toISOString(),
+    }, 201);
+  } catch (err: any) {
     sendError(res, 'INTERNAL_SERVER_ERROR', err.message, 500);
   }
 };

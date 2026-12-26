@@ -1596,6 +1596,17 @@ export const getCustomerBookings = async (req: Request, res: Response): Promise<
       .filter((b) => b.cartGroupId || b.visitChainPrimaryId)
       .map((b) => b.id);
     const chainsById = await loadVisitChainsReadOnly(chainIds);
+    const reviewBookingIds = new Set(bookings.map((b) => b.id));
+    for (const chain of chainsById.values()) {
+      for (const row of chain) reviewBookingIds.add(row.id);
+    }
+    const existingReviews = reviewBookingIds.size
+      ? await prisma.review.findMany({
+          where: { bookingId: { in: [...reviewBookingIds] } },
+          select: { bookingId: true },
+        })
+      : [];
+    const reviewedBookingIds = new Set(existingReviews.map((row) => row.bookingId));
 
     const enriched = bookings.map((b) => {
         const chain =
@@ -1619,6 +1630,12 @@ export const getCustomerBookings = async (req: Request, res: Response): Promise<
             : b;
         const startOtp = customerStartOtpPayload(otpSource);
         const completionOtp = customerCompletionOtpPayload(otpSource);
+        const members = chain.length >= 1 ? chain : [b as any];
+        const hasReview = Boolean(b.review) || members.some((row) => reviewedBookingIds.has(row.id));
+        const visitCompleted = members.every((row) => row.status === 'COMPLETED');
+        const paymentDone = members.every(
+          (row) => row.paymentStatus === 'PAID' || Boolean(row.cashCollectedAt)
+        );
         return {
           ...b,
           employee: publicProfessional(b.employee),
@@ -1627,6 +1644,8 @@ export const getCustomerBookings = async (req: Request, res: Response): Promise<
           qrChallengeToken: startOtp || completionOtp,
           pinType: startOtp ? ('START' as const) : completionOtp ? ('COMPLETION' as const) : null,
           ...visitChainDto(chain),
+          hasReview,
+          canReview: visitCompleted && paymentDone && !hasReview,
         };
     });
 
@@ -1702,6 +1721,15 @@ export const getCustomerBookingById = async (req: Request, res: Response): Promi
     const startOtp = customerStartOtpPayload(otpSource);
     const completionOtp = customerCompletionOtpPayload(otpSource);
     const { attachPackageChangeFields } = await import('../services/booking-package-change.service');
+    const chainIds = chain.length >= 1 ? chain.map((row) => row.id) : [booking.id];
+    const chainReview = booking.review
+      ? booking.review
+      : await prisma.review.findFirst({ where: { bookingId: { in: chainIds } } });
+    const reviewMembers = chain.length >= 1 ? chain : [booking];
+    const visitCompleted = reviewMembers.every((row) => row.status === 'COMPLETED');
+    const paymentDone = reviewMembers.every(
+      (row) => row.paymentStatus === 'PAID' || Boolean(row.cashCollectedAt)
+    );
     const bookingDto = await attachPackageChangeFields(booking.id, {
       ...booking,
       employee: publicProfessional(booking.employee),
@@ -1710,6 +1738,9 @@ export const getCustomerBookingById = async (req: Request, res: Response): Promi
       qrChallengeToken: startOtp || completionOtp,
       pinType: startOtp ? 'START' : completionOtp ? 'COMPLETION' : null,
       ...visitChainDto(chain),
+      review: chainReview,
+      hasReview: Boolean(chainReview),
+      canReview: visitCompleted && paymentDone && !chainReview,
     });
     sendSuccess(res, { booking: bookingDto }, 200);
   } catch (err: any) {
@@ -1923,12 +1954,25 @@ export const submitCustomerReview = async (req: Request, res: Response): Promise
     }
 
     if (booking.status !== 'COMPLETED') {
-      sendError(res, 'BAD_REQUEST', 'Reviews can only be submitted for COMPLETED bookings', 400);
+      sendError(res, 'BAD_REQUEST', 'Reviews can only be submitted after the booking is completed', 400);
+      return;
+    }
+
+    const { loadVisitChain } = await import('../services/booking-visit-chain');
+    const chain = await loadVisitChain(id);
+    const chainIds = chain.length >= 1 ? chain.map((row) => row.id) : [id];
+    const members = chain.length >= 1 ? chain : [booking];
+    if (members.some((row) => row.status !== 'COMPLETED')) {
+      sendError(res, 'BAD_REQUEST', 'Reviews open after the whole booking is completed', 400);
+      return;
+    }
+    if (members.some((row) => row.paymentStatus !== 'PAID' && !row.cashCollectedAt)) {
+      sendError(res, 'BAD_REQUEST', 'Reviews open after payment is completed', 400);
       return;
     }
 
     const existingReview = await prisma.review.findFirst({
-      where: { bookingId: id },
+      where: { bookingId: { in: chainIds } },
     });
 
     if (existingReview) {

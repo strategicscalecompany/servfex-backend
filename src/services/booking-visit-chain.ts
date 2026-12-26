@@ -41,6 +41,7 @@ export type VisitChainBooking = {
   paymentStatus: string;
   paymentMethod: string;
   cashCollectedAt: Date | null;
+  proCustomerReviewedAt?: Date | null;
   cashCollectedAmount: string | null;
   package?: { name: string | null } | null;
   service?: { name: string | null; subCategory?: { name: string | null } | null } | null;
@@ -82,6 +83,7 @@ const CHAIN_SELECT = {
   paymentStatus: true,
   paymentMethod: true,
   cashCollectedAt: true,
+  proCustomerReviewedAt: true,
   cashCollectedAmount: true,
   package: { select: { name: true } },
   service: { select: { name: true, subCategory: { select: { name: true } } } },

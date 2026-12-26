@@ -841,6 +841,10 @@ model Booking {
   payments           Payment[]
   refunds            Refund[]
   review             Review?
+  /// Professional's rating of the customer, allowed only after the booking is completed and paid.
+  proCustomerRating      Int?
+  proCustomerComment     String?
+  proCustomerReviewedAt  DateTime?
   assignments        BookingAssignment[]
   calls              BookingCall[]
   messages           BookingMessage[]

@@ -29,6 +29,8 @@ import {
   searchDeskServices,
   getDeskPackageSlots,
   completeOrder,
+  submitCustomerReviewByPro,
+  customerReviewSchema,
   uploadOrderBeforePhotos,
   uploadOrderCompletionPhotos,
   uploadOrderPaymentProof,
@@ -234,6 +236,7 @@ router.post('/orders/:id/status', validate(updateOrderStatusSchema), updateOrder
 router.post('/orders/:id/verify-otp', validate(verifyOrderQrSchema), verifyOrderOtp);
 router.post('/orders/:id/verify-qr', validate(verifyOrderQrSchema), verifyOrderQr);
 router.post('/orders/:id/complete', completeOrder);
+router.post('/orders/:id/customer-review', validate(customerReviewSchema), submitCustomerReviewByPro);
 router.get('/orders/:id/package-options', getOrderPackageOptions);
 router.post('/orders/:id/package-change', validate(proposePackageChangeSchema), proposeOrderPackageChange);
 router.post('/orders/:id/before-photos', validate(uploadBeforePhotosSchema), uploadOrderBeforePhotos);
