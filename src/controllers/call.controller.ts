@@ -5,7 +5,7 @@ import { env } from '../config/env';
 import { prisma } from '../config/prisma';
 import { sendSuccess, sendError } from '../utils/response';
 import { logger } from '../config/logger';
-import { emitUserEvent } from '../utils/realtime';
+import { emitUserEvent, isUserSocketOnline } from '../utils/realtime';
 import {
   agoraUidForRole,
   channelNameForBooking,
@@ -162,6 +162,33 @@ async function resolveDeskManagerUserId(booking: {
   return null;
 }
 
+async function resolveOrderItemNames(booking: {
+  cartGroupId?: string | null;
+  package?: { name?: string | null } | null;
+  service?: { name?: string | null } | null;
+}): Promise<string[]> {
+  const cartGroupId = booking.cartGroupId?.trim();
+  if (cartGroupId) {
+    const siblings = await prisma.booking.findMany({
+      where: {
+        cartGroupId,
+        status: { notIn: ['CANCELLED', 'DECLINED'] },
+      },
+      orderBy: [{ cartGroupIndex: 'asc' }, { createdAt: 'asc' }],
+      select: {
+        package: { select: { name: true } },
+        service: { select: { name: true } },
+      },
+    });
+    const names = siblings
+      .map((row) => (row.package?.name || row.service?.name || '').trim())
+      .filter(Boolean);
+    if (names.length > 0) return [...new Set(names)];
+  }
+  const single = (booking.package?.name || booking.service?.name || '').trim();
+  return single ? [single] : [];
+}
+
 export const callTokenSchema = z.object({
   bookingId: z.string().min(1, 'Booking ID is required'),
 });
@@ -239,6 +266,8 @@ export const generateCallToken = async (req: Request, res: Response): Promise<vo
             },
           },
         },
+        package: { select: { name: true } },
+        service: { select: { name: true } },
       },
     });
 
@@ -303,6 +332,30 @@ export const generateCallToken = async (req: Request, res: Response): Promise<vo
         : booking.employee?.user?.name || 'Assigned Expert';
     }
     const peerPhone = '';
+    const orderNames = await resolveOrderItemNames(booking);
+    const orderTitle = orderNames.join(' · ');
+    const calleeOnline = await isUserSocketOnline(peerUserId);
+    const callerLabel = deskManaged
+      ? participantRole === 'EXPERT'
+        ? 'Sales Manager'
+        : 'Servfex Expert'
+      : participantRole === 'CUSTOMER'
+        ? 'Servfex Expert'
+        : 'Customer';
+    const myPhotoUrl = deskManaged
+      ? participantRole === 'EXPERT'
+        ? booking.employee?.user?.profilePhotoUrl || null
+        : deskManager?.photoUrl || null
+      : participantRole === 'CUSTOMER'
+        ? booking.customer?.user?.profilePhotoUrl || null
+        : booking.employee?.user?.profilePhotoUrl || null;
+    const incomingCallerLabel = deskManaged
+      ? participantRole === 'EXPERT'
+        ? 'Servfex Expert'
+        : 'Sales Manager'
+      : participantRole === 'CUSTOMER'
+        ? 'Customer'
+        : 'Servfex Expert';
 
     const tokenTtl = env.AGORA_TOKEN_TTL_SECONDS || 1800;
     const currentTimestamp = Math.floor(Date.now() / 1000);
@@ -338,6 +391,18 @@ export const generateCallToken = async (req: Request, res: Response): Promise<vo
         },
       });
 
+      const ringingNow = await prisma.bookingCall.findMany({
+        where: { bookingId: booking.id, status: 'RINGING' },
+        orderBy: { startedAt: 'asc' },
+      });
+      const keeper = ringingNow[0];
+      if (keeper && keeper.id !== call.id) {
+        await prisma.bookingCall.update({
+          where: { id: call.id },
+          data: { status: 'ENDED', endedAt: new Date(), endReason: 'duplicate' },
+        });
+        call = keeper;
+      } else {
       // Emit incoming call signaling to the callee
       emitUserEvent(
         'call:incoming',
@@ -347,6 +412,10 @@ export const generateCallToken = async (req: Request, res: Response): Promise<vo
           bookingNumber: booking.bookingNumber,
           status: 'RINGING',
           fromName: myName,
+          fromPhotoUrl: myPhotoUrl,
+          callerLabel: incomingCallerLabel,
+          orderNames,
+          orderTitle,
         },
         [peerUserId]
       );
@@ -354,9 +423,24 @@ export const generateCallToken = async (req: Request, res: Response): Promise<vo
       void notifyUsers(
         [peerUserId],
         `Incoming call from ${myName}`,
-        `${myName} is calling you regarding booking #${booking.bookingNumber}.`,
-        { bookingId: booking.id, callId: call.id, type: 'call:incoming' }
+        orderTitle
+          ? `${myName} is calling you about ${orderTitle}.`
+          : `${myName} is calling you.`,
+        {
+          bookingId: booking.id,
+          callId: call.id,
+          type: 'call:incoming',
+          fromName: myName,
+          fromPhotoUrl:
+            myPhotoUrl && /^https?:\/\//i.test(myPhotoUrl) && myPhotoUrl.length < 800
+              ? myPhotoUrl
+              : '',
+          callerLabel: incomingCallerLabel,
+          orderTitle,
+          orderNames: orderNames.join('\n'),
+        }
       );
+      }
     }
 
     logger.info(
@@ -386,12 +470,68 @@ export const generateCallToken = async (req: Request, res: Response): Promise<vo
         peerPhone,
         peerRole,
         peerPhotoUrl,
+        orderNames,
+        orderTitle,
+        calleeOnline,
+        callerLabel,
         expiresAt: privilegeExpiredTs,
       },
       200
     );
   } catch (err: any) {
     logger.error({ err: err.message }, 'Failed to generate Agora RTC call token');
+    sendError(res, 'INTERNAL_SERVER_ERROR', err.message, 500);
+  }
+};
+
+/**
+ * Callee device started ringing. Caller UI can switch from Calling → Ringing.
+ */
+export const markCallRinging = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const userId = req.user!.userId;
+    const callId = (req.params.callId || req.body.callId) as string;
+    const bookingId = req.body.bookingId as string | undefined;
+
+    let call = null;
+    if (callId) {
+      call = await prisma.bookingCall.findUnique({ where: { id: callId } });
+    } else if (bookingId) {
+      call = await prisma.bookingCall.findFirst({
+        where: {
+          bookingId,
+          calleeUserId: userId,
+          status: 'RINGING',
+        },
+        orderBy: { startedAt: 'desc' },
+      });
+    }
+
+    if (!call) {
+      sendError(res, 'NOT_FOUND', 'Ringing call session not found', 404);
+      return;
+    }
+
+    if (call.calleeUserId !== userId) {
+      sendError(res, 'FORBIDDEN', 'Only the callee can mark this call as ringing', 403);
+      return;
+    }
+
+    if (call.status === 'RINGING') {
+      emitUserEvent(
+        'call:ringing',
+        {
+          callId: call.id,
+          bookingId: call.bookingId,
+          status: 'RINGING',
+        },
+        [call.callerUserId]
+      );
+    }
+
+    sendSuccess(res, { ringing: call.status === 'RINGING' }, 200);
+  } catch (err: any) {
+    logger.error({ err: err.message }, 'Failed to mark call ringing');
     sendError(res, 'INTERNAL_SERVER_ERROR', err.message, 500);
   }
 };

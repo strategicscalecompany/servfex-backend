@@ -4,6 +4,7 @@ import {
   generateCallToken,
   answerCall,
   endCall,
+  markCallRinging,
 } from '../controllers/call.controller';
 
 const router = Router();
@@ -14,6 +15,10 @@ router.use(authenticate);
 // Generate RTC call token & initiate session
 router.post('/token', generateCallToken);
 router.get('/token/:bookingId', generateCallToken);
+
+// Callee device is ringing — caller UI switches Calling → Ringing
+router.post('/ringing', markCallRinging);
+router.post('/:callId/ringing', markCallRinging);
 
 // Answer call signaling
 router.post('/answer', answerCall);

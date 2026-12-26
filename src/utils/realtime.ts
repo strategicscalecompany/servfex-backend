@@ -165,6 +165,7 @@ export type UserRealtimeEventName =
   | 'booking:chat'
   | 'booking:escalation'
   | 'call:incoming'
+  | 'call:ringing'
   | 'call:answered'
   | 'call:declined'
   | 'call:ended';
@@ -176,7 +177,24 @@ export interface CallRealtimeEvent {
   status: string;
   /** Display name of the other party (only ever sent to a participant of the same booking). */
   fromName?: string;
+  fromPhotoUrl?: string | null;
+  callerLabel?: string;
+  orderNames?: string[];
+  orderTitle?: string;
+  calleeOnline?: boolean;
   endReason?: string | null;
+}
+
+/** True when the user currently has at least one authenticated socket in their private room. */
+export async function isUserSocketOnline(userId: string | null | undefined): Promise<boolean> {
+  if (!ioInstance || !userId) return false;
+  try {
+    const sockets = await ioInstance.in(`user:${userId}`).fetchSockets();
+    return sockets.length > 0;
+  } catch (err) {
+    logger.warn({ err, userId }, 'Failed to check realtime presence');
+    return false;
+  }
 }
 
 const sanitizeBookingPayload = (payload: BookingRealtimeEvent): BookingRealtimeEvent => ({
