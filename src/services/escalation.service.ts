@@ -5,6 +5,10 @@ import { logger } from '../config/logger';
 import { DispatchError } from './dispatch.errors';
 import { emitUserEvent } from '../utils/realtime';
 import { notifyUsers } from './notify.service';
+import { sendPushToUserIds } from './push.service';
+
+const UNANSWERED_CALL_MS = 60_000;
+const unansweredTimers = new Map<string, NodeJS.Timeout>();
 
 const OPEN_STATUSES: EscalationStatus[] = ['OPEN', 'ACKNOWLEDGED', 'IN_PROGRESS'];
 
@@ -86,16 +90,36 @@ export async function createMissedCallEscalation(bookingId: string, callAttemptC
 }
 
 export async function recordCallOutcome(callId: string, outcome: 'MISSED' | 'ENDED' | 'DECLINED') {
+  if (outcome === 'MISSED') {
+    const claimed = await prisma.bookingCall.updateMany({
+      where: { id: callId, status: 'RINGING' },
+      data: {
+        status: 'MISSED',
+        endedAt: new Date(),
+        endReason: 'Unanswered',
+      },
+    });
+    const call = await prisma.bookingCall.findUnique({ where: { id: callId } });
+    if (!call) {
+      throw new Error('Call not found');
+    }
+    if (claimed.count === 0) return call;
+    await recordMissedCallCount(call);
+    return call;
+  }
+
   const call = await prisma.bookingCall.update({
     where: { id: callId },
     data: {
       status: outcome,
       endedAt: new Date(),
-      endReason: outcome === 'MISSED' ? 'Unanswered' : outcome,
+      endReason: outcome,
     },
   });
+  return call;
+}
 
-  if (outcome !== 'MISSED') return call;
+async function recordMissedCallCount(call: { id: string; bookingId: string; callerUserId: string }) {
 
   const booking = await prisma.booking.findUnique({
     where: { id: call.bookingId },
@@ -116,21 +140,93 @@ export async function recordCallOutcome(callId: string, outcome: 'MISSED' | 'END
   return call;
 }
 
+export function clearUnansweredCallTimeout(callId: string) {
+  const timer = unansweredTimers.get(callId);
+  if (timer) clearTimeout(timer);
+  unansweredTimers.delete(callId);
+}
+
+export function scheduleUnansweredCallTimeout(callId: string) {
+  if (!callId) return;
+  clearUnansweredCallTimeout(callId);
+  const timer = setTimeout(() => {
+    unansweredTimers.delete(callId);
+    void expireUnansweredCall(callId).catch((err) =>
+      logger.warn({ err, callId }, 'Failed to expire unanswered call')
+    );
+  }, UNANSWERED_CALL_MS);
+  timer.unref();
+  unansweredTimers.set(callId, timer);
+}
+
+export function notifyCallClosed(
+  call: { id: string; bookingId: string; callerUserId: string; calleeUserId: string },
+  status: 'DECLINED' | 'MISSED' | 'ENDED',
+  endReason: string,
+  pushUserIds?: string[]
+) {
+  const declined = status === 'DECLINED';
+  const missed = status === 'MISSED';
+  emitUserEvent(
+    declined ? 'call:declined' : 'call:ended',
+    {
+      callId: call.id,
+      bookingId: call.bookingId,
+      status,
+      endReason,
+    },
+    [call.callerUserId, call.calleeUserId]
+  );
+  const recipients = pushUserIds ?? [call.callerUserId, call.calleeUserId];
+  void sendPushToUserIds(recipients, {
+    title: declined ? 'Call rejected' : missed ? 'Not answered' : 'Call ended',
+    body: declined ? 'Call rejected' : missed ? 'Not answered' : 'Call ended',
+    data: {
+      type: declined ? 'call:declined' : 'call:ended',
+      callId: call.id,
+      bookingId: call.bookingId,
+      status,
+    },
+  });
+}
+
+export async function expireUnansweredCall(callId: string): Promise<boolean> {
+  clearUnansweredCallTimeout(callId);
+  const call = await prisma.bookingCall.findUnique({
+    where: { id: callId },
+    select: {
+      id: true,
+      bookingId: true,
+      callerUserId: true,
+      calleeUserId: true,
+      status: true,
+    },
+  });
+  if (!call || call.status !== 'RINGING') return false;
+
+  const updated = await recordCallOutcome(callId, 'MISSED');
+  if (updated.status !== 'MISSED') return false;
+
+  notifyCallClosed(call, 'MISSED', 'Unanswered');
+  return true;
+}
+
 export async function sweepMissedRingingCalls(now = new Date()): Promise<number> {
-  const cutoff = new Date(now.getTime() - 60 * 1000);
+  const cutoff = new Date(now.getTime() - UNANSWERED_CALL_MS);
   const ringing = await prisma.bookingCall.findMany({
     where: { status: 'RINGING', startedAt: { lte: cutoff } },
     select: { id: true },
     take: 50,
   });
+  let expired = 0;
   for (const call of ringing) {
     try {
-      await recordCallOutcome(call.id, 'MISSED');
+      if (await expireUnansweredCall(call.id)) expired++;
     } catch (err) {
       logger.warn({ err, callId: call.id }, 'Failed to mark ringing call as missed');
     }
   }
-  return ringing.length;
+  return expired;
 }
 
 async function resolveManagerHubIds(managerProfile: {

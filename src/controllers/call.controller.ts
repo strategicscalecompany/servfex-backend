@@ -13,8 +13,12 @@ import {
   isDeskCallBookingSource,
 } from '../services/dispatch.rules';
 import { notifyUsers } from '../services/notify.service';
-import { sendPushToUserIds } from '../services/push.service';
-import { recordCallOutcome } from '../services/escalation.service';
+import {
+  clearUnansweredCallTimeout,
+  notifyCallClosed,
+  recordCallOutcome,
+  scheduleUnansweredCallTimeout,
+} from '../services/escalation.service';
 
 /**
  * Desk bookings: professional in-app call always rings the Sales Manager for the hub.
@@ -441,6 +445,7 @@ export const generateCallToken = async (req: Request, res: Response): Promise<vo
           orderNames: orderNames.join('\n'),
         }
       );
+      scheduleUnansweredCallTimeout(call.id);
       }
     }
 
@@ -583,6 +588,8 @@ export const answerCall = async (req: Request, res: Response): Promise<void> => 
       },
     });
 
+    clearUnansweredCallTimeout(updated.id);
+
     emitUserEvent(
       'call:answered',
       {
@@ -636,14 +643,24 @@ export const endCall = async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
+    if (call.status !== 'RINGING' && call.status !== 'ACTIVE') {
+      sendSuccess(res, { message: 'Call already ended', call }, 200);
+      return;
+    }
+
     if (call.callerUserId !== userId && call.calleeUserId !== userId) {
       sendError(res, 'FORBIDDEN', 'You are not a participant in this call', 403);
       return;
     }
 
-    const isDecline = call.status === 'RINGING' && call.calleeUserId === userId;
-    const isMissed = call.status === 'RINGING' && call.callerUserId === userId;
+    const reasonText = String(reason || '').toLowerCase();
+    const missedRequest =
+      reasonText.includes('miss') || reasonText.includes('unanswered') || reasonText.includes('timeout');
+    const isDecline = call.status === 'RINGING' && call.calleeUserId === userId && !missedRequest;
+    const isMissed = call.status === 'RINGING' && (call.callerUserId === userId || missedRequest);
     const newStatus = isDecline ? 'DECLINED' : isMissed ? 'MISSED' : 'ENDED';
+
+    clearUnansweredCallTimeout(call.id);
 
     const updated = isMissed
       ? await recordCallOutcome(call.id, 'MISSED')
@@ -657,28 +674,17 @@ export const endCall = async (req: Request, res: Response): Promise<void> => {
         });
 
     const peerUserId = call.callerUserId === userId ? call.calleeUserId : call.callerUserId;
-    // Notify both sides so the outgoing UI leaves "Connecting…" when the peer declines.
-    emitUserEvent(
-      isDecline ? 'call:declined' : 'call:ended',
+    notifyCallClosed(
       {
-        callId: updated.id,
+        id: updated.id,
         bookingId: updated.bookingId,
-        bookingNumber: call.booking?.bookingNumber,
-        status: newStatus,
-        endReason: reason,
+        callerUserId: call.callerUserId,
+        calleeUserId: call.calleeUserId,
       },
-      [peerUserId, userId]
+      newStatus,
+      isMissed ? 'Unanswered' : reason,
+      [peerUserId]
     );
-    // Data-only push so the other phone leaves the call screen even if the socket is asleep.
-    void sendPushToUserIds([peerUserId], {
-      title: isDecline ? 'Call declined' : 'Call ended',
-      body: isDecline ? 'Call declined' : 'Call ended',
-      data: {
-        type: isDecline ? 'call:declined' : 'call:ended',
-        callId: updated.id,
-        bookingId: updated.bookingId,
-      },
-    });
 
     sendSuccess(res, { call: updated }, 200);
   } catch (err: any) {
