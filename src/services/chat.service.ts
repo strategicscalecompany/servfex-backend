@@ -37,10 +37,63 @@ export function chatPreview(body: string | null | undefined): string {
   return trimmed;
 }
 
-function assertNoPhoneNumber(text: string) {
-  if (PHONE_RE.test(text.replace(/\s+/g, ''))) {
-    throw new DispatchError('BAD_REQUEST', 'Phone numbers cannot be shared in chat', 400);
+function plainChatText(body: string): string | null {
+  const trimmed = body.trim();
+  if (!trimmed.startsWith('{')) return trimmed;
+  try {
+    const parsed = JSON.parse(trimmed) as { t?: string };
+    if (parsed?.t) return null;
+  } catch {
+    // Plain text that happens to start with "{".
   }
+  return trimmed;
+}
+
+/** Digits-only payload, ignoring spaces and common phone punctuation. */
+function digitOnlyPayload(text: string): string | null {
+  const compact = text.replace(/[\s+\-().]/g, '');
+  if (!compact || !/^\d+$/.test(compact)) return null;
+  return compact;
+}
+
+function containsFullPhoneNumber(text: string): boolean {
+  return PHONE_RE.test(text.replace(/\s+/g, ''));
+}
+
+/**
+ * Job chat: allow a short number such as 901, then silently refuse any further
+ * digit sharing that would reconstruct a longer number or phone.
+ */
+async function shouldSilentlyBlockNumberShare(
+  bookingId: string,
+  senderUserId: string,
+  body: string
+): Promise<boolean> {
+  const text = plainChatText(body);
+  if (!text) return false;
+  if (containsFullPhoneNumber(text)) return true;
+
+  const currentDigits = digitOnlyPayload(text);
+  if (!currentDigits) return false;
+  if (currentDigits.length > 3) return true;
+
+  const recent = await prisma.bookingMessage.findMany({
+    where: { bookingId, senderUserId },
+    orderBy: { createdAt: 'desc' },
+    take: 20,
+    select: { body: true, createdAt: true },
+  });
+  const windowStart = Date.now() - 30 * 60 * 1000;
+  let priorDigits = '';
+  for (const row of recent) {
+    if (row.createdAt.getTime() < windowStart) break;
+    const priorText = plainChatText(row.body);
+    if (!priorText) continue;
+    const prior = digitOnlyPayload(priorText);
+    if (!prior) continue;
+    priorDigits = prior + priorDigits;
+  }
+  return priorDigits.length + currentDigits.length > 3;
 }
 
 function httpUrl(raw: string): string {
@@ -58,14 +111,12 @@ function httpUrl(raw: string): string {
 
 async function resolveStoredBody(
   role: 'CUSTOMER' | 'EXPERT' | 'OPERATIONS_MANAGER',
-  raw: ChatSendInput,
-  allowPhone = false
+  raw: ChatSendInput
 ): Promise<{ body: string; preview: string }> {
   if (typeof raw === 'string' || raw == null) {
     const body = typeof raw === 'string' ? raw.trim() : '';
     if (body.length < 1) throw new DispatchError('BAD_REQUEST', 'Message cannot be empty', 400);
     if (body.length > MAX_BODY) throw new DispatchError('BAD_REQUEST', 'Message is too long', 400);
-    if (!allowPhone) assertNoPhoneNumber(body);
     return { body, preview: body };
   }
 
@@ -75,7 +126,6 @@ async function resolveStoredBody(
     const body = String(raw.body || '').trim();
     if (body.length < 1) throw new DispatchError('BAD_REQUEST', 'Message cannot be empty', 400);
     if (body.length > MAX_BODY) throw new DispatchError('BAD_REQUEST', 'Message is too long', 400);
-    if (!allowPhone) assertNoPhoneNumber(body);
     return { body, preview: body };
   }
 
@@ -306,8 +356,15 @@ export async function sendBookingMessage(
     throw new DispatchError('CHAT_NOT_AVAILABLE', `Chat is not available while the booking is ${booking.status}`, 409);
   }
 
-  const stored = await resolveStoredBody(role, rawBody, Boolean(opts?.forceSupport));
+  const stored = await resolveStoredBody(role, rawBody);
   const body = stored.body;
+
+  // Customer ↔ professional chat: silently drop number sharing. No error toast.
+  if (!opts?.forceSupport && (role === 'CUSTOMER' || role === 'EXPERT')) {
+    if (await shouldSilentlyBlockNumberShare(bookingId, userId, body)) {
+      return null;
+    }
+  }
 
   const message = await prisma.bookingMessage.create({
     data: {

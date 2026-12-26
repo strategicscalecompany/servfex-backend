@@ -129,7 +129,7 @@ export const getOrderMessages = async (req: Request, res: Response): Promise<voi
 export const postOrderMessage = async (req: Request, res: Response): Promise<void> => {
   try {
     const message = await sendBookingMessage(req.user!.userId, paramId(req), req.body);
-    sendSuccess(res, { message }, 201);
+    sendSuccess(res, { message, blocked: message == null }, 201);
   } catch (err: any) {
     if (handleDispatchError(res, err)) return;
     sendError(res, 'INTERNAL_SERVER_ERROR', err.message, 500);
