@@ -97,10 +97,15 @@ import {
   writeCrewAssignmentInTx,
 } from '../services/crew.assign';
 import {
+  atLocalTime,
   formatTimeSlotLabel,
   resolveBookingDurationMinutes,
   ymdInBookingTz,
 } from '../config/scheduling';
+import {
+  computeIncentiveMoney,
+  getMonthIncentiveProgress,
+} from '../services/expert-incentive.service';
 import { randomUUID } from 'crypto';
 
 const HUB_RESCHEDULE_STATUSES: BookingStatus[] = [
@@ -7825,6 +7830,221 @@ export const createEmployeeStandalonePayoutAdjustment = async (
   }
 };
 
+const CARRY_ADD_REMARK = 'Previous month pending payout';
+const CARRY_DEDUCT_REMARK = 'Pending payout transferred to next month';
+
+function monthPrefixOf(ymd: string): string {
+  return ymd.slice(0, 7);
+}
+
+function monthWindow(prefix: string): { from: string; to: string } {
+  const year = Number(prefix.slice(0, 4));
+  const month = Number(prefix.slice(5, 7));
+  const last = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  return { from: `${prefix}-01`, to: `${prefix}-${String(last).padStart(2, '0')}` };
+}
+
+function shiftMonthPrefix(prefix: string, delta: number): string {
+  const year = Number(prefix.slice(0, 4));
+  const month = Number(prefix.slice(5, 7));
+  const shifted = new Date(Date.UTC(year, month - 1 + delta, 1));
+  return `${shifted.getUTCFullYear()}-${String(shifted.getUTCMonth() + 1).padStart(2, '0')}`;
+}
+
+type MonthPayoutBlock = {
+  from: string;
+  to: string;
+  earnings: string;
+  incentive: string;
+  cashUsed: string;
+  settledPayout: string;
+  pendingPayment: string;
+  partnerPendingPayment: string;
+  latestPayout: { amount: string; paidAt: string } | null;
+};
+
+async function computeMonthPayoutBlock(
+  employeeId: string,
+  vendorId: string,
+  monthPrefix: string,
+  settlements: Array<{ amount: string; createdAt: Date }>,
+  standalone: Array<{ type: string; amount: string; remark: string; createdAt: Date }>
+): Promise<MonthPayoutBlock> {
+  const { from, to } = monthWindow(monthPrefix);
+  const completed = await prisma.booking.findMany({
+    where: {
+      status: 'COMPLETED',
+      scheduledDate: { gte: from, lte: to },
+      OR: [{ employeeId }, { helperEmployeeId: employeeId }],
+    },
+    select: {
+      employeeId: true,
+      helperEmployeeId: true,
+      expertPayout: true,
+      leadPayoutAmount: true,
+      helperPayoutAmount: true,
+      totalAmount: true,
+      packageId: true,
+    },
+  });
+  const standaloneMonth = standalone.filter((row) => {
+    const day = ymdInBookingTz(row.createdAt);
+    return day >= from && day <= to;
+  });
+  const signedStandalone = standaloneMonth.reduce(
+    (acc, row) => acc.plus(row.type === 'DEDUCT' ? asDecimal(row.amount).negated() : asDecimal(row.amount)),
+    asDecimal(0)
+  );
+  const orderIncome = sumMoney(completed.map((row) => resolveProBookingPayout(row, employeeId)));
+  const earnings = orderIncome.plus(signedStandalone);
+
+  let incentive = asDecimal(0);
+  const progress = await getMonthIncentiveProgress({
+    employeeId,
+    vendorId,
+    monthYmd: from,
+  });
+  if (progress.qualified && progress.incentivePercent) {
+    for (const row of completed) {
+      if (row.employeeId !== employeeId) continue;
+      incentive = incentive.plus(computeIncentiveMoney(row.totalAmount ?? 0, progress.incentivePercent));
+    }
+  }
+
+  const cashRows = await prisma.booking.findMany({
+    where: {
+      employeeId,
+      status: 'COMPLETED',
+      AND: [
+        CASH_NOT_SUBMITTED,
+        { OR: [{ paymentMethod: 'CASH' }, { cashCollectedAmount: { not: null } }] },
+      ],
+    },
+    select: {
+      id: true,
+      paymentMethod: true,
+      cashCollectedAmount: true,
+      cashCollectedAt: true,
+      totalAmount: true,
+    },
+  });
+  const cashMap = resolveCashAmountsById(cashRows);
+  const cashUsed = sumMoney([...cashMap.values()]);
+  const monthSettled = sumMoney(
+    settlements
+      .filter((row) => {
+        const day = ymdInBookingTz(row.createdAt);
+        return day >= from && day <= to;
+      })
+      .map((row) => row.amount)
+  );
+  const partnerPending = Prisma.Decimal.max(asDecimal(0), earnings.minus(monthSettled).minus(cashUsed));
+  const pending = Prisma.Decimal.max(asDecimal(0), earnings.plus(incentive).minus(monthSettled).minus(cashUsed));
+  const latest = settlements[0] ?? null;
+
+  return {
+    from,
+    to,
+    earnings: toMoney(earnings),
+    incentive: toMoney(incentive),
+    cashUsed: toMoney(cashUsed),
+    settledPayout: toMoney(monthSettled),
+    pendingPayment: toMoney(pending),
+    partnerPendingPayment: toMoney(partnerPending),
+    latestPayout: latest
+      ? { amount: toMoney(latest.amount), paidAt: latest.createdAt.toISOString() }
+      : null,
+  };
+}
+
+async function ensurePreviousMonthPayoutCarry(
+  employeeId: string,
+  vendorId: string,
+  actorUserId: string
+): Promise<void> {
+  const currentPrefix = monthPrefixOf(ymdInBookingTz());
+  const previousPrefix = shiftMonthPrefix(currentPrefix, -1);
+  const currentWindow = monthWindow(currentPrefix);
+  const previousWindow = monthWindow(previousPrefix);
+
+  const existing = await prisma.payoutAdjustment.findFirst({
+    where: {
+      employeeId,
+      bookingId: null,
+      type: 'ADD',
+      remark: CARRY_ADD_REMARK,
+      createdAt: {
+        gte: atLocalTime(currentWindow.from, 0, 0),
+        lt: atLocalTime(monthWindow(shiftMonthPrefix(currentPrefix, 1)).from, 0, 0),
+      },
+    },
+    select: { id: true },
+  });
+  if (existing) return;
+
+  const [settlements, standalone] = await Promise.all([
+    prisma.proPayoutSettlement.findMany({
+      where: { employeeId },
+      select: { amount: true, createdAt: true },
+      orderBy: { createdAt: 'desc' },
+    }),
+    prisma.payoutAdjustment.findMany({
+      where: { employeeId, OR: [{ bookingId: null }, { bookingId: { isSet: false } }] },
+      select: { type: true, amount: true, remark: true, createdAt: true },
+    }),
+  ]);
+  const previous = await computeMonthPayoutBlock(employeeId, vendorId, previousPrefix, settlements, standalone);
+  const carry = asDecimal(previous.pendingPayment);
+  if (!carry.gt(0)) return;
+
+  const again = await prisma.payoutAdjustment.findFirst({
+    where: {
+      employeeId,
+      bookingId: null,
+      type: 'ADD',
+      remark: CARRY_ADD_REMARK,
+      createdAt: {
+        gte: atLocalTime(currentWindow.from, 0, 0),
+        lt: atLocalTime(monthWindow(shiftMonthPrefix(currentPrefix, 1)).from, 0, 0),
+      },
+    },
+    select: { id: true },
+  });
+  if (again) return;
+
+  const amount = toMoney(carry);
+  await prisma.$transaction([
+    prisma.payoutAdjustment.create({
+      data: {
+        bookingId: null,
+        employeeId,
+        vendorId,
+        type: 'DEDUCT',
+        amount,
+        remark: CARRY_DEDUCT_REMARK,
+        payoutBefore: '0.00',
+        payoutAfter: '0.00',
+        createdByUserId: actorUserId,
+        createdAt: atLocalTime(previousWindow.to, 12, 0),
+      },
+    }),
+    prisma.payoutAdjustment.create({
+      data: {
+        bookingId: null,
+        employeeId,
+        vendorId,
+        type: 'ADD',
+        amount,
+        remark: CARRY_ADD_REMARK,
+        payoutBefore: '0.00',
+        payoutAfter: '0.00',
+        createdByUserId: actorUserId,
+        createdAt: atLocalTime(currentWindow.from, 12, 0),
+      },
+    }),
+  ]);
+}
+
 export const getEmployeeLedger = async (req: Request, res: Response): Promise<void> => {
   try {
     const actor = await resolvePortalActor(req.user!.userId);
@@ -7850,12 +8070,14 @@ export const getEmployeeLedger = async (req: Request, res: Response): Promise<vo
 
     const employee = await prisma.employeeProfile.findFirst({
       where: hubIds ? { id: employeeId, vendorId: { in: hubIds } } : { id: employeeId },
-      select: { id: true, user: { select: { name: true, phone: true, email: true } } },
+      select: { id: true, vendorId: true, user: { select: { name: true, phone: true, email: true } } },
     });
     if (!employee) {
       sendError(res, 'NOT_FOUND', 'Employee not found in your hub', 404);
       return;
     }
+
+    await ensurePreviousMonthPayoutCarry(employee.id, employee.vendorId, req.user!.userId);
 
     const today = ymdInBookingTz();
     let from = isYmd(req.query.from) ? req.query.from : today;
@@ -7918,6 +8140,13 @@ export const getEmployeeLedger = async (req: Request, res: Response): Promise<vo
         (acc, a) => acc.plus(a.type === 'DEDUCT' ? asDecimal(a.amount).negated() : asDecimal(a.amount)),
         asDecimal(0)
       );
+    const monthPayout = await computeMonthPayoutBlock(
+      employeeId,
+      employee.vendorId,
+      monthPrefixOf(today),
+      settlements,
+      standaloneRaw
+    );
 
     sendSuccess(
       res,
@@ -7950,6 +8179,7 @@ export const getEmployeeLedger = async (req: Request, res: Response): Promise<vo
           completedOrders: rangeRows.length,
         },
         standaloneAdjustments: standaloneRange,
+        monthPayout,
         orders: rangeRows.map((b) => ({
           id: b.id,
           bookingNumber: b.bookingNumber,
