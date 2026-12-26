@@ -41,8 +41,11 @@ import {
   getCustomerSupportBootstrap,
 } from '../services/support.service';
 import {
+  contiguousVisitSegmentAround,
   findPreferredCrewForCartGroup,
+  loadCartGroupBookings,
   loadVisitChain,
+  loadVisitChainsReadOnly,
   relinkVisitChainForCartGroup,
   visitChainDto,
 } from '../services/booking-visit-chain';
@@ -697,6 +700,70 @@ async function withWriteConflictRetry<T>(run: () => Promise<T>, attempts = 4): P
   }
 }
 
+const BOOKING_CREATE_INCLUDE = {
+  customer: {
+    include: {
+      user: { select: { name: true, phone: true, email: true } },
+    },
+  },
+  service: {
+    select: { id: true, name: true, slug: true, startingPrice: true, durationText: true, iconUrl: true, imageUrl: true },
+  },
+  package: true,
+  address: true,
+  vendor: true,
+  employee: {
+    include: {
+      user: { select: { name: true, phone: true } },
+    },
+  },
+  statusHistory: true,
+} as const;
+
+const VENDOR_ROUTE_TTL_MS = 20_000;
+
+async function fetchCandidateVendorsForBooking() {
+  return prisma.vendorProfile.findMany({
+    where: {
+      isActive: true,
+      kycStatus: { not: 'REJECTED' },
+    },
+    select: {
+      id: true,
+      latitude: true,
+      longitude: true,
+      serviceRadiusKm: true,
+      location: true,
+      warehouseName: true,
+      companyName: true,
+      user: { select: { id: true, name: true } },
+      vendorServices: {
+        where: { isActive: true },
+        select: { serviceId: true, customPrice: true },
+      },
+      employees: {
+        where: { isAvailable: true },
+        select: { id: true },
+        take: 25,
+      },
+    },
+  });
+}
+
+let vendorRouteCache: {
+  at: number;
+  rows: Awaited<ReturnType<typeof fetchCandidateVendorsForBooking>>;
+} | null = null;
+
+async function loadCandidateVendorsForBooking() {
+  if (vendorRouteCache && Date.now() - vendorRouteCache.at < VENDOR_ROUTE_TTL_MS) {
+    return vendorRouteCache.rows;
+  }
+  const rows = await fetchCandidateVendorsForBooking();
+  vendorRouteCache = { at: Date.now(), rows };
+  return rows;
+}
+
 export const createBooking = async (req: Request, res: Response): Promise<void> => {
   try {
     const userId = req.user!.userId;
@@ -760,8 +827,9 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
       .filter(Boolean)
       .join('\n') || null;
 
-    // Concurrently fetch address, service, customer profile, admins, and active providers in 1 single network flight
-    const [existingAddress, service, customerProfile, admins, candidateVendors] = await Promise.all([
+    // Concurrently fetch address, service, customer profile, and active providers.
+    // Admin notify list is loaded after the booking is saved so checkout is not blocked.
+    const [existingAddress, service, customerProfile, candidateVendors] = await Promise.all([
       addressId
         ? prisma.userAddress.findFirst({ where: { id: addressId, userId } })
         : prisma.userAddress.findFirst({ where: { userId }, orderBy: [{ isDefault: 'desc' }, { createdAt: 'desc' }] }),
@@ -774,35 +842,7 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
         create: { userId, emergencyContact: savedAlternate || null },
         update: savedAlternate ? { emergencyContact: savedAlternate } : {},
       }),
-      prisma.user.findMany({
-        where: { role: 'SUPER_ADMIN', status: 'ACTIVE', deletedAt: null },
-        select: { id: true },
-      }),
-      prisma.vendorProfile.findMany({
-        where: {
-          isActive: true,
-          kycStatus: { not: 'REJECTED' },
-        },
-        select: {
-          id: true,
-          latitude: true,
-          longitude: true,
-          serviceRadiusKm: true,
-          location: true,
-          warehouseName: true,
-          companyName: true,
-          user: { select: { id: true, name: true } },
-          vendorServices: {
-            where: { isActive: true },
-            select: { serviceId: true, customPrice: true },
-          },
-          employees: {
-            where: { isAvailable: true },
-            select: { id: true },
-            take: 25,
-          },
-        },
-      }),
+      loadCandidateVendorsForBooking(),
     ]);
 
     if (!service) {
@@ -868,23 +908,6 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
       selectedPackage = service.packages.find((pkg) => !groupPackageIds.has(pkg.id));
     }
 
-    // Hub-radius package gate: BOM must explicitly enable the package for this hub.
-    if (assignedVendorId && selectedPackage) {
-      const hubPkg = await prisma.hubPackageConfig.findUnique({
-        where: {
-          vendorId_packageId: {
-            vendorId: assignedVendorId,
-            packageId: selectedPackage.id,
-          },
-        },
-        select: { isActive: true },
-      });
-      if (!hubPkg?.isActive) {
-        sendError(res, 'SERVICE_UNAVAILABLE', 'Currently not available', 409);
-        return;
-      }
-    }
-
     let basePrice = asDecimal(service.startingPrice);
     let actualPackageId: string | null = null;
     if (selectedPackage) {
@@ -910,10 +933,37 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
     const totalAmount = basePrice;
     // BOM Account expert-share % (PACKAGE > SUBCATEGORY > CATEGORY) — required for CUSTOMER_APP.
     const { resolveExpertPayoutMoney } = await import('../services/vendor-expert-share.service');
-    let expertPayoutMoney: string | null =
+    const [hubPkg, resolvedPayout, requiredProfessionals] = await Promise.all([
+      assignedVendorId && selectedPackage
+        ? prisma.hubPackageConfig.findUnique({
+            where: {
+              vendorId_packageId: {
+                vendorId: assignedVendorId,
+                packageId: selectedPackage.id,
+              },
+            },
+            select: { isActive: true },
+          })
+        : Promise.resolve(null),
       assignedVendorId && actualPackageId
-        ? await resolveExpertPayoutMoney(assignedVendorId, actualPackageId, toMoney(totalAmount))
-        : null;
+        ? resolveExpertPayoutMoney(assignedVendorId, actualPackageId, toMoney(totalAmount), {
+            categoryId: service.categoryId,
+            subCategoryId: service.subCategoryId,
+          })
+        : Promise.resolve(null),
+      assignedVendorId
+        ? resolveRequiredProfessionals({
+            vendorId: assignedVendorId,
+            packageId: actualPackageId,
+          })
+        : Promise.resolve(consumedHold?.requiredProfessionals || 1),
+    ]);
+    // Hub-radius package gate: BOM must explicitly enable the package for this hub.
+    if (assignedVendorId && selectedPackage && !hubPkg?.isActive) {
+      sendError(res, 'SERVICE_UNAVAILABLE', 'Currently not available', 409);
+      return;
+    }
+    let expertPayoutMoney: string | null = resolvedPayout;
     const bookingNumber = `SFX-${Date.now().toString().slice(-6)}-${Math.floor(100 + Math.random() * 900)}`;
     const now = new Date();
     const inRadius = Boolean(matchedVendor);
@@ -927,13 +977,6 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
 
     // In-radius hub bookings are auto-accepted by the hub; timed slots auto-assign professionals below.
     const initialStatus = matchedVendor ? ('ACCEPTED' as const) : ('PENDING' as const);
-
-    const requiredProfessionals = assignedVendorId
-      ? await resolveRequiredProfessionals({
-          vendorId: assignedVendorId,
-          packageId: actualPackageId,
-        })
-      : consumedHold?.requiredProfessionals || 1;
 
     // Confirm-time claim: no pre-hold. Capacity is checked against real bookings only.
     if (assignedVendorId && timedStart && timedEnd) {
@@ -958,20 +1001,12 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
 
     const timedHubClaim = Boolean(matchedVendor && timedStart && timedEnd);
 
-    const newBooking = await withWriteConflictRetry(() => prisma.$transaction(async (tx) => {
+    const createdBookingId = await withWriteConflictRetry(() => prisma.$transaction(async (tx) => {
       // Confirm-time: claim free pros for this window before the booking is created.
       // A pro already on an overlapping job cannot be claimed — second Book gets SLOT_TAKEN.
+      // claimFreeCrewOrThrow re-checks capacity inside the transaction.
       let claimedCrewIds: string[] = [];
       if (timedHubClaim && assignedVendorId && timedStart && timedEnd) {
-        await assertTimedSlotCapacity({
-          vendorId: assignedVendorId,
-          categoryId: service.categoryId,
-          subCategoryId: service.subCategoryId,
-          packageId: actualPackageId,
-          startAt: timedStart,
-          endAt: timedEnd,
-          required: requiredProfessionals,
-        });
         const preferEmployeeIds = await findPreferredCrewForCartGroup(cartGroupId);
         claimedCrewIds = await claimFreeCrewOrThrow({
           tx,
@@ -997,12 +1032,10 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
         // Lock crew docs first: pro GPS pings write EmployeeProfile every few seconds, and a
         // late in-transaction write to the same doc aborts the claim with a Mongo write conflict.
         const crewLockAt = new Date();
-        for (const crewId of claimedCrewIds) {
-          await tx.employeeProfile.update({
-            where: { id: crewId },
-            data: { lastAssignedAt: crewLockAt },
-          });
-        }
+        await tx.employeeProfile.updateMany({
+          where: { id: { in: claimedCrewIds } },
+          data: { lastAssignedAt: crewLockAt },
+        });
       }
 
       const createStatus =
@@ -1077,25 +1110,7 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
             },
           },
         },
-        include: {
-          customer: {
-            include: {
-              user: { select: { name: true, phone: true, email: true } },
-            },
-          },
-          service: {
-            select: { id: true, name: true, slug: true, startingPrice: true, durationText: true, iconUrl: true, imageUrl: true },
-          },
-          package: true,
-          address: true,
-          vendor: true,
-          employee: {
-            include: {
-              user: { select: { name: true, phone: true } },
-            },
-          },
-          statusHistory: true,
-        },
+        select: { id: true },
       });
 
       if (claimedCrewIds.length > 0) {
@@ -1114,7 +1129,8 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
         expertPayoutMoney = await resolveExpertPayoutMoney(
           assignedVendorId,
           actualPackageId,
-          toMoney(totalAmount)
+          toMoney(totalAmount),
+          { categoryId: service.categoryId, subCategoryId: service.subCategoryId }
         );
       }
       if (expertPayoutMoney) {
@@ -1139,33 +1155,13 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
         },
       });
 
-      if (claimedCrewIds.length > 0) {
-        return tx.booking.findUniqueOrThrow({
-          where: { id: booking.id },
-          include: {
-            customer: {
-              include: {
-                user: { select: { name: true, phone: true, email: true } },
-              },
-            },
-            service: {
-              select: { id: true, name: true, slug: true, startingPrice: true, durationText: true, iconUrl: true, imageUrl: true },
-            },
-            package: true,
-            address: true,
-            vendor: true,
-            employee: {
-              include: {
-                user: { select: { name: true, phone: true } },
-              },
-            },
-            statusHistory: true,
-          },
-        });
-      }
-
-      return booking;
+      return booking.id;
     }, { maxWait: 8000, timeout: 15000 }));
+
+    const newBooking = await prisma.booking.findUniqueOrThrow({
+      where: { id: createdBookingId },
+      include: BOOKING_CREATE_INCLUDE,
+    });
 
     // Only arm auto-dispatch for out-of-radius nearest-expert search.
     if (newBooking.dispatchDueAt) {
@@ -1178,34 +1174,29 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
     const deferNotify = Boolean(
       (req as Request & { servfexDeferBookingNotify?: boolean }).servfexDeferBookingNotify
     );
+    const deferVisitChain = Boolean(
+      (req as Request & { servfexDeferVisitChainRelink?: boolean }).servfexDeferVisitChainRelink
+    );
 
     let bookingPayload: Record<string, unknown> = { ...bookingResult };
-    if (cartGroupId) {
+    if (cartGroupId && !deferVisitChain) {
       const chain = await relinkVisitChainForCartGroup(cartGroupId);
       const chainMeta = visitChainDto(chain);
       const refreshed = await prisma.booking.findUnique({
         where: { id: bookingResult.id },
-        include: {
-          customer: {
-            include: {
-              user: { select: { name: true, phone: true, email: true } },
-            },
-          },
-          service: {
-            select: { id: true, name: true, slug: true, startingPrice: true, durationText: true, iconUrl: true, imageUrl: true },
-          },
-          package: true,
-          address: true,
-          vendor: true,
-          employee: {
-            include: {
-              user: { select: { name: true, phone: true } },
-            },
-          },
-          statusHistory: true,
-        },
+        include: BOOKING_CREATE_INCLUDE,
       });
       bookingPayload = { ...(refreshed || bookingResult), ...chainMeta };
+    } else if (cartGroupId) {
+      bookingPayload = {
+        ...bookingResult,
+        cartGroupId,
+        cartGroupIndex,
+        visitChainPrimaryId: bookingResult.visitChainPrimaryId ?? null,
+        isVisitChain: false,
+        siblingBookingIds: [],
+        visitChain: [],
+      };
     } else {
       bookingPayload = {
         ...bookingResult,
@@ -1228,7 +1219,7 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
         effectiveSlotLabel,
         matchedVendor,
         timedHubClaim,
-        admins,
+        admins: [],
         addressCity: address.city,
       }).catch((err) => console.error('Failed to publish created booking:', err));
     }
@@ -1291,9 +1282,15 @@ async function publishCreatedCustomerBooking(params: {
     effectiveSlotLabel,
     matchedVendor,
     timedHubClaim,
-    admins,
     addressCity,
   } = params;
+  const admins =
+    params.admins.length > 0
+      ? params.admins
+      : await prisma.user.findMany({
+          where: { role: 'SUPER_ADMIN', status: 'ACTIVE', deletedAt: null },
+          select: { id: true },
+        });
   const bookingNumber = booking.bookingNumber as string;
 
   if (matchedVendor?.user && !timedHubClaim) {
@@ -1450,8 +1447,12 @@ export const createCartBookings = async (req: Request, res: Response): Promise<v
           : null;
 
     const originalBody = req.body;
-    const cartReq = req as Request & { servfexDeferBookingNotify?: boolean };
+    const cartReq = req as Request & {
+      servfexDeferBookingNotify?: boolean;
+      servfexDeferVisitChainRelink?: boolean;
+    };
     cartReq.servfexDeferBookingNotify = true;
+    cartReq.servfexDeferVisitChainRelink = true;
     try {
       for (let index = 0; index < items.length; index += 1) {
         req.body = {
@@ -1487,6 +1488,25 @@ export const createCartBookings = async (req: Request, res: Response): Promise<v
     } finally {
       req.body = originalBody;
       cartReq.servfexDeferBookingNotify = false;
+      cartReq.servfexDeferVisitChainRelink = false;
+    }
+
+    if (cartGroupId && createdBookings.length > 0) {
+      await relinkVisitChainForCartGroup(cartGroupId);
+      const group = await loadCartGroupBookings(cartGroupId);
+      for (let i = 0; i < createdBookings.length; i += 1) {
+        const seed = group.find((row) => row.id === createdBookings[i].id);
+        if (!seed) continue;
+        const pool =
+          seed.status !== 'CANCELLED'
+            ? group.filter((row) => row.id === seed.id || row.status !== 'CANCELLED')
+            : group;
+        const chain = contiguousVisitSegmentAround(pool, seed.id);
+        createdBookings[i] = {
+          ...createdBookings[i],
+          ...visitChainDto(chain.length > 0 ? chain : [seed]),
+        };
+      }
     }
 
     sendSuccess(res, { bookings: createdBookings, cartGroupId }, 201);
@@ -1572,11 +1592,15 @@ export const getCustomerBookings = async (req: Request, res: Response): Promise<
       prisma.booking.count({ where }),
     ]);
 
-    const enriched = await Promise.all(
-      bookings.map(async (b) => {
+    const chainIds = bookings
+      .filter((b) => b.cartGroupId || b.visitChainPrimaryId)
+      .map((b) => b.id);
+    const chainsById = await loadVisitChainsReadOnly(chainIds);
+
+    const enriched = bookings.map((b) => {
         const chain =
           b.cartGroupId || b.visitChainPrimaryId
-            ? await loadVisitChain(b.id)
+            ? chainsById.get(b.id) || [b as any]
             : [b as any];
         const primary =
           chain.find((c) => c.id === (b.visitChainPrimaryId || chain[0]?.id)) || chain[0] || null;
@@ -1604,8 +1628,7 @@ export const getCustomerBookings = async (req: Request, res: Response): Promise<
           pinType: startOtp ? ('START' as const) : completionOtp ? ('COMPLETION' as const) : null,
           ...visitChainDto(chain),
         };
-      })
-    );
+    });
 
     sendSuccess(
       res,

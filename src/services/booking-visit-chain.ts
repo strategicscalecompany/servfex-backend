@@ -204,6 +204,92 @@ export async function loadCartGroupBookings(cartGroupId: string): Promise<VisitC
   return sortChainBySchedule(rows as VisitChainBooking[]);
 }
 
+function visitChainPoolForSeed(
+  seed: VisitChainBooking,
+  primaryRows: VisitChainBooking[] | undefined,
+  cartRows: VisitChainBooking[] | undefined
+): VisitChainBooking[] {
+  let pool: VisitChainBooking[] = [seed];
+  if (seed.visitChainPrimaryId) {
+    if ((primaryRows?.length || 0) >= 2) pool = primaryRows as VisitChainBooking[];
+  } else if (seed.cartGroupId && cartRows && cartRows.length > 0) {
+    pool = cartRows;
+  }
+  if (seed.status !== 'CANCELLED') {
+    pool = pool.filter((r) => r.id === seed.id || r.status !== 'CANCELLED');
+  }
+  const segment = contiguousVisitSegmentAround(pool, seed.id);
+  return segment.length >= 1 ? segment : [seed];
+}
+
+/** Read-only visit chains for a bookings list — one batched fetch instead of N round-trips. */
+export async function loadVisitChainsReadOnly(
+  bookingIds: string[]
+): Promise<Map<string, VisitChainBooking[]>> {
+  const out = new Map<string, VisitChainBooking[]>();
+  const ids = [...new Set(bookingIds.filter(Boolean))];
+  if (ids.length === 0) return out;
+
+  const seeds = (await prisma.booking.findMany({
+    where: { id: { in: ids } },
+    select: CHAIN_SELECT,
+  })) as VisitChainBooking[];
+
+  const primaryIds = [
+    ...new Set(seeds.map((s) => s.visitChainPrimaryId).filter((id): id is string => !!id)),
+  ];
+  const cartGroupIds = [
+    ...new Set(
+      seeds
+        .filter((s) => !s.visitChainPrimaryId && s.cartGroupId)
+        .map((s) => s.cartGroupId)
+        .filter((id): id is string => !!id)
+    ),
+  ];
+
+  const [primaryRows, cartRows] = await Promise.all([
+    primaryIds.length > 0
+      ? prisma.booking.findMany({
+          where: { visitChainPrimaryId: { in: primaryIds } },
+          select: CHAIN_SELECT,
+        })
+      : Promise.resolve([]),
+    cartGroupIds.length > 0
+      ? prisma.booking.findMany({
+          where: { cartGroupId: { in: cartGroupIds } },
+          select: CHAIN_SELECT,
+        })
+      : Promise.resolve([]),
+  ]);
+
+  const byPrimary = new Map<string, VisitChainBooking[]>();
+  for (const row of primaryRows as VisitChainBooking[]) {
+    if (!row.visitChainPrimaryId) continue;
+    const list = byPrimary.get(row.visitChainPrimaryId) || [];
+    list.push(row);
+    byPrimary.set(row.visitChainPrimaryId, list);
+  }
+  const byCart = new Map<string, VisitChainBooking[]>();
+  for (const row of cartRows as VisitChainBooking[]) {
+    if (!row.cartGroupId) continue;
+    const list = byCart.get(row.cartGroupId) || [];
+    list.push(row);
+    byCart.set(row.cartGroupId, list);
+  }
+
+  for (const seed of seeds) {
+    out.set(
+      seed.id,
+      visitChainPoolForSeed(
+        seed,
+        seed.visitChainPrimaryId ? byPrimary.get(seed.visitChainPrimaryId) : undefined,
+        seed.cartGroupId ? byCart.get(seed.cartGroupId) : undefined
+      )
+    );
+  }
+  return out;
+}
+
 export async function loadVisitChain(bookingId: string): Promise<VisitChainBooking[]> {
   const seed = await prisma.booking.findUnique({
     where: { id: bookingId },
@@ -212,24 +298,24 @@ export async function loadVisitChain(bookingId: string): Promise<VisitChainBooki
   if (!seed) return [];
 
   // Prefer the contiguous segment around this booking — never the whole multi-day cart.
-  let pool: VisitChainBooking[] = [seed as VisitChainBooking];
+  let primaryRows: VisitChainBooking[] | undefined;
+  let cartRows: VisitChainBooking[] | undefined;
   if (seed.visitChainPrimaryId) {
-    const rows = await prisma.booking.findMany({
+    primaryRows = (await prisma.booking.findMany({
       where: { visitChainPrimaryId: seed.visitChainPrimaryId },
       select: CHAIN_SELECT,
-    });
-    if (rows.length >= 2) pool = rows as VisitChainBooking[];
+    })) as VisitChainBooking[];
   } else if (seed.cartGroupId) {
-    pool = await loadCartGroupBookings(seed.cartGroupId);
+    cartRows = await loadCartGroupBookings(seed.cartGroupId);
   }
 
-  // Never let a CANCELLED sibling block photos, OTP, or completion on an active booking.
-  if (seed.status !== 'CANCELLED') {
-    pool = pool.filter((r) => r.id === seed.id || r.status !== 'CANCELLED');
-  }
-
-  const segment = contiguousVisitSegmentAround(pool, seed.id);
-  const resolved = segment.length >= 1 ? segment : [seed as VisitChainBooking];
+  const resolved = visitChainPoolForSeed(seed as VisitChainBooking, primaryRows, cartRows);
+  const pool =
+    seed.visitChainPrimaryId && (primaryRows?.length || 0) >= 2
+      ? (primaryRows as VisitChainBooking[])
+      : cartRows && cartRows.length > 0
+        ? cartRows
+        : [seed as VisitChainBooking];
 
   // Stale multi-day cart links: clear visitChainPrimaryId so OTP is not written to a sibling job.
   if (seed.visitChainPrimaryId) {

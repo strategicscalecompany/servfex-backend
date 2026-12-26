@@ -23,8 +23,36 @@ type EmployeeWhereBase = {
 
 /** Short TTL — slot browse hammers eligibility on every date tap. */
 const ELIGIBLE_IDS_TTL_MS = 15_000;
-const eligibleIdsCache = new Map<string, { at: number; ids: string[] }>();
+const eligibleMatchCache = new Map<string, { at: number; matches: EligibleEmployeeMatch[] }>();
 const hubCatalogPresenceCache = new Map<string, { at: number; has: boolean }>();
+const hubAssignedCountCache = new Map<string, { at: number; count: number }>();
+
+function eligibleCacheKey(params: {
+  vendorId: string;
+  categoryId?: string | null;
+  subCategoryId?: string | null;
+  packageId?: string | null;
+  requireCheckedIn?: boolean;
+}): string {
+  return [
+    params.vendorId,
+    params.categoryId || '',
+    params.subCategoryId || '',
+    params.packageId || '',
+    params.requireCheckedIn ? '1' : '0',
+  ].join('|');
+}
+
+function pruneEligibleCaches() {
+  if (eligibleMatchCache.size <= 400 && hubAssignedCountCache.size <= 400) return;
+  const cutoff = Date.now() - ELIGIBLE_IDS_TTL_MS;
+  for (const [k, v] of eligibleMatchCache) {
+    if (v.at < cutoff) eligibleMatchCache.delete(k);
+  }
+  for (const [k, v] of hubAssignedCountCache) {
+    if (v.at < cutoff) hubAssignedCountCache.delete(k);
+  }
+}
 
 export type EligibleEmployeeMatch = {
   employeeId: string;
@@ -100,6 +128,12 @@ export async function findEligibleEmployeesWithPriority(params: {
   packageId?: string | null;
   requireCheckedIn?: boolean;
 }): Promise<EligibleEmployeeMatch[]> {
+  const cacheKey = eligibleCacheKey(params);
+  const cached = eligibleMatchCache.get(cacheKey);
+  if (cached && Date.now() - cached.at < ELIGIBLE_IDS_TTL_MS) {
+    return cached.matches.map((m) => ({ ...m }));
+  }
+
   const { vendorId, categoryId, subCategoryId, packageId, requireCheckedIn = false } = params;
   const employeeWhereBase = buildEmployeeWhereBase({ vendorId, requireCheckedIn });
   const match = new Map<string, CatalogAssignmentPriority | null>();
@@ -178,14 +212,16 @@ export async function findEligibleEmployeesWithPriority(params: {
     byPkg.forEach((r) => mergePriority(match, r.employeeId, r.priority));
   }
 
-  if (match.size > 0) {
-    return excludeBomUnavailable(
-      [...match.entries()].map(([employeeId, priority]) => ({ employeeId, priority }))
-    );
-  }
+  const resolved =
+    match.size > 0
+      ? await excludeBomUnavailable(
+          [...match.entries()].map(([employeeId, priority]) => ({ employeeId, priority }))
+        )
+      : [];
 
-  // Strict catalog eligibility: never fall back to unassigned hub pros.
-  return [];
+  eligibleMatchCache.set(cacheKey, { at: Date.now(), matches: resolved });
+  pruneEligibleCaches();
+  return resolved.map((m) => ({ ...m }));
 }
 
 /** Drop pros BOM marked unavailable (Mongo-safe: filter after fetch). */
@@ -212,26 +248,8 @@ export async function findEligibleEmployeeIds(params: {
   packageId?: string | null;
   requireCheckedIn?: boolean;
 }): Promise<string[]> {
-  const key = [
-    params.vendorId,
-    params.categoryId || '',
-    params.subCategoryId || '',
-    params.packageId || '',
-    params.requireCheckedIn ? '1' : '0',
-  ].join('|');
-  const hit = eligibleIdsCache.get(key);
-  if (hit && Date.now() - hit.at < ELIGIBLE_IDS_TTL_MS) return hit.ids;
-
   const matches = await findEligibleEmployeesWithPriority(params);
-  const ids = matches.map((m) => m.employeeId);
-  eligibleIdsCache.set(key, { at: Date.now(), ids });
-  if (eligibleIdsCache.size > 400) {
-    const cutoff = Date.now() - ELIGIBLE_IDS_TTL_MS;
-    for (const [k, v] of eligibleIdsCache) {
-      if (v.at < cutoff) eligibleIdsCache.delete(k);
-    }
-  }
-  return ids;
+  return matches.map((m) => m.employeeId);
 }
 
 export async function isEmployeeEligibleForCatalog(params: {
@@ -270,6 +288,10 @@ export async function countHubProsAssignedToPackage(params: {
   vendorId: string;
   packageId: string;
 }): Promise<number> {
+  const cacheKey = `${params.vendorId}|${params.packageId}`;
+  const cached = hubAssignedCountCache.get(cacheKey);
+  if (cached && Date.now() - cached.at < ELIGIBLE_IDS_TTL_MS) return cached.count;
+
   const pkg = await prisma.servicePackage.findUnique({
     where: { id: params.packageId },
     select: {
@@ -304,6 +326,8 @@ export async function countHubProsAssignedToPackage(params: {
     const byCat = emp.employeeCategories.some((c) => c.categoryId === categoryId);
     if (byPkg || bySub || byCat) n += 1;
   }
+  hubAssignedCountCache.set(cacheKey, { at: Date.now(), count: n });
+  pruneEligibleCaches();
   return n;
 }
 

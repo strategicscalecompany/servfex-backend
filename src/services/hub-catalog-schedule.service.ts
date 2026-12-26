@@ -73,6 +73,9 @@ function rowToResolved(
   };
 }
 
+const SCHEDULE_TTL_MS = 30_000;
+const scheduleCache = new Map<string, { at: number; schedule: ResolvedHubSchedule }>();
+
 /** Subcategory override → category → product defaults (09:00 / 18:00 / +3h). */
 export async function resolveSchedule(params: {
   vendorId: string;
@@ -84,6 +87,10 @@ export async function resolveSchedule(params: {
   if (!vendorId || !categoryId) return defaultHubSchedule();
 
   const subKey = normalizeSubKey(params.subCategoryId);
+  const cacheKey = `${vendorId}|${categoryId}|${subKey}`;
+  const cached = scheduleCache.get(cacheKey);
+  if (cached && Date.now() - cached.at < SCHEDULE_TTL_MS) return cached.schedule;
+
   const keys = subKey
     ? [
         { vendorId, categoryId, subCategoryId: subKey },
@@ -105,13 +112,23 @@ export async function resolveSchedule(params: {
     },
   });
 
+  let schedule = defaultHubSchedule();
   if (subKey) {
     const sub = rows.find((r) => r.subCategoryId === subKey);
-    if (sub) return rowToResolved(sub, 'subcategory');
+    if (sub) schedule = rowToResolved(sub, 'subcategory');
   }
-  const cat = rows.find((r) => r.subCategoryId === '');
-  if (cat) return rowToResolved(cat, 'category');
-  return defaultHubSchedule();
+  if (schedule.source === 'default') {
+    const cat = rows.find((r) => r.subCategoryId === '');
+    if (cat) schedule = rowToResolved(cat, 'category');
+  }
+  scheduleCache.set(cacheKey, { at: Date.now(), schedule });
+  if (scheduleCache.size > 400) {
+    const cutoff = Date.now() - SCHEDULE_TTL_MS;
+    for (const [k, v] of scheduleCache) {
+      if (v.at < cutoff) scheduleCache.delete(k);
+    }
+  }
+  return schedule;
 }
 
 export type DayBounds = {

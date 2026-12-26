@@ -14,6 +14,7 @@ import { countFreeEligiblePros, SLOT_TAKEN_MESSAGE } from './slot.engine';
 import { employeeIdsOnApprovedLeave } from './leave.service';
 
 type Tx = Prisma.TransactionClient;
+type Db = Tx | typeof prisma;
 
 /** One pro cannot take two overlapping jobs — loser gets SLOT_TAKEN. */
 export function slotTakenError(
@@ -25,40 +26,72 @@ export function slotTakenError(
   return err;
 }
 
-async function employeeBusy(
-  tx: Tx,
-  employeeId: string,
+function bookingOverlapsWindow(
+  row: { scheduledStartAt: Date | null; scheduledEndAt: Date | null; scheduledDate: string },
+  startAt: Date,
+  endAt: Date,
+  dayYmd: string
+): boolean {
+  if (row.scheduledStartAt && row.scheduledEndAt) {
+    return intervalsOverlap(startAt, endAt, row.scheduledStartAt, row.scheduledEndAt, TRAVEL_BUFFER_MINUTES /* 0 */);
+  }
+  return row.scheduledDate === dayYmd;
+}
+
+/** One calendar scan for every candidate pro — avoids a Mumbai round-trip per employee. */
+async function busyEmployeeIdSet(
+  tx: Db,
+  employeeIds: string[],
   startAt: Date,
   endAt: Date,
   excludeBookingId?: string
-): Promise<boolean> {
+): Promise<Set<string>> {
+  const busy = new Set<string>();
+  if (employeeIds.length === 0) return busy;
+  const idSet = new Set(employeeIds);
   const rows = await tx.booking.findMany({
     where: {
       id: excludeBookingId ? { not: excludeBookingId } : undefined,
       status: { in: ACTIVE_JOB_STATUSES },
       OR: [
-        { employeeId },
-        { helperEmployeeId: employeeId },
-        { crewMembers: { some: { employeeId, status: CrewMemberStatus.ASSIGNED } } },
+        { employeeId: { in: employeeIds } },
+        { helperEmployeeId: { in: employeeIds } },
+        { crewMembers: { some: { employeeId: { in: employeeIds }, status: CrewMemberStatus.ASSIGNED } } },
       ],
     },
     select: {
+      employeeId: true,
+      helperEmployeeId: true,
       scheduledStartAt: true,
       scheduledEndAt: true,
       scheduledDate: true,
+      crewMembers: {
+        where: { employeeId: { in: employeeIds }, status: CrewMemberStatus.ASSIGNED },
+        select: { employeeId: true },
+      },
     },
   });
   const dayYmd = ymdInBookingTz(startAt);
-  for (const r of rows) {
-    if (r.scheduledStartAt && r.scheduledEndAt) {
-      if (intervalsOverlap(startAt, endAt, r.scheduledStartAt, r.scheduledEndAt, TRAVEL_BUFFER_MINUTES /* 0 */)) {
-        return true;
-      }
-    } else if (r.scheduledDate === dayYmd) {
-      return true;
+  for (const row of rows) {
+    if (!bookingOverlapsWindow(row, startAt, endAt, dayYmd)) continue;
+    if (row.employeeId && idSet.has(row.employeeId)) busy.add(row.employeeId);
+    if (row.helperEmployeeId && idSet.has(row.helperEmployeeId)) busy.add(row.helperEmployeeId);
+    for (const crew of row.crewMembers) {
+      if (idSet.has(crew.employeeId)) busy.add(crew.employeeId);
     }
   }
-  return false;
+  return busy;
+}
+
+async function employeeBusy(
+  tx: Db,
+  employeeId: string,
+  startAt: Date,
+  endAt: Date,
+  excludeBookingId?: string
+): Promise<boolean> {
+  const busy = await busyEmployeeIdSet(tx, [employeeId], startAt, endAt, excludeBookingId);
+  return busy.has(employeeId);
 }
 
 export async function pickCrewForSlot(params: {
@@ -95,13 +128,20 @@ export async function pickCrewForSlot(params: {
   );
   const eligible = eligibleMatches.map((m) => m.employeeId);
   const preferSet = new Set((params.preferEmployeeIds || []).filter(Boolean));
+  const busyIds = await busyEmployeeIdSet(
+    db,
+    eligible,
+    params.startAt,
+    params.endAt,
+    params.excludeBookingId
+  );
 
   // Prefer earlier cart-group crew when they remain eligible and free.
   if (preferSet.size > 0) {
     const preferredFree: string[] = [];
     for (const id of params.preferEmployeeIds || []) {
       if (!eligible.includes(id)) continue;
-      if (await employeeBusy(db, id, params.startAt, params.endAt, params.excludeBookingId)) {
+      if (busyIds.has(id)) {
         continue;
       }
       preferredFree.push(id);
@@ -141,7 +181,7 @@ export async function pickCrewForSlot(params: {
   for (const p of profiles) {
     // BOM marked unavailable — never auto-assign.
     if (p.bomUnavailableAt) continue;
-    if (await employeeBusy(db, p.id, params.startAt, params.endAt, params.excludeBookingId)) {
+    if (busyIds.has(p.id)) {
       continue;
     }
     let score = 0;
@@ -212,10 +252,15 @@ export async function claimFreeCrewOrThrow(
     throw slotTakenError();
   }
   const db = params.tx || prisma;
-  for (const id of ids) {
-    if (await employeeBusy(db, id, params.startAt, params.endAt, params.excludeBookingId)) {
-      throw slotTakenError();
-    }
+  const busyIds = await busyEmployeeIdSet(
+    db,
+    ids,
+    params.startAt,
+    params.endAt,
+    params.excludeBookingId
+  );
+  if (ids.some((id) => busyIds.has(id))) {
+    throw slotTakenError();
   }
   return ids;
 }
@@ -298,24 +343,22 @@ export async function writeCrewAssignmentInTx(
     })),
   });
 
-  for (const employeeId of params.employeeIds) {
-    await tx.bookingAssignment.create({
-      data: {
-        bookingId: params.bookingId,
-        employeeId,
-        method,
-        status: 'OFFERED',
-        assignedBy: params.assignedBy,
-        reason: 'Timed slot auto-assign',
-        offeredAt: now,
-      },
-    });
-    // Same-doc write serializes concurrent claims for this pro on Mongo.
-    await tx.employeeProfile.update({
-      where: { id: employeeId },
-      data: { lastAssignedAt: now },
-    });
-  }
+  await tx.bookingAssignment.createMany({
+    data: params.employeeIds.map((employeeId) => ({
+      bookingId: params.bookingId,
+      employeeId,
+      method,
+      status: 'OFFERED',
+      assignedBy: params.assignedBy,
+      reason: 'Timed slot auto-assign',
+      offeredAt: now,
+    })),
+  });
+  // Same-doc write serializes concurrent claims for this pro on Mongo.
+  await tx.employeeProfile.updateMany({
+    where: { id: { in: params.employeeIds } },
+    data: { lastAssignedAt: now },
+  });
 
   if (params.createStatusHistory !== false) {
     await tx.bookingStatusHistory.create({

@@ -103,10 +103,17 @@ export function computeExpertPayoutFromPercent(
 export async function resolveExpertPayoutMoney(
   vendorId: string | null | undefined,
   packageId: string | null | undefined,
-  totalAmount: string | number
+  totalAmount: string | number,
+  catalogIds?: { categoryId?: string | null; subCategoryId?: string | null }
 ): Promise<string | null> {
   if (!vendorId || !packageId) return null;
-  const resolved = await resolveExpertPercent(vendorId, packageId);
+  const resolved = catalogIds
+    ? await resolveIncentiveShareFields(vendorId, {
+        packageId,
+        categoryId: catalogIds.categoryId,
+        subCategoryId: catalogIds.subCategoryId,
+      })
+    : await resolveExpertPercent(vendorId, packageId);
   if (resolved.expertPercent == null) return null;
   const payout = computeExpertPayoutFromPercent(totalAmount, resolved.expertPercent);
   return asDecimal(payout).gt(0) ? payout : null;
