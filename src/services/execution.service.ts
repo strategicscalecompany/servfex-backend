@@ -488,7 +488,42 @@ export async function getTrackingSnapshot(userId: string, bookingId: string) {
   };
 }
 
-export async function issueStartOtp(bookingId: string, forceNew = false) {
+function liveFourDigitPin(token: unknown): string | null {
+  const value = typeof token === 'string' ? token.trim() : '';
+  return /^\d{4}$/.test(value) ? value : null;
+}
+
+/** Unused visit PIN already stored on this booking or a contiguous sibling. */
+function existingStartOtpFromChain(
+  focus: { qrChallengeToken?: string | null; qrVerifiedAt?: Date | null },
+  chain: Array<{ qrChallengeToken?: string | null; qrVerifiedAt?: Date | null }>
+): string | null {
+  if (focus.qrVerifiedAt) return null;
+  const primary = chain[0];
+  const fromPrimary = primary && !primary.qrVerifiedAt ? liveFourDigitPin(primary.qrChallengeToken) : null;
+  if (fromPrimary) return fromPrimary;
+  const fromFocus = liveFourDigitPin(focus.qrChallengeToken);
+  if (fromFocus) return fromFocus;
+  for (const row of chain) {
+    if (row.qrVerifiedAt) continue;
+    const pin = liveFourDigitPin(row.qrChallengeToken);
+    if (pin) return pin;
+  }
+  return null;
+}
+
+function existingCompletionOtpFromChain(
+  chain: Array<{ completionOtpToken?: string | null; completionOtpVerifiedAt?: Date | null }>
+): string | null {
+  for (const row of chain) {
+    if (row.completionOtpVerifiedAt) continue;
+    const pin = liveFourDigitPin(row.completionOtpToken);
+    if (pin) return pin;
+  }
+  return null;
+}
+
+export async function issueStartOtp(bookingId: string, _forceNew = false) {
   const chain = await loadVisitChain(bookingId);
   // Always anchor OTP to the booking being opened (and its contiguous visit only).
   const focus =
@@ -499,8 +534,14 @@ export async function issueStartOtp(bookingId: string, forceNew = false) {
   if (focus.qrVerifiedAt) {
     throw new DispatchError('OTP_ALREADY_USED', 'Start OTP has already been used', 400);
   }
-  const existing = focus.qrChallengeToken;
-  if (!forceNew && existing) {
+  // Unused PINs stay fixed until used — never remint on customer reopen / BOM refresh.
+  const existing = existingStartOtpFromChain(focus, chain);
+  if (existing) {
+    const needsSync = chain.some((row) => !row.qrVerifiedAt && row.qrChallengeToken !== existing);
+    if (needsSync) {
+      const expiresAt = addSeconds(new Date(), env.START_OTP_EXPIRY_MINUTES * 60);
+      await syncSharedStartOtpToChain(bookingId, existing, expiresAt);
+    }
     return existing;
   }
   const token = generateStartOtp();
@@ -704,7 +745,7 @@ export async function beginWorkAfterBeforePhotos(userId: string, bookingId: stri
   return updated;
 }
 
-export async function issueCompletionOtp(bookingId: string, forceNew = false) {
+export async function issueCompletionOtp(bookingId: string, _forceNew = false) {
   const chain = await loadVisitChain(bookingId);
   const booking = chain[0] || (await prisma.booking.findUnique({ where: { id: bookingId } }));
   if (!booking) throw new DispatchError('NOT_FOUND', 'Booking not found', 404);
@@ -720,8 +761,16 @@ export async function issueCompletionOtp(bookingId: string, forceNew = false) {
   if (!anyInProgress && !['IN_PROGRESS', 'AWAITING_CUSTOMER_CONFIRMATION'].includes(booking.status)) {
     throw new DispatchError('BAD_REQUEST', `Cannot issue a completion PIN while booking is ${booking.status}`, 400);
   }
-  const existing = booking.completionOtpToken;
-  if (!forceNew && existing) {
+  // Unused completion PINs stay fixed until used — customer reopen must show the same code as BOM.
+  const existing = existingCompletionOtpFromChain(chain) || liveFourDigitPin(booking.completionOtpToken);
+  if (existing) {
+    const needsSync = chain.some(
+      (row) => !row.completionOtpVerifiedAt && row.completionOtpToken !== existing
+    );
+    if (needsSync) {
+      const expiresAt = addSeconds(new Date(), env.START_OTP_EXPIRY_MINUTES * 60);
+      await syncSharedCompletionOtpToChain(bookingId, existing, expiresAt);
+    }
     return existing;
   }
   const token = generateCompletionOtp();

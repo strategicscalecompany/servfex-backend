@@ -14,10 +14,64 @@ interface CacheEntry<T> {
 
 const catalogMemoryCache = new Map<string, CacheEntry<any>>();
 const CACHE_TTL_MS = 2 * 60 * 1000; // 2 minutes in-memory cache
+const HUB_LIST_TTL_MS = 45_000;
+let reachabilityHubCache: { rows: any[]; expiresAt: number } | null = null;
+let contactHubCache: { rows: any[]; expiresAt: number } | null = null;
+const homeLayoutCache = new Map<string, CacheEntry<any>>();
 
 export const invalidateCatalogCache = (): void => {
   catalogMemoryCache.clear();
+  homeLayoutCache.clear();
+  reachabilityHubCache = null;
+  contactHubCache = null;
 };
+
+async function loadReachabilityHubs() {
+  if (reachabilityHubCache && reachabilityHubCache.expiresAt > Date.now()) {
+    return reachabilityHubCache.rows;
+  }
+  const rows = await prisma.vendorProfile.findMany({
+    where: { isActive: true },
+    select: {
+      id: true,
+      companyName: true,
+      warehouseName: true,
+      latitude: true,
+      longitude: true,
+      serviceRadiusKm: true,
+    },
+  });
+  reachabilityHubCache = { rows, expiresAt: Date.now() + HUB_LIST_TTL_MS };
+  return rows;
+}
+
+async function loadContactHubs() {
+  if (contactHubCache && contactHubCache.expiresAt > Date.now()) {
+    return contactHubCache.rows;
+  }
+  const rows = await prisma.vendorProfile.findMany({
+    where: { isActive: true },
+    select: {
+      id: true,
+      companyName: true,
+      warehouseName: true,
+      warehousePhone: true,
+      latitude: true,
+      longitude: true,
+      user: { select: { phone: true, name: true, status: true, deletedAt: true } },
+      managers: {
+        where: { kind: 'OPERATIONS', user: { status: 'ACTIVE', deletedAt: null } },
+        orderBy: { createdAt: 'asc' },
+        take: 1,
+        select: {
+          user: { select: { name: true, phone: true } },
+        },
+      },
+    },
+  });
+  contactHubCache = { rows, expiresAt: Date.now() + HUB_LIST_TTL_MS };
+  return rows;
+}
 
 const notDeletedClause = {
   OR: [
@@ -80,17 +134,7 @@ const resolveReachableServiceIds = async (
     return emptyReachability();
   }
 
-  const hubs = await prisma.vendorProfile.findMany({
-    where: { isActive: true },
-    select: {
-      id: true,
-      companyName: true,
-      warehouseName: true,
-      latitude: true,
-      longitude: true,
-      serviceRadiusKm: true,
-    },
-  });
+  const hubs = await loadReachabilityHubs();
 
   type Covering = { id: string; name: string; distanceKm: number };
   const covering: Covering[] = [];
@@ -197,26 +241,7 @@ const resolveNearestHubOperationsContact = async (
   phone: string;
   distanceKm: number | null;
 } | null> => {
-  const hubs = await prisma.vendorProfile.findMany({
-    where: { isActive: true },
-    select: {
-      id: true,
-      companyName: true,
-      warehouseName: true,
-      warehousePhone: true,
-      latitude: true,
-      longitude: true,
-      user: { select: { phone: true, name: true, status: true, deletedAt: true } },
-      managers: {
-        where: { kind: 'OPERATIONS', user: { status: 'ACTIVE', deletedAt: null } },
-        orderBy: { createdAt: 'asc' },
-        take: 1,
-        select: {
-          user: { select: { name: true, phone: true } },
-        },
-      },
-    },
-  });
+  const hubs = await loadContactHubs();
 
   if (hubs.length === 0) return null;
 
@@ -942,6 +967,15 @@ export const getCatalogHomeLayout = async (req: Request, res: Response): Promise
 
     const latitude = parseCoord(req.query.latitude ?? req.query.lat);
     const longitude = parseCoord(req.query.longitude ?? req.query.lng);
+    const locKey =
+      isValidCoordinate(latitude, longitude)
+        ? `${(latitude as number).toFixed(3)}:${(longitude as number).toFixed(3)}`
+        : 'noloc';
+    const cachedLayout = homeLayoutCache.get(locKey);
+    if (cachedLayout && cachedLayout.expiresAt > Date.now()) {
+      sendSuccess(res, cachedLayout.data, 200);
+      return;
+    }
     const reachability = await resolveReachableServiceIds(latitude, longitude);
     const nearestContact = reachability.inServiceArea
       ? null
@@ -967,6 +1001,7 @@ export const getCatalogHomeLayout = async (req: Request, res: Response): Promise
       coverage: coveragePayload(reachability),
       nearestHubContact: nearestContact,
     };
+    homeLayoutCache.set(locKey, { data: payload, expiresAt: Date.now() + 20_000 });
 
     sendSuccess(res, payload, 200);
   } catch (err: any) {

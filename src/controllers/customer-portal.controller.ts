@@ -1178,19 +1178,6 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
     const deferNotify = Boolean(
       (req as Request & { servfexDeferBookingNotify?: boolean }).servfexDeferBookingNotify
     );
-    if (!deferNotify) {
-      await publishCreatedCustomerBooking({
-        userId,
-        booking: bookingResult,
-        serviceName: service.name,
-        effectiveDate,
-        effectiveSlotLabel,
-        matchedVendor,
-        timedHubClaim,
-        admins,
-        addressCity: address.city,
-      });
-    }
 
     let bookingPayload: Record<string, unknown> = { ...bookingResult };
     if (cartGroupId) {
@@ -1232,6 +1219,19 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
     }
 
     sendSuccess(res, { booking: bookingPayload }, 201);
+    if (!deferNotify) {
+      void publishCreatedCustomerBooking({
+        userId,
+        booking: bookingResult,
+        serviceName: service.name,
+        effectiveDate,
+        effectiveSlotLabel,
+        matchedVendor,
+        timedHubClaim,
+        admins,
+        addressCity: address.city,
+      }).catch((err) => console.error('Failed to publish created booking:', err));
+    }
   } catch (err: any) {
     if (err?.code === 'SLOT_TAKEN') {
       sendError(res, 'SLOT_TAKEN', err.message || SLOT_TAKEN_MESSAGE, 409);
@@ -1489,31 +1489,32 @@ export const createCartBookings = async (req: Request, res: Response): Promise<v
       cartReq.servfexDeferBookingNotify = false;
     }
 
-    const admins = await prisma.user.findMany({
-      where: { role: 'SUPER_ADMIN', status: 'ACTIVE', deletedAt: null },
-      select: { id: true },
-    });
-    for (const booking of createdBookings) {
-      await publishCreatedCustomerBooking({
-        userId,
-        booking,
-        serviceName: booking.service?.name || 'Service',
-        effectiveDate: booking.scheduledDate,
-        effectiveSlotLabel: booking.scheduledTimeSlot,
-        matchedVendor: booking.vendor
-          ? {
-              user: booking.vendor.userId ? { id: booking.vendor.userId } : null,
-              warehouseName: booking.vendor.warehouseName,
-              companyName: booking.vendor.companyName,
-            }
-          : null,
-        timedHubClaim: Boolean(booking.scheduledStartAt && booking.scheduledEndAt && booking.vendorId),
-        admins,
-        addressCity: booking.address?.city,
-      });
-    }
-
     sendSuccess(res, { bookings: createdBookings, cartGroupId }, 201);
+    void (async () => {
+      const admins = await prisma.user.findMany({
+        where: { role: 'SUPER_ADMIN', status: 'ACTIVE', deletedAt: null },
+        select: { id: true },
+      });
+      for (const booking of createdBookings) {
+        await publishCreatedCustomerBooking({
+          userId,
+          booking,
+          serviceName: booking.service?.name || 'Service',
+          effectiveDate: booking.scheduledDate,
+          effectiveSlotLabel: booking.scheduledTimeSlot,
+          matchedVendor: booking.vendor
+            ? {
+                user: booking.vendor.userId ? { id: booking.vendor.userId } : null,
+                warehouseName: booking.vendor.warehouseName,
+                companyName: booking.vendor.companyName,
+              }
+            : null,
+          timedHubClaim: Boolean(booking.scheduledStartAt && booking.scheduledEndAt && booking.vendorId),
+          admins,
+          addressCity: booking.address?.city,
+        });
+      }
+    })().catch((err) => console.error('Failed to publish cart bookings:', err));
   } catch (err: any) {
     await rollbackCartCheckoutBookings(
       userId,
@@ -1534,7 +1535,7 @@ export const getCustomerBookings = async (req: Request, res: Response): Promise<
     const userId = req.user!.userId;
     const statusQuery = typeof req.query.status === 'string' ? req.query.status : undefined;
     const page = parseInt(String(req.query.page || '1'), 10) || 1;
-    const limit = Math.min(Math.max(parseInt(String(req.query.limit || '10'), 10) || 10, 1), 50);
+    const limit = Math.min(Math.max(parseInt(String(req.query.limit || '50'), 10) || 50, 1), 50);
     const skip = (page - 1) * limit;
 
     const where: Prisma.BookingWhereInput = {
@@ -1573,7 +1574,10 @@ export const getCustomerBookings = async (req: Request, res: Response): Promise<
 
     const enriched = await Promise.all(
       bookings.map(async (b) => {
-        const chain = await loadVisitChain(b.id);
+        const chain =
+          b.cartGroupId || b.visitChainPrimaryId
+            ? await loadVisitChain(b.id)
+            : [b as any];
         const primary =
           chain.find((c) => c.id === (b.visitChainPrimaryId || chain[0]?.id)) || chain[0] || null;
         // Only share OTP across a real contiguous visit — never borrow another day's PIN.
@@ -1971,7 +1975,8 @@ export const getBookingStartOtp = async (req: Request, res: Response): Promise<v
   try {
     const userId = req.user!.userId;
     const id = req.params.id as string;
-    const refresh = String(req.query.refresh || '') === 'true';
+    // Unused PINs never remint — ignore refresh=true so reopen keeps the same code BOM already has.
+    const refresh = false;
 
     const customerProfile = await prisma.customerProfile.findUnique({
       where: { userId },
@@ -2008,6 +2013,7 @@ export const getBookingStartOtp = async (req: Request, res: Response): Promise<v
         return;
       }
       const completionToken = await issueCompletionOtp(id, refresh);
+      res.setHeader('Cache-Control', 'no-store');
       sendSuccess(res, {
         bookingId: id,
         bookingNumber: booking.bookingNumber,
@@ -2024,6 +2030,7 @@ export const getBookingStartOtp = async (req: Request, res: Response): Promise<v
 
     const token = await issueStartOtp(id, refresh);
 
+    res.setHeader('Cache-Control', 'no-store');
     sendSuccess(res, {
       bookingId: id,
       bookingNumber: booking.bookingNumber,

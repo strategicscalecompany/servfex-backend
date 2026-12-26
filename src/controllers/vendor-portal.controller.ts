@@ -2938,7 +2938,7 @@ export const getVendorOrderById = async (req: Request, res: Response): Promise<v
       const pinTerminal = ['COMPLETED', 'CANCELLED', 'DECLINED'].includes(order.status);
       let startOtp: string | null = null;
       let completionOtp: string | null = null;
-      // Same issue path as the customer app: reuse a live PIN, regenerate only when expired,
+      // Same issue path as the customer app: reuse the unused PIN until it is used,
       // so BOM never shows a stale code that the expert's verify call would reject.
       if (!pinTerminal) {
         try {
