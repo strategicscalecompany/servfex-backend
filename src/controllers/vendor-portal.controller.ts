@@ -3597,115 +3597,135 @@ export const completeOrder = async (req: Request, res: Response): Promise<void> 
       return;
     }
 
-    try {
-      await prisma.$transaction(async (tx) => {
-        const members = await tx.booking.findMany({ where: { id: { in: chainIds } } });
-        if (members.length === 0) throw Object.assign(new Error('Order not found'), { code: 'NOT_FOUND' });
-        for (const current of members) {
-          if (
-            current.status === 'AWAITING_CUSTOMER_CONFIRMATION' ||
-            current.status === 'AWAITING_PAYMENT' ||
-            current.status === 'COMPLETED'
-          ) {
-            continue;
-          }
-          if (!(COMPLETABLE_JOB_STATUSES as readonly string[]).includes(current.status)) {
-            throw Object.assign(new Error(`Cannot complete order in ${current.status} status.`), { code: 'BAD_REQUEST' });
-          }
-          if (current.status !== 'IN_PROGRESS' && chainIds.length === 1) {
-            throw Object.assign(new Error(`Cannot complete order in ${current.status} status.`), { code: 'BAD_REQUEST' });
-          }
-          // Visit chain: later packages may still be ARRIVED after before photos for package 1 only —
-          // require every member IN_PROGRESS before shared close.
-          if (chainIds.length > 1 && current.status !== 'IN_PROGRESS') {
-            throw Object.assign(
-              new Error(
-                `Complete before photos and start work on #${current.bookingNumber} before closing this visit.`
-              ),
-              { code: 'BAD_REQUEST' }
-            );
-          }
-          if (!current.qrVerifiedAt) {
-            throw Object.assign(new Error('Cannot complete order without verified start OTP'), { code: 'BAD_REQUEST' });
-          }
-          if (!hasRequiredCompletionPhotos(current.completionPhotoUrls)) {
-            throw Object.assign(
-              new Error(
-                `Upload at least ${MIN_COMPLETION_PHOTOS} completion photographs for #${current.bookingNumber} before finishing.`
-              ),
-              { code: 'COMPLETION_PHOTOS_REQUIRED' }
-            );
-          }
+    const doneStatuses = new Set(['AWAITING_CUSTOMER_CONFIRMATION', 'AWAITING_PAYMENT', 'COMPLETED']);
+    const finishVisit = async (db: Prisma.TransactionClient) => {
+      const members = await db.booking.findMany({ where: { id: { in: chainIds } } });
+      if (members.length === 0) throw Object.assign(new Error('Order not found'), { code: 'NOT_FOUND' });
+      for (const current of members) {
+        if (doneStatuses.has(current.status)) continue;
+        if (!(COMPLETABLE_JOB_STATUSES as readonly string[]).includes(current.status)) {
+          throw Object.assign(new Error(`Cannot complete order in ${current.status} status.`), { code: 'BAD_REQUEST' });
         }
+        if (current.status !== 'IN_PROGRESS' && chainIds.length === 1) {
+          throw Object.assign(new Error(`Cannot complete order in ${current.status} status.`), { code: 'BAD_REQUEST' });
+        }
+        // Visit chain: later packages may still be ARRIVED after before photos for package 1 only —
+        // require every member IN_PROGRESS before shared close.
+        if (chainIds.length > 1 && current.status !== 'IN_PROGRESS') {
+          throw Object.assign(
+            new Error(
+              `Complete before photos and start work on #${current.bookingNumber} before closing this visit.`
+            ),
+            { code: 'BAD_REQUEST' }
+          );
+        }
+        if (!current.qrVerifiedAt) {
+          throw Object.assign(new Error('Cannot complete order without verified start OTP'), { code: 'BAD_REQUEST' });
+        }
+        if (!hasRequiredCompletionPhotos(current.completionPhotoUrls)) {
+          throw Object.assign(
+            new Error(
+              `Upload at least ${MIN_COMPLETION_PHOTOS} completion photographs for #${current.bookingNumber} before finishing.`
+            ),
+            { code: 'COMPLETION_PHOTOS_REQUIRED' }
+          );
+        }
+      }
 
-        // Completion PIN is the customer's authorization — mark COMPLETED instantly (no approval gate).
-        const nextStatus: BookingStatus = 'COMPLETED';
-        const now = new Date();
-        for (const current of members) {
-          if (
-            current.status === 'AWAITING_CUSTOMER_CONFIRMATION' ||
-            current.status === 'AWAITING_PAYMENT' ||
-            current.status === 'COMPLETED'
-          ) {
-            continue;
-          }
-          const flipped = await tx.booking.updateMany({
-            where: {
-              id: current.id,
-              status: { in: [...COMPLETABLE_JOB_STATUSES] as BookingStatus[] },
-            },
-            data: {
-              status: nextStatus,
-              completionRequestedAt: now,
-              customerConfirmedAt: now,
-              ...(deskManaged
-                ? {
-                    paymentStatus: 'PAID',
-                    qrVerifiedAt: current.qrVerifiedAt || now,
-                  }
-                : {}),
-            },
+      // Completion PIN is the customer's authorization — mark COMPLETED instantly (no approval gate).
+      const nextStatus: BookingStatus = 'COMPLETED';
+      const now = new Date();
+      let flippedCount = 0;
+      for (const current of members) {
+        if (doneStatuses.has(current.status)) continue;
+        const flipped = await db.booking.updateMany({
+          where: {
+            id: current.id,
+            status: { in: [...COMPLETABLE_JOB_STATUSES] as BookingStatus[] },
+          },
+          data: {
+            status: nextStatus,
+            completionRequestedAt: now,
+            customerConfirmedAt: now,
+            ...(deskManaged
+              ? {
+                  paymentStatus: 'PAID',
+                  qrVerifiedAt: current.qrVerifiedAt || now,
+                }
+              : {}),
+          },
+        });
+        if (flipped.count !== 1) {
+          const fresh = await db.booking.findUnique({
+            where: { id: current.id },
+            select: { status: true },
           });
-          if (flipped.count !== 1) {
-            throw Object.assign(new Error('Completion changed while submitting. Please refresh.'), {
-              code: 'ASSIGNMENT_CONFLICT',
-            });
-          }
-          await tx.bookingStatusHistory.create({
-            data: {
-              bookingId: current.id,
-              oldStatus: current.status,
-              newStatus: nextStatus,
-              changedBy: userId,
-              changedByRole: (user?.role as any) || 'EMPLOYEE',
-              reason:
-                completionReason ||
-                (deskManaged
-                  ? 'Working Professional completed desk-assigned job and confirmed on-site UPI collection.'
-                  : chainIds.length > 1
-                    ? 'Technician completed visit-chain services with customer completion PIN.'
-                    : 'Technician completed service delivery with customer completion PIN.'),
-            },
+          if (fresh && doneStatuses.has(fresh.status)) continue;
+          throw Object.assign(new Error('Completion changed while submitting. Please refresh.'), {
+            code: 'ASSIGNMENT_CONFLICT',
           });
         }
-        if (booking.employeeId) {
-          await tx.employeeProfile.update({
-            where: { id: booking.employeeId },
-            data: { completedJobs: { increment: members.length } },
-          });
+        flippedCount += 1;
+        await db.bookingStatusHistory.create({
+          data: {
+            bookingId: current.id,
+            oldStatus: current.status,
+            newStatus: nextStatus,
+            changedBy: userId,
+            changedByRole: (user?.role as any) || 'EMPLOYEE',
+            reason:
+              completionReason ||
+              (deskManaged
+                ? 'Working Professional completed desk-assigned job and confirmed on-site UPI collection.'
+                : chainIds.length > 1
+                  ? 'Technician completed visit-chain services with customer completion PIN.'
+                  : 'Technician completed service delivery with customer completion PIN.'),
+          },
+        });
+      }
+      if (booking.employeeId && flippedCount > 0) {
+        await db.employeeProfile.update({
+          where: { id: booking.employeeId },
+          data: { completedJobs: { increment: flippedCount } },
+        });
+      }
+    };
+
+    const chainFullyCompleted = async () => {
+      const rows = await prisma.booking.findMany({
+        where: { id: { in: chainIds } },
+        select: { status: true },
+      });
+      return rows.length === chainIds.length && rows.every((row) => doneStatuses.has(row.status));
+    };
+
+    try {
+      try {
+        await prisma.$transaction((tx) => finishVisit(tx), { maxWait: 8_000, timeout: 12_000 });
+      } catch (txErr: any) {
+        const timedOut =
+          txErr?.code === 'P2028' ||
+          txErr?.code === 'P2034' ||
+          /transaction/i.test(String(txErr?.message || ''));
+        if (!timedOut) throw txErr;
+        if (!(await chainFullyCompleted())) {
+          await finishVisit(prisma as unknown as Prisma.TransactionClient);
         }
-      }, { maxWait: 20_000, timeout: 45_000 });
+      }
     } catch (err: any) {
       if (err.code === 'COMPLETION_PHOTOS_REQUIRED' || err.code === 'BAD_REQUEST' || err.code === 'ASSIGNMENT_CONFLICT' || err.code === 'NOT_FOUND') {
         sendError(res, err.code, err.message, err.code === 'ASSIGNMENT_CONFLICT' ? 409 : err.code === 'NOT_FOUND' ? 404 : 400);
         return;
       }
-      if (err.code === 'P2028' || err.code === 'P2034' || /transaction/i.test(String(err.message || ''))) {
-        sendError(res, 'TIMEOUT', 'Completion timed out. Photographs are already saved — tap Submit again.', 503);
+      if (await chainFullyCompleted()) {
+        // A timed-out write can still land. Treat a finished visit as success.
+      } else if (err.code === 'P2028' || err.code === 'P2034' || /transaction/i.test(String(err.message || ''))) {
+        sendError(res, 'TIMEOUT', 'Photos are saved. Job completion timed out — tap Finish again.', 503);
+        return;
+      } else {
+        sendError(res, 'INTERNAL_SERVER_ERROR', err.message, 500);
         return;
       }
-      sendError(res, 'INTERNAL_SERVER_ERROR', err.message, 500);
-      return;
     }
 
     const updated = await prisma.booking.findUnique({
