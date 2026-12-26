@@ -13,6 +13,7 @@ import {
   isDeskCallBookingSource,
 } from '../services/dispatch.rules';
 import { notifyUsers } from '../services/notify.service';
+import { sendPushToUserIds } from '../services/push.service';
 import { recordCallOutcome } from '../services/escalation.service';
 
 /**
@@ -668,6 +669,16 @@ export const endCall = async (req: Request, res: Response): Promise<void> => {
       },
       [peerUserId, userId]
     );
+    // Data-only push so the other phone leaves the call screen even if the socket is asleep.
+    void sendPushToUserIds([peerUserId], {
+      title: isDecline ? 'Call declined' : 'Call ended',
+      body: isDecline ? 'Call declined' : 'Call ended',
+      data: {
+        type: isDecline ? 'call:declined' : 'call:ended',
+        callId: updated.id,
+        bookingId: updated.bookingId,
+      },
+    });
 
     sendSuccess(res, { call: updated }, 200);
   } catch (err: any) {
