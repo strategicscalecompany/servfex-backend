@@ -47,9 +47,31 @@ export const hubCheckInSchema = z.object({
   selfieImage: z.string().trim().min(32).max(12_000_000),
 });
 
-export const chatMessageSchema = z.object({
-  body: z.string().min(1).max(2000),
-});
+export const chatMessageSchema = z
+  .object({
+    body: z.string().max(2000).optional(),
+    kind: z.enum(['TEXT', 'IMAGE', 'LOCATION', 'LINK']).optional(),
+    image: z.string().min(32).max(8_000_000).optional(),
+    url: z.string().trim().max(2000).optional(),
+    latitude: z.number().optional(),
+    longitude: z.number().optional(),
+    label: z.string().trim().max(200).optional(),
+  })
+  .superRefine((value, ctx) => {
+    const kind = value.kind || (value.image ? 'IMAGE' : value.url ? 'LINK' : value.latitude != null ? 'LOCATION' : 'TEXT');
+    if (kind === 'TEXT' && !(value.body || '').trim()) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Message cannot be empty', path: ['body'] });
+    }
+    if (kind === 'IMAGE' && !(value.image || '').trim()) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Attach a photo to send', path: ['image'] });
+    }
+    if (kind === 'LINK' && !(value.url || value.body || '').trim()) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Enter a link to share', path: ['url'] });
+    }
+    if (kind === 'LOCATION' && (value.latitude == null || value.longitude == null)) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Share a valid current location', path: ['latitude'] });
+    }
+  });
 
 export const availabilitySchema = z.object({
   isAvailable: z.boolean(),
@@ -106,7 +128,7 @@ export const getOrderMessages = async (req: Request, res: Response): Promise<voi
 
 export const postOrderMessage = async (req: Request, res: Response): Promise<void> => {
   try {
-    const message = await sendBookingMessage(req.user!.userId, paramId(req), req.body.body);
+    const message = await sendBookingMessage(req.user!.userId, paramId(req), req.body);
     sendSuccess(res, { message }, 201);
   } catch (err: any) {
     if (handleDispatchError(res, err)) return;

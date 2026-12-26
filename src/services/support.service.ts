@@ -3,7 +3,7 @@ import { prisma } from '../config/prisma';
 import { DispatchError } from './dispatch.errors';
 import { notifyUsers } from './notify.service';
 import { emitUserEvent, emitToBookingRoom } from '../utils/realtime';
-import { sendBookingMessage } from './chat.service';
+import { chatPreview, sendBookingMessage } from './chat.service';
 
 const SUPPORT_COMPLETED_WINDOW_MS = 24 * 60 * 60 * 1000;
 
@@ -309,7 +309,7 @@ export async function listCustomerOpenSupportTickets(userId: string) {
       bookingStatus: t.booking.status,
       scheduledDate: t.booking.scheduledDate,
       serviceName: t.booking.package?.name || t.booking.service?.name || 'Service',
-      lastMessage: last?.body || null,
+      lastMessage: last?.body ? chatPreview(last.body) : null,
       lastMessageAt: (last?.createdAt || t.booking.lastChatAt || t.updatedAt).toISOString(),
       updatedAt: t.updatedAt.toISOString(),
     };

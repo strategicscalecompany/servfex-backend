@@ -3,9 +3,133 @@ import { DispatchError } from './dispatch.errors';
 import { chatAllowed } from './execution.service';
 import { emitToBookingRoom, emitUserEvent } from '../utils/realtime';
 import { notifyUsers } from './notify.service';
+import { uploadToCloudinary } from '../utils/cloudinary';
 
 const MAX_BODY = 2000;
+const MAX_IMAGE_CHARS = 8_000_000;
+const PHONE_RE = /(?:\+91[\s-]?)?[6-9]\d{9}/;
 const HUB_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+export type ChatSendInput =
+  | string
+  | {
+      body?: string;
+      kind?: string;
+      image?: string;
+      url?: string;
+      latitude?: number;
+      longitude?: number;
+      label?: string;
+    };
+
+export function chatPreview(body: string | null | undefined): string {
+  if (!body) return '';
+  const trimmed = body.trim();
+  if (!trimmed.startsWith('{')) return trimmed;
+  try {
+    const parsed = JSON.parse(trimmed) as { t?: string; u?: string; l?: string };
+    if (parsed?.t === 'img') return 'Photo';
+    if (parsed?.t === 'loc') return parsed.l ? `Location: ${parsed.l}` : 'Shared location';
+    if (parsed?.t === 'url') return parsed.u || 'Link';
+  } catch {
+    // Plain text that happens to start with "{".
+  }
+  return trimmed;
+}
+
+function assertNoPhoneNumber(text: string) {
+  if (PHONE_RE.test(text.replace(/\s+/g, ''))) {
+    throw new DispatchError('BAD_REQUEST', 'Phone numbers cannot be shared in chat', 400);
+  }
+}
+
+function httpUrl(raw: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(raw.trim());
+  } catch {
+    throw new DispatchError('BAD_REQUEST', 'Enter a valid http or https link', 400);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new DispatchError('BAD_REQUEST', 'Enter a valid http or https link', 400);
+  }
+  return parsed.toString();
+}
+
+async function resolveStoredBody(
+  role: 'CUSTOMER' | 'EXPERT' | 'OPERATIONS_MANAGER',
+  raw: ChatSendInput,
+  allowPhone = false
+): Promise<{ body: string; preview: string }> {
+  if (typeof raw === 'string' || raw == null) {
+    const body = typeof raw === 'string' ? raw.trim() : '';
+    if (body.length < 1) throw new DispatchError('BAD_REQUEST', 'Message cannot be empty', 400);
+    if (body.length > MAX_BODY) throw new DispatchError('BAD_REQUEST', 'Message is too long', 400);
+    if (!allowPhone) assertNoPhoneNumber(body);
+    return { body, preview: body };
+  }
+
+  const kind = String(raw.kind || (raw.image ? 'IMAGE' : raw.url ? 'LINK' : raw.latitude != null ? 'LOCATION' : 'TEXT')).toUpperCase();
+
+  if (kind === 'TEXT') {
+    const body = String(raw.body || '').trim();
+    if (body.length < 1) throw new DispatchError('BAD_REQUEST', 'Message cannot be empty', 400);
+    if (body.length > MAX_BODY) throw new DispatchError('BAD_REQUEST', 'Message is too long', 400);
+    if (!allowPhone) assertNoPhoneNumber(body);
+    return { body, preview: body };
+  }
+
+  if (role === 'OPERATIONS_MANAGER') {
+    throw new DispatchError('BAD_REQUEST', 'Support chat accepts text messages only', 400);
+  }
+
+  if (kind === 'IMAGE') {
+    if (role !== 'CUSTOMER' && role !== 'EXPERT') {
+      throw new DispatchError('FORBIDDEN', 'Images can be shared by the customer or professional', 403);
+    }
+    const image = String(raw.image || '').trim();
+    if (!image.startsWith('data:image/') || image.length < 32) {
+      throw new DispatchError('BAD_REQUEST', 'Attach a photo to send', 400);
+    }
+    if (image.length > MAX_IMAGE_CHARS) {
+      throw new DispatchError('BAD_REQUEST', 'Photo is too large', 400);
+    }
+    const hosted = await uploadToCloudinary(image, 'servfex/chat');
+    if (!hosted.startsWith('http')) {
+      throw new DispatchError('UPLOAD_FAILED', 'Could not upload the photo. Try again.', 502);
+    }
+    const body = JSON.stringify({ v: 1, t: 'img', u: hosted });
+    return { body, preview: 'Photo' };
+  }
+
+  if (kind === 'LINK') {
+    if (role !== 'CUSTOMER') {
+      throw new DispatchError('FORBIDDEN', 'Only the customer can share a link', 403);
+    }
+    const url = httpUrl(String(raw.url || raw.body || ''));
+    const body = JSON.stringify({ v: 1, t: 'url', u: url });
+    return { body, preview: url };
+  }
+
+  if (kind === 'LOCATION') {
+    if (role !== 'CUSTOMER') {
+      throw new DispatchError('FORBIDDEN', 'Only the customer can share a location', 403);
+    }
+    const lat = Number(raw.latitude);
+    const lng = Number(raw.longitude);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+      throw new DispatchError('BAD_REQUEST', 'Share a valid current location', 400);
+    }
+    if (lat === 0 && lng === 0) {
+      throw new DispatchError('BAD_REQUEST', 'Share a valid current location', 400);
+    }
+    const label = String(raw.label || 'Current location').trim().slice(0, 120) || 'Current location';
+    const body = JSON.stringify({ v: 1, t: 'loc', lat, lng, l: label });
+    return { body, preview: `Location: ${label}` };
+  }
+
+  throw new DispatchError('BAD_REQUEST', 'Unsupported chat message', 400);
+}
 
 export async function bookingHasOpenSupportTicket(bookingId: string): Promise<boolean> {
   const open = await prisma.escalationTicket.findFirst({
@@ -143,10 +267,10 @@ export async function listBookingMessages(userId: string, bookingId: string, lim
   const { booking } = await resolveChatAccess(userId, bookingId);
 
   const take = Math.min(Math.max(limit, 1), 100);
-  const [messages, supportOpen] = await Promise.all([
+  const [latest, supportOpen] = await Promise.all([
     prisma.bookingMessage.findMany({
       where: { bookingId },
-      orderBy: { createdAt: 'asc' },
+      orderBy: { createdAt: 'desc' },
       take,
       select: {
         id: true,
@@ -159,6 +283,7 @@ export async function listBookingMessages(userId: string, bookingId: string, lim
     }),
     bookingHasOpenSupportTicket(bookingId),
   ]);
+  const messages = latest.slice().reverse();
   const available = chatAllowed(booking.status) || supportOpen;
   return {
     bookingId,
@@ -172,18 +297,17 @@ export async function listBookingMessages(userId: string, bookingId: string, lim
 export async function sendBookingMessage(
   userId: string,
   bookingId: string,
-  rawBody: unknown,
+  rawBody: ChatSendInput,
   opts?: { forceSupport?: boolean }
 ) {
-  const body = typeof rawBody === 'string' ? rawBody.trim() : '';
-  if (body.length < 1) throw new DispatchError('BAD_REQUEST', 'Message cannot be empty', 400);
-  if (body.length > MAX_BODY) throw new DispatchError('BAD_REQUEST', 'Message is too long', 400);
-
   const { booking, role } = await resolveChatAccess(userId, bookingId);
   const supportOpen = opts?.forceSupport || (await bookingHasOpenSupportTicket(bookingId));
   if (!chatAllowed(booking.status) && !supportOpen) {
     throw new DispatchError('CHAT_NOT_AVAILABLE', `Chat is not available while the booking is ${booking.status}`, 409);
   }
+
+  const stored = await resolveStoredBody(role, rawBody, Boolean(opts?.forceSupport));
+  const body = stored.body;
 
   const message = await prisma.bookingMessage.create({
     data: {
@@ -228,7 +352,7 @@ export async function sendBookingMessage(
       message.senderRole === 'OPERATIONS_MANAGER'
         ? `Support reply #${booking.bookingNumber}`
         : `New message #${booking.bookingNumber}`;
-    void notifyUsers(uniquePeers, title, body.slice(0, 80), { bookingId, type: 'booking:chat' });
+    void notifyUsers(uniquePeers, title, stored.preview.slice(0, 80), { bookingId, type: 'booking:chat' });
   }
 
   return message;
@@ -364,7 +488,7 @@ export async function listHubChatInbox(userId: string, hubIds: string[], limit =
       customerPhone: b.customer?.user?.phone || '',
       employeeName: b.employee?.user?.name || '',
       lastChatAt: b.lastChatAt?.toISOString() || last?.createdAt?.toISOString() || null,
-      lastMessage: last?.body || null,
+      lastMessage: last?.body ? chatPreview(last.body) : null,
       lastSenderRole: last?.senderRole || null,
       chatAvailable: chatAllowed(b.status) || supportTicket,
       supportTicket,
