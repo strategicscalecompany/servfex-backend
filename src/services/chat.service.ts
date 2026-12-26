@@ -330,12 +330,14 @@ export async function sendBookingMessage(
     data: { lastChatAt: message.createdAt },
   });
 
-  const managerIds = await hubManagerUserIds(booking.vendorId);
+  // Job chat stays between the customer and the assigned professional.
+  // Hub managers are included only while a real support ticket is open.
+  const supportThread = Boolean(supportOpen) || role === 'OPERATIONS_MANAGER';
+  const managerIds = supportThread ? await hubManagerUserIds(booking.vendorId) : [];
   const peers = [
     booking.customer.userId,
     booking.employee?.userId,
-    booking.vendor?.userId,
-    ...managerIds,
+    ...(supportThread ? [booking.vendor?.userId, ...managerIds] : []),
   ].filter((id): id is string => Boolean(id) && id !== userId);
   const uniquePeers = [...new Set(peers)];
   const payload = {
@@ -421,24 +423,12 @@ export async function listHubChatInbox(userId: string, hubIds: string[], limit =
   const bookings = await prisma.booking.findMany({
     where: {
       vendorId: { in: hubIds },
-      OR: [
-        { lastChatAt: { not: null } },
-        { escalations: { some: { reason: 'CUSTOMER_SUPPORT', status: { in: ['OPEN', 'ACKNOWLEDGED', 'IN_PROGRESS'] } } } },
-        {
-          status: {
-            in: [
-              'ASSIGNED',
-              'ACCEPTED',
-              'ON_THE_WAY',
-              'ARRIVED',
-              'IN_PROGRESS',
-              'AWAITING_CUSTOMER_CONFIRMATION',
-              'AWAITING_PAYMENT',
-              'DISPUTED',
-            ],
-          },
+      escalations: {
+        some: {
+          reason: 'CUSTOMER_SUPPORT',
+          status: { in: ['OPEN', 'ACKNOWLEDGED', 'IN_PROGRESS'] },
         },
-      ],
+      },
     },
     orderBy: [{ lastChatAt: 'desc' }, { updatedAt: 'desc' }],
     take,
