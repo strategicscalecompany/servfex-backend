@@ -414,6 +414,8 @@ model EmployeeProfile {
   lateCheckInRequestedAt DateTime?
   /// After 10h shift with no active job (or after last job completes while overdue): must checkout by this time.
   postShiftReturnDeadlineAt DateTime?
+  /// Set when BOM unlocks early check-out. Pro still checks out themselves (radius + selfie + equipment + cash).
+  bomCheckoutUnlockedAt DateTime?
   lastAssignedAt DateTime?
   lastLatitude   Float?
   lastLongitude  Float?

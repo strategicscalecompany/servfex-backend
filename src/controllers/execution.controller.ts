@@ -324,7 +324,7 @@ export const postHomForceCheckIn = async (req: Request, res: Response): Promise<
   }
 };
 
-/** HOM force check-out — no hub GPS required. */
+/** HOM unlocks pro check-out — does not check the professional out. */
 export const postHomForceCheckOut = async (req: Request, res: Response): Promise<void> => {
   try {
     const attendance = await homForceHubCheckOut(req.user!.userId, paramId(req));

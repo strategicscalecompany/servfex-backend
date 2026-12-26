@@ -1193,6 +1193,7 @@ export async function getHubAttendanceStatus(userId: string) {
       lateWorkerFlaggedAt: true,
       lateCheckInRequestedAt: true,
       postShiftReturnDeadlineAt: true,
+      bomCheckoutUnlockedAt: true,
       isAvailable: true,
       acceptingRequests: true,
       user: { select: { status: true } },
@@ -1244,7 +1245,8 @@ export async function getHubAttendanceStatus(userId: string) {
     isInGrace: checkedIn && timing.isInGrace,
     needsReturnToHub: checkedIn && timing.needsReturnToHub,
     isLateWorker: (checkedIn && isLateWorker) || Boolean(profile.lateWorkerFlaggedAt && suspended),
-    canCheckOut: checkedIn && timing.canCheckOut,
+    canCheckOut: checkedIn && (timing.canCheckOut || Boolean(profile.bomCheckoutUnlockedAt)),
+    checkoutUnlockedByBom: checkedIn && Boolean(profile.bomCheckoutUnlockedAt),
     isAvailable: profile.isAvailable,
     acceptingRequests: profile.acceptingRequests,
     checkInWindowPhase: phase,
@@ -1379,6 +1381,7 @@ export async function hubCheckIn(
       lastHubCheckInEquipmentUrls: equipmentUrls,
       lastHubCheckOutSelfieUrl: null,
       lastHubCheckOutEquipmentUrls: [],
+      bomCheckoutUnlockedAt: null,
       shiftOverdueNotifiedAt: null,
       lateWorkerFlaggedAt: null,
       lateCheckInRequestedAt: null,
@@ -1547,6 +1550,8 @@ export async function hubCheckOut(
       expertKind: true,
       workRadiusMeters: true,
       hubCheckedInAt: true,
+      postShiftReturnDeadlineAt: true,
+      bomCheckoutUnlockedAt: true,
       vendor: { select: { latitude: true, longitude: true, companyName: true } },
     },
   });
@@ -1563,8 +1568,8 @@ export async function hubCheckOut(
     );
   }
   const now = new Date();
-  const timing = computeShiftTiming(profile.hubCheckedInAt, now, undefined);
-  if (!timing.canCheckOut) {
+  const timing = computeShiftTiming(profile.hubCheckedInAt, now, profile.postShiftReturnDeadlineAt);
+  if (!timing.canCheckOut && !profile.bomCheckoutUnlockedAt) {
     throw new DispatchError(
       'SHIFT_NOT_ENDED',
       'Check-out opens at 18:00 IST when your shift ends. Stay online until then — even if you are at the hub.',
@@ -1617,6 +1622,7 @@ export async function hubCheckOut(
       lastHubCheckOutAt: now,
       lastHubCheckOutSelfieUrl: checkoutSelfieUrl,
       lastHubCheckOutEquipmentUrls: checkoutEquipmentUrls,
+      bomCheckoutUnlockedAt: null,
       shiftOverdueNotifiedAt: null,
       lateWorkerFlaggedAt: null,
       lateCheckInRequestedAt: null,
@@ -1678,6 +1684,7 @@ export async function forceCheckoutAndSuspend(employeeProfileId: string, reason:
         lateWorkerFlaggedAt: now,
         lateCheckInRequestedAt: null,
         postShiftReturnDeadlineAt: null,
+        bomCheckoutUnlockedAt: null,
         isAvailable: false,
         acceptingRequests: false,
       },
@@ -1806,6 +1813,7 @@ export async function homForceHubCheckIn(actorUserId: string, employeeProfileId:
         lateWorkerFlaggedAt: now,
         lateCheckInRequestedAt: null,
         postShiftReturnDeadlineAt: null,
+        bomCheckoutUnlockedAt: null,
         bomUnavailableAt: null,
         ...(hasGps
           ? {
@@ -1927,7 +1935,11 @@ export async function setBomEmployeeAvailability(
   };
 }
 
-/** HOM force check-out — professional does not need to be at the hub. */
+/**
+ * HOM unlocks check-out for a checked-in professional.
+ * Does not check them out — the pro must still be inside the hub radius and complete
+ * the normal flow (selfie, equipment photos, pending cash).
+ */
 export async function homForceHubCheckOut(actorUserId: string, employeeProfileId: string) {
   const actor = await prisma.user.findUnique({
     where: { id: actorUserId },
@@ -1946,9 +1958,11 @@ export async function homForceHubCheckOut(actorUserId: string, employeeProfileId
       id: true,
       userId: true,
       vendorId: true,
+      workRadiusMeters: true,
       hubCheckedInAt: true,
       lastLatitude: true,
       lastLongitude: true,
+      vendor: { select: { latitude: true, longitude: true, companyName: true } },
     },
   });
   if (!profile) throw new DispatchError('NOT_FOUND', 'Professional not found', 404);
@@ -1962,35 +1976,53 @@ export async function homForceHubCheckOut(actorUserId: string, employeeProfileId
   if (activeJob) {
     throw new DispatchError(
       'ACTIVE_JOB',
-      `Finish or reassign booking #${activeJob.bookingNumber} before force check-out.`,
+      `Finish or reassign booking #${activeJob.bookingNumber} before unlocking check-out.`,
       409
     );
   }
 
-  const now = new Date();
-  const checkedInAt = profile.hubCheckedInAt;
+  if (!isValidCoordinate(profile.lastLatitude, profile.lastLongitude)) {
+    throw new DispatchError(
+      'GPS_REQUIRED',
+      'Professional GPS is not available. Ask them to open the app inside the hub radius.',
+      409
+    );
+  }
+  const hubLat = profile.vendor.latitude;
+  const hubLng = profile.vendor.longitude;
+  if (!isValidCoordinate(hubLat, hubLng)) {
+    throw new DispatchError(
+      'HUB_LOCATION_MISSING',
+      'Hub GPS is not set. Ask Super Admin / Development Manager to pin the hub.',
+      409
+    );
+  }
+  const radiusM = profile.workRadiusMeters > 0 ? profile.workRadiusMeters : DEFAULT_WORK_RADIUS_METERS;
+  const distanceM = metersBetween(
+    profile.lastLatitude as number,
+    profile.lastLongitude as number,
+    hubLat as number,
+    hubLng as number
+  );
+  if (distanceM > radiusM) {
+    throw new DispatchError(
+      'OUTSIDE_HUB_RADIUS',
+      `This professional must be within ${Math.round(radiusM)} m of ${profile.vendor.companyName} to unlock check-out. They are about ${Math.round(distanceM)} m away.`,
+      409
+    );
+  }
+
   await prisma.employeeProfile.update({
     where: { id: profile.id },
-    data: {
-      hubCheckedInAt: null,
-      hubCheckedOutAt: now,
-      lastHubCheckOutAt: now,
-      shiftOverdueNotifiedAt: null,
-      lateWorkerFlaggedAt: null,
-      lateCheckInRequestedAt: null,
-      postShiftReturnDeadlineAt: null,
-      lastLocationAt: now,
-      isAvailable: false,
-      acceptingRequests: false,
-    },
+    data: { bomCheckoutUnlockedAt: new Date() },
   });
-  await recordAttendanceCheckOut({
-    employeeId: profile.id,
-    vendorId: profile.vendorId,
-    checkInAt: checkedInAt,
-    at: now,
-    wasForceCheckout: true,
-  });
+
+  void notifyUsers(
+    [profile.userId],
+    'Check-out unlocked',
+    `Your BOM unlocked check-out. Stay within the hub radius and complete selfie, equipment photos, and cash submit.`,
+    { type: 'attendance:checkout_unlocked', employeeProfileId: profile.id }
+  );
 
   return getHubAttendanceStatus(profile.userId);
 }
