@@ -337,6 +337,10 @@ const HUB_CANCELABLE_STATUSES: BookingStatus[] = [
   'ASSIGNED',
   'ON_HOLD',
   'ON_THE_WAY',
+  'ARRIVED',
+  'IN_PROGRESS',
+  'AWAITING_CUSTOMER_CONFIRMATION',
+  'AWAITING_PAYMENT',
 ];
 
 export const uploadCompletionPhotosSchema = z.object({
@@ -6183,8 +6187,7 @@ export const cancelHubOrder = async (req: Request, res: Response): Promise<void>
       sendError(res, 'CANNOT_CANCEL', 'Completed bookings cannot be cancelled', 400);
       return;
     }
-    const cancelable = [...HUB_CANCELABLE_STATUSES, 'ARRIVED' as BookingStatus];
-    if (!cancelable.includes(booking.status)) {
+    if (!HUB_CANCELABLE_STATUSES.includes(booking.status)) {
       sendError(
         res,
         'CANNOT_CANCEL',
@@ -6194,30 +6197,46 @@ export const cancelHubOrder = async (req: Request, res: Response): Promise<void>
       return;
     }
 
+    const { loadVisitChain } = await import('../services/booking-visit-chain');
+    const chain = await loadVisitChain(id);
+    const members = chain.length >= 1 ? chain : [booking];
+    const targets = members.filter((row) => HUB_CANCELABLE_STATUSES.includes(row.status as BookingStatus));
+    if (!targets.some((row) => row.id === booking.id)) {
+      sendError(res, 'CANNOT_CANCEL', 'This booking can no longer be cancelled', 400);
+      return;
+    }
+
     const cancelReason = (reason || 'Cancelled by Operations Manager').trim();
+    const changedByRole = (scoped.actor?.user?.role as any) || 'OPERATIONS_MANAGER';
     const updated = await prisma.$transaction(async (tx) => {
-      const b = await tx.booking.update({
-        where: { id },
-        data: {
-          status: 'CANCELLED',
-          cancellationReason: cancelReason,
-          statusHistory: {
-            create: {
-              oldStatus: booking.status,
-              newStatus: 'CANCELLED',
-              changedBy: userId,
-              changedByRole: (scoped.actor?.user?.role as any) || 'OPERATIONS_MANAGER',
-              reason: cancelReason,
+      for (const row of targets) {
+        await tx.booking.update({
+          where: { id: row.id },
+          data: {
+            status: 'CANCELLED',
+            cancellationReason: cancelReason,
+            statusHistory: {
+              create: {
+                oldStatus: row.status as BookingStatus,
+                newStatus: 'CANCELLED',
+                changedBy: userId,
+                changedByRole,
+                reason: cancelReason,
+              },
             },
           },
-        },
+        });
+      }
+      return tx.booking.findUniqueOrThrow({
+        where: { id },
         include: ORDER_LIST_INCLUDE,
       });
-      return b;
     });
 
-    await releaseDispatchOnCancel(id);
-    void emitBookingRefresh(id, { reason: 'CANCELLED' });
+    for (const row of targets) {
+      await releaseDispatchOnCancel(row.id);
+      void emitBookingRefresh(row.id, { reason: 'CANCELLED' });
+    }
     sendSuccess(
       res,
       {
