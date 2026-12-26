@@ -43,20 +43,80 @@ import {
 
 const DEFAULT_WORK_RADIUS_METERS = 200;
 const MAX_CHECK_IN_SELFIE_BYTES = 8 * 1024 * 1024;
+const MIN_EQUIPMENT_PHOTOS = 10;
+const MAX_EQUIPMENT_PHOTOS = 20;
+const MAX_EQUIPMENT_PHOTO_BYTES = 8 * 1024 * 1024;
 
-async function resolveCheckInSelfieUrl(selfieImage: string): Promise<string> {
+function requiresEquipmentHandover(expertKind: string | null | undefined): boolean {
+  return String(expertKind || 'SERVICE_PROFESSIONAL') !== 'SALES_MANAGER';
+}
+
+async function resolveCheckInSelfieUrl(
+  selfieImage: string,
+  folder = 'servfex/check-in-selfies',
+  requiredMessage = 'A check-in selfie is required'
+): Promise<string> {
   const payload = String(selfieImage || '').trim();
   if (!payload) {
-    throw new DispatchError('SELFIE_REQUIRED', 'A check-in selfie is required', 400);
+    throw new DispatchError('SELFIE_REQUIRED', requiredMessage, 400);
   }
   if (estimatePayloadBytes(payload) > MAX_CHECK_IN_SELFIE_BYTES) {
-    throw new DispatchError('PAYLOAD_TOO_LARGE', 'Check-in selfie must be 8MB or smaller', 413);
+    throw new DispatchError('PAYLOAD_TOO_LARGE', 'Selfie must be 8MB or smaller', 413);
   }
-  const hosted = await resolveHostedUrl(payload, 'servfex/check-in-selfies');
+  const hosted = await resolveHostedUrl(payload, folder);
   if (!hosted) {
-    throw new DispatchError('SELFIE_UPLOAD_FAILED', 'Could not store check-in selfie. Try again.', 502);
+    throw new DispatchError('SELFIE_UPLOAD_FAILED', 'Could not store selfie. Try again.', 502);
   }
   return hosted;
+}
+
+async function resolveEquipmentPhotoUrls(images: unknown, folder: string): Promise<string[]> {
+  const list = Array.isArray(images) ? images : [];
+  const cleaned = list.map((item) => String(item || '').trim()).filter(Boolean);
+  if (cleaned.length < MIN_EQUIPMENT_PHOTOS) {
+    throw new DispatchError(
+      'EQUIPMENT_PHOTOS_REQUIRED',
+      `Capture at least ${MIN_EQUIPMENT_PHOTOS} equipment photos`,
+      400
+    );
+  }
+  if (cleaned.length > MAX_EQUIPMENT_PHOTOS) {
+    throw new DispatchError(
+      'TOO_MANY_PHOTOS',
+      `You can add up to ${MAX_EQUIPMENT_PHOTOS} equipment photos`,
+      400
+    );
+  }
+  const hosted: string[] = [];
+  for (let i = 0; i < cleaned.length; i += 1) {
+    const payload = cleaned[i];
+    if (estimatePayloadBytes(payload) > MAX_EQUIPMENT_PHOTO_BYTES) {
+      throw new DispatchError(
+        'PAYLOAD_TOO_LARGE',
+        `Equipment photo ${i + 1} must be 8MB or smaller`,
+        413
+      );
+    }
+    const url = await resolveHostedUrl(payload, folder);
+    if (!url) {
+      throw new DispatchError(
+        'EQUIPMENT_UPLOAD_FAILED',
+        'Could not store equipment photos. Try again.',
+        502
+      );
+    }
+    hosted.push(url);
+  }
+  return hosted;
+}
+
+async function resolveEquipmentIfRequired(
+  expertKind: string | null | undefined,
+  images: unknown,
+  folder: string
+): Promise<string[]> {
+  if (!requiresEquipmentHandover(expertKind)) return [];
+  return resolveEquipmentPhotoUrls(images, folder);
 }
 /** Checkout allowed anytime after check-in once jobs are done (ops may end early). */
 const MIN_SHIFT_HOURS = 0;
@@ -1236,7 +1296,8 @@ export async function hubCheckIn(
   userId: string,
   latitude: number,
   longitude: number,
-  selfieImage: string
+  selfieImage: string,
+  equipmentImages?: unknown
 ) {
   if (!isValidCoordinate(latitude, longitude)) {
     throw new DispatchError('BAD_REQUEST', 'Valid GPS coordinates are required for hub check-in', 400);
@@ -1246,7 +1307,7 @@ export async function hubCheckIn(
     select: { user: { select: { status: true } } },
   });
   if (statusRow?.user.status === 'SUSPENDED') {
-    return requestLateHubCheckIn(userId, latitude, longitude, selfieImage);
+    return requestLateHubCheckIn(userId, latitude, longitude, selfieImage, equipmentImages);
   }
   const selfieUrl = await resolveCheckInSelfieUrl(selfieImage);
   const profile = await prisma.employeeProfile.findUnique({
@@ -1254,6 +1315,7 @@ export async function hubCheckIn(
     select: {
       id: true,
       vendorId: true,
+      expertKind: true,
       workRadiusMeters: true,
       hubCheckedInAt: true,
       user: { select: { status: true } },
@@ -1300,6 +1362,12 @@ export async function hubCheckIn(
 
   await assertInsideHubRadius(profile, latitude, longitude, 'check in');
 
+  const equipmentUrls = await resolveEquipmentIfRequired(
+    profile.expertKind,
+    equipmentImages,
+    'servfex/check-in-equipment'
+  );
+
   const now = new Date();
   await prisma.employeeProfile.update({
     where: { id: profile.id },
@@ -1308,6 +1376,9 @@ export async function hubCheckIn(
       hubCheckedOutAt: null,
       lastHubCheckInAt: now,
       lastHubCheckInSelfieUrl: selfieUrl,
+      lastHubCheckInEquipmentUrls: equipmentUrls,
+      lastHubCheckOutSelfieUrl: null,
+      lastHubCheckOutEquipmentUrls: [],
       shiftOverdueNotifiedAt: null,
       lateWorkerFlaggedAt: null,
       lateCheckInRequestedAt: null,
@@ -1325,6 +1396,8 @@ export async function hubCheckIn(
     vendorId: profile.vendorId,
     at: now,
     wasLate: false,
+    selfieUrl,
+    equipmentUrls,
   });
 
   return getHubAttendanceStatus(userId);
@@ -1335,7 +1408,8 @@ export async function requestLateHubCheckIn(
   userId: string,
   latitude: number,
   longitude: number,
-  selfieImage: string
+  selfieImage: string,
+  equipmentImages?: unknown
 ) {
   if (!isValidCoordinate(latitude, longitude)) {
     throw new DispatchError('BAD_REQUEST', 'Valid GPS coordinates are required for late check-in request', 400);
@@ -1345,6 +1419,7 @@ export async function requestLateHubCheckIn(
     where: { userId },
     select: {
       id: true,
+      expertKind: true,
       workRadiusMeters: true,
       hubCheckedInAt: true,
       lateCheckInRequestedAt: true,
@@ -1404,6 +1479,12 @@ export async function requestLateHubCheckIn(
 
   await assertInsideHubRadius(profile, latitude, longitude, 'request late check-in');
 
+  const equipmentUrls = await resolveEquipmentIfRequired(
+    profile.expertKind,
+    equipmentImages,
+    'servfex/check-in-equipment'
+  );
+
   const now = new Date();
   if (!profile.lateCheckInRequestedAt) {
     await prisma.employeeProfile.update({
@@ -1411,6 +1492,7 @@ export async function requestLateHubCheckIn(
       data: {
         lateCheckInRequestedAt: now,
         lastHubCheckInSelfieUrl: selfieUrl,
+        lastHubCheckInEquipmentUrls: equipmentUrls,
         lastLatitude: latitude,
         lastLongitude: longitude,
         lastLocationAt: now,
@@ -1436,6 +1518,7 @@ export async function requestLateHubCheckIn(
       where: { id: profile.id },
       data: {
         lastHubCheckInSelfieUrl: selfieUrl,
+        lastHubCheckInEquipmentUrls: equipmentUrls,
         lastLatitude: latitude,
         lastLongitude: longitude,
         lastLocationAt: now,
@@ -1446,7 +1529,13 @@ export async function requestLateHubCheckIn(
   return getHubAttendanceStatus(userId);
 }
 
-export async function hubCheckOut(userId: string, latitude: number, longitude: number) {
+export async function hubCheckOut(
+  userId: string,
+  latitude: number,
+  longitude: number,
+  selfieImage?: string,
+  equipmentImages?: unknown
+) {
   if (!isValidCoordinate(latitude, longitude)) {
     throw new DispatchError('BAD_REQUEST', 'Valid GPS coordinates are required for hub check-out', 400);
   }
@@ -1508,6 +1597,17 @@ export async function hubCheckOut(userId: string, latitude: number, longitude: n
       );
     }
   }
+  const needsEquipment = requiresEquipmentHandover(profile.expertKind);
+  const checkoutSelfieUrl = needsEquipment
+    ? await resolveCheckInSelfieUrl(
+        String(selfieImage || ''),
+        'servfex/check-out-selfies',
+        'A check-out selfie is required'
+      )
+    : null;
+  const checkoutEquipmentUrls = needsEquipment
+    ? await resolveEquipmentPhotoUrls(equipmentImages, 'servfex/check-out-equipment')
+    : [];
   const checkedInAt = profile.hubCheckedInAt;
   await prisma.employeeProfile.update({
     where: { id: profile.id },
@@ -1515,6 +1615,8 @@ export async function hubCheckOut(userId: string, latitude: number, longitude: n
       hubCheckedInAt: null,
       hubCheckedOutAt: now,
       lastHubCheckOutAt: now,
+      lastHubCheckOutSelfieUrl: checkoutSelfieUrl,
+      lastHubCheckOutEquipmentUrls: checkoutEquipmentUrls,
       shiftOverdueNotifiedAt: null,
       lateWorkerFlaggedAt: null,
       lateCheckInRequestedAt: null,
@@ -1531,6 +1633,8 @@ export async function hubCheckOut(userId: string, latitude: number, longitude: n
     vendorId: profile.vendorId,
     checkInAt: checkedInAt,
     at: now,
+    selfieUrl: checkoutSelfieUrl,
+    equipmentUrls: checkoutEquipmentUrls,
   });
   return getHubAttendanceStatus(userId);
 }
@@ -1657,6 +1761,8 @@ export async function homForceHubCheckIn(actorUserId: string, employeeProfileId:
       lastLatitude: true,
       lastLongitude: true,
       lastLocationAt: true,
+      lastHubCheckInSelfieUrl: true,
+      lastHubCheckInEquipmentUrls: true,
       user: { select: { name: true, status: true } },
     },
   });
@@ -1722,6 +1828,8 @@ export async function homForceHubCheckIn(actorUserId: string, employeeProfileId:
     vendorId: profile.vendorId,
     at: now,
     wasLate: true,
+    selfieUrl: profile.lastHubCheckInSelfieUrl,
+    equipmentUrls: profile.lastHubCheckInEquipmentUrls,
   });
 
   return getHubAttendanceStatus(profile.userId);

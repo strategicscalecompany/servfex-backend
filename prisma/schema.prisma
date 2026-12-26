@@ -400,6 +400,12 @@ model EmployeeProfile {
   lastHubCheckOutAt DateTime?
   /// Latest hub check-in selfie (Cloudinary URL) captured on self check-in.
   lastHubCheckInSelfieUrl String?
+  /// Latest hub check-in equipment photos (Cloudinary URLs). Working professionals capture 10+ on take-over.
+  lastHubCheckInEquipmentUrls String[] @default([])
+  /// Latest hub check-out selfie (Cloudinary URL) captured on self check-out.
+  lastHubCheckOutSelfieUrl String?
+  /// Latest hub check-out equipment photos (Cloudinary URLs). Working professionals capture 10+ on handover.
+  lastHubCheckOutEquipmentUrls String[] @default([])
   /// Set once when the 10h shift overdue notification is sent.
   shiftOverdueNotifiedAt DateTime?
   /// Set when BOM force-checks in after 09:30, or when attendance punish path red-flags the pro.
@@ -475,6 +481,10 @@ model AttendanceDay {
   dateYmd          String
   checkInAt        DateTime?
   checkOutAt       DateTime?
+  checkInSelfieUrl String?
+  checkInEquipmentUrls String[] @default([])
+  checkOutSelfieUrl String?
+  checkOutEquipmentUrls String[] @default([])
   workedMinutes    Int                 @default(0)
   wasLate          Boolean             @default(false)
   wasForceCheckout Boolean             @default(false)

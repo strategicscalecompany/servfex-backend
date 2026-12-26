@@ -167,8 +167,16 @@ export async function recordAttendanceCheckIn(params: {
   vendorId: string;
   at: Date;
   wasLate: boolean;
+  selfieUrl?: string | null;
+  equipmentUrls?: string[];
 }) {
   const dateYmd = ymdInBookingTz(params.at);
+  const photoPatch = {
+    ...(params.selfieUrl ? { checkInSelfieUrl: params.selfieUrl } : {}),
+    ...(params.equipmentUrls && params.equipmentUrls.length
+      ? { checkInEquipmentUrls: params.equipmentUrls }
+      : {}),
+  };
   await prisma.attendanceDay.upsert({
     where: {
       employeeId_dateYmd: {
@@ -184,6 +192,7 @@ export async function recordAttendanceCheckIn(params: {
       wasLate: params.wasLate,
       status: AttendanceDayStatus.PRESENT,
       workedMinutes: 0,
+      ...photoPatch,
     },
     update: {
       checkInAt: params.at,
@@ -192,6 +201,9 @@ export async function recordAttendanceCheckIn(params: {
       checkOutAt: null,
       workedMinutes: 0,
       wasForceCheckout: false,
+      checkOutSelfieUrl: null,
+      checkOutEquipmentUrls: [],
+      ...photoPatch,
     },
   });
 }
@@ -202,6 +214,8 @@ export async function recordAttendanceCheckOut(params: {
   checkInAt: Date | null;
   at: Date;
   wasForceCheckout?: boolean;
+  selfieUrl?: string | null;
+  equipmentUrls?: string[];
 }) {
   const dateYmd = ymdInBookingTz(params.checkInAt || params.at);
   const checkInAt = params.checkInAt || params.at;
@@ -225,12 +239,20 @@ export async function recordAttendanceCheckOut(params: {
       workedMinutes,
       wasForceCheckout: Boolean(params.wasForceCheckout),
       status: AttendanceDayStatus.PRESENT,
+      ...(params.selfieUrl ? { checkOutSelfieUrl: params.selfieUrl } : {}),
+      ...(params.equipmentUrls && params.equipmentUrls.length
+        ? { checkOutEquipmentUrls: params.equipmentUrls }
+        : {}),
     },
     update: {
       checkOutAt: params.at,
       workedMinutes,
       wasForceCheckout: Boolean(params.wasForceCheckout),
       status: AttendanceDayStatus.PRESENT,
+      ...(params.selfieUrl ? { checkOutSelfieUrl: params.selfieUrl } : {}),
+      ...(params.equipmentUrls && params.equipmentUrls.length
+        ? { checkOutEquipmentUrls: params.equipmentUrls }
+        : {}),
     },
   });
 }

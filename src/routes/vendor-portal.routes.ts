@@ -108,6 +108,7 @@ import {
   getPaymentQr,
   listEscalations,
   hubCheckInSchema,
+  hubCheckOutSchema,
   locationPingSchema,
   pingOrderLocation,
   bomAvailabilitySchema,
@@ -255,7 +256,7 @@ router.get('/me/professional', getMyProfessionalProfile);
 router.get('/me/hub-attendance', getMyHubAttendance);
 router.post('/me/hub-check-in', validate(hubCheckInSchema), postHubCheckIn);
 router.post('/me/hub-check-in/late-request', validate(hubCheckInSchema), postLateHubCheckInRequest);
-router.post('/me/hub-check-out', validate(locationPingSchema), postHubCheckOut);
+router.post('/me/hub-check-out', validate(hubCheckOutSchema), postHubCheckOut);
 router.post('/me/hub-location', validate(locationPingSchema), postHubLocation);
 router.get('/me/month-attendance', getMyMonthAttendanceSummary);
 router.get('/me/leave-requests', getMyLeaveRequests);

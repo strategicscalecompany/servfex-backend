@@ -45,6 +45,15 @@ export const hubCheckInSchema = z.object({
   latitude: z.number(),
   longitude: z.number(),
   selfieImage: z.string().trim().min(32).max(12_000_000),
+  equipmentImages: z.array(z.string().trim().min(32).max(12_000_000)).max(20).optional(),
+});
+
+/** Self check-out — working professionals also send a selfie and 10+ equipment photos. */
+export const hubCheckOutSchema = z.object({
+  latitude: z.number(),
+  longitude: z.number(),
+  selfieImage: z.string().trim().min(32).max(12_000_000).optional(),
+  equipmentImages: z.array(z.string().trim().min(32).max(12_000_000)).max(20).optional(),
 });
 
 export const chatMessageSchema = z
@@ -248,7 +257,8 @@ export const postHubCheckIn = async (req: Request, res: Response): Promise<void>
       req.user!.userId,
       Number(req.body.latitude),
       Number(req.body.longitude),
-      String(req.body.selfieImage ?? '')
+      String(req.body.selfieImage ?? ''),
+      req.body.equipmentImages
     );
     sendSuccess(res, { attendance });
   } catch (err: any) {
@@ -263,7 +273,8 @@ export const postLateHubCheckInRequest = async (req: Request, res: Response): Pr
       req.user!.userId,
       Number(req.body.latitude),
       Number(req.body.longitude),
-      String(req.body.selfieImage ?? '')
+      String(req.body.selfieImage ?? ''),
+      req.body.equipmentImages
     );
     sendSuccess(res, { attendance });
   } catch (err: any) {
@@ -277,7 +288,9 @@ export const postHubCheckOut = async (req: Request, res: Response): Promise<void
     const attendance = await hubCheckOut(
       req.user!.userId,
       Number(req.body.latitude),
-      Number(req.body.longitude)
+      Number(req.body.longitude),
+      req.body.selfieImage ? String(req.body.selfieImage) : undefined,
+      req.body.equipmentImages
     );
     sendSuccess(res, { attendance });
   } catch (err: any) {
