@@ -351,6 +351,10 @@ export const recordCashSchema = z.object({
   notes: z.string().optional(),
 });
 
+export const uploadPaymentProofSchema = z.object({
+  image: z.string().min(8),
+});
+
 export const assignEmployeeOrderSchema = z.object({
   employeeId: z.string().optional().nullable(),
   expertPayout: z.number().positive().optional(),
@@ -3495,6 +3499,61 @@ export const uploadOrderCompletionPhotos = async (req: Request, res: Response): 
       required: MIN_COMPLETION_PHOTOS,
       readyToComplete: hasRequiredCompletionPhotos(updated.completionPhotoUrls),
     }, 200);
+  } catch (err: any) {
+    sendError(res, 'INTERNAL_SERVER_ERROR', err.message, 500);
+  }
+};
+
+export const uploadOrderPaymentProof = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const userId = req.user!.userId;
+    const id = req.params.id as string;
+    const image = typeof req.body?.image === 'string' ? req.body.image.trim() : '';
+    if (!image) {
+      sendError(res, 'BAD_REQUEST', 'A payment proof image is required', 400);
+      return;
+    }
+
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      include: { employeeProfile: true },
+    });
+    if (!user?.employeeProfile) {
+      sendError(res, 'FORBIDDEN', 'Only the assigned Service Professional can upload payment proof', 403);
+      return;
+    }
+
+    const booking = await prisma.booking.findFirst({
+      where: { id, employeeId: user.employeeProfile.id },
+    });
+    if (!booking) {
+      sendError(res, 'NOT_FOUND', 'Order not found or not assigned to you', 404);
+      return;
+    }
+    if (!(COMPLETABLE_JOB_STATUSES as readonly string[]).includes(booking.status)) {
+      sendError(res, 'BAD_REQUEST', `Cannot upload payment proof while the job is ${booking.status}`, 400);
+      return;
+    }
+    if (estimatePayloadBytes(image) > MAX_DOCUMENT_BYTES) {
+      sendError(res, 'PAYLOAD_TOO_LARGE', 'Payment proof must be 500MB or smaller', 413);
+      return;
+    }
+
+    const url = await resolveHostedUrl(image, 'servfex/payment-proof');
+    if (!url) {
+      sendError(res, 'IMAGE_UPLOAD_FAILED', 'Payment proof could not be hosted. Retry the upload.', 400);
+      return;
+    }
+
+    const { loadVisitChain } = await import('../services/booking-visit-chain');
+    const visitChain = await loadVisitChain(id);
+    const chainIds = visitChain.length >= 2 ? visitChain.map((member) => member.id) : [id];
+    await prisma.booking.updateMany({
+      where: { id: { in: chainIds } },
+      data: { paymentProofUrl: url },
+    });
+
+    sendSuccess(res, { orderId: id, paymentProofUrl: url }, 200);
   } catch (err: any) {
     sendError(res, 'INTERNAL_SERVER_ERROR', err.message, 500);
   }

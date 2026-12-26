@@ -780,6 +780,8 @@ model Booking {
   disputeReportedAt      DateTime?
   cashCollectedAmount    String?
   cashCollectedAt        DateTime?
+  /// On-site payment proof photo captured by the professional. Stored when the pro takes one.
+  paymentProofUrl        String?
   /// Set when the hub partner verifies the pro's 4-digit PIN and collects pending cash.
   cashSubmittedAt        DateTime?
   cashSubmittedByUserId  String?

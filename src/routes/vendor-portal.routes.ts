@@ -31,6 +31,7 @@ import {
   completeOrder,
   uploadOrderBeforePhotos,
   uploadOrderCompletionPhotos,
+  uploadOrderPaymentProof,
   getVendorWorkflowConfig,
   recordCashCollection,
   assignEmployeeToOrder,
@@ -62,6 +63,7 @@ import {
   hubRescheduleBookingSchema,
   uploadBeforePhotosSchema,
   uploadCompletionPhotosSchema,
+  uploadPaymentProofSchema,
   recordCashSchema,
   assignEmployeeOrderSchema,
   createEmployeeSchema,
@@ -236,6 +238,7 @@ router.get('/orders/:id/package-options', getOrderPackageOptions);
 router.post('/orders/:id/package-change', validate(proposePackageChangeSchema), proposeOrderPackageChange);
 router.post('/orders/:id/before-photos', validate(uploadBeforePhotosSchema), uploadOrderBeforePhotos);
 router.post('/orders/:id/completion-photos', validate(uploadCompletionPhotosSchema), uploadOrderCompletionPhotos);
+router.post('/orders/:id/payment-proof', validate(uploadPaymentProofSchema), uploadOrderPaymentProof);
 router.post('/orders/:id/call-token', generateCallToken);
 router.post('/orders/:id/record-cash', validate(recordCashSchema), recordCashCollection);
 router.post('/orders/:id/assign', validate(assignEmployeeOrderSchema), assignEmployeeToOrder);
