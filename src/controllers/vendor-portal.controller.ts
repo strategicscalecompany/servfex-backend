@@ -62,6 +62,7 @@ import {
 import { isValidUpiId, normalizeUpiId } from '../utils/upi';
 import { asDecimal, sumMoney, toMoney, toMoneyOrNull } from '../utils/money';
 import { sendPushToUserIds } from '../services/push.service';
+import { notifyUsers } from '../services/notify.service';
 import { env } from '../config/env';
 import { normalizeIndianMobile } from '../utils/otp.util';
 import { phonePlaceholderEmail } from '../services/customer-onboarding.service';
@@ -6184,15 +6185,16 @@ export const holdHubOrder = async (req: Request, res: Response): Promise<void> =
       )
     );
     if (pushTargets.length > 0) {
-      void sendPushToUserIds(pushTargets, {
-        title: 'Booking on hold',
-        body: `${updated.bookingNumber || 'Job'} was put on hold — no slot until the Operations Manager schedules it`,
-        data: {
+      void notifyUsers(
+        pushTargets,
+        'Booking on hold',
+        `${updated.bookingNumber || 'Job'} was put on hold — no slot until the Operations Manager schedules it`,
+        {
           type: 'BOOKING_HELD',
           bookingId: id,
           bookingNumber: updated.bookingNumber || '',
-        },
-      });
+        }
+      );
     }
 
     sendSuccess(
@@ -7092,18 +7094,19 @@ export const rescheduleHubOrder = async (req: Request, res: Response): Promise<v
         ? 'A professional is assigned to the new slot.'
         : 'No free professional for the new slot.';
       if (result.employeeUserId) {
-        void sendPushToUserIds([result.employeeUserId], {
-          title: 'New job assigned',
-          body: `${updated.bookingNumber || 'Job'} ${fromHold ? 'scheduled' : 'rescheduled'} to ${scheduledDate} · ${scheduledTimeSlot} and assigned to you`,
-          data: {
+        void notifyUsers(
+          [result.employeeUserId],
+          'New job assigned',
+          `${updated.bookingNumber || 'Job'} ${fromHold ? 'scheduled' : 'rescheduled'} to ${scheduledDate} · ${scheduledTimeSlot} and assigned to you`,
+          {
             type: 'BOOKING_ASSIGNED',
             bookingId: id,
             bookingNumber: updated.bookingNumber || '',
             scheduledDate,
             scheduledTimeSlot,
             reason: fromHold ? 'SCHEDULED_FROM_HOLD' : 'RESCHEDULED_AUTO_ASSIGN',
-          },
-        });
+          }
+        );
       }
     }
 
@@ -7202,20 +7205,21 @@ export const rescheduleHubOrder = async (req: Request, res: Response): Promise<v
       )
     );
     if (pushTargets.length > 0) {
-      void sendPushToUserIds(pushTargets, {
-        title: 'Booking rescheduled',
-        body: `${orderOut.bookingNumber || 'Job'} moved to ${scheduledDate} · ${scheduledTimeSlot}${
+      void notifyUsers(
+        pushTargets,
+        'Booking rescheduled',
+        `${orderOut.bookingNumber || 'Job'} moved to ${scheduledDate} · ${scheduledTimeSlot}${
           autoAssignNote ? ` — ${autoAssignNote}` : ''
         }`,
-        data: {
+        {
           type: 'BOOKING_RESCHEDULED',
           bookingId: id,
           bookingNumber: orderOut.bookingNumber || '',
           scheduledDate,
           scheduledTimeSlot,
           reason: wasStale ? 'RESCHEDULED_AUTO_ASSIGN' : 'RESCHEDULED',
-        },
-      });
+        }
+      );
     }
 
     sendSuccess(
@@ -8840,11 +8844,12 @@ export const settleEmployeePayout = async (req: Request, res: Response): Promise
       settledPayout,
     });
 
-    void sendPushToUserIds([emp.userId], {
-      title: 'Payout Received',
-      body: `₹${amountStr} has been settled to your account.`,
-      data: { type: 'PAYOUT_SETTLED', amount: amountStr, settledPayout },
-    });
+    void notifyUsers(
+      [emp.userId],
+      'Payout Received',
+      `₹${amountStr} has been settled to your account.`,
+      { type: 'PAYOUT_SETTLED', amount: amountStr, settledPayout }
+    );
 
     sendSuccess(
       res,

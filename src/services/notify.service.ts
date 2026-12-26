@@ -27,6 +27,11 @@ export async function notifyUsers(
   void sendPushToUserIds(unique, {
     title,
     body: message,
-    data,
+    data: {
+      ...(data || {}),
+      title,
+      message,
+      body: message,
+    },
   }).catch((err) => logger.warn({ err }, 'Failed to send FCM notifications'));
 }

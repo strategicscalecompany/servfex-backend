@@ -69,6 +69,9 @@ export const broadcastNotification = async (req: Request, res: Response): Promis
       data: {
         type: 'GENERAL',
         notificationId: notification.id,
+        title,
+        message,
+        body: message,
       },
     };
 

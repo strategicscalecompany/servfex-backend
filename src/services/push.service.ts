@@ -70,26 +70,26 @@ async function sendToTokenList(tokens: string[], payload: PushPayload): Promise<
   if (uniqueTokens.length === 0) return 0;
 
   const messaging = getFirebaseMessaging();
-  const data = stringifyData(payload.data);
+  const data = stringifyData({
+    ...payload.data,
+    title: payload.title,
+    body: payload.body,
+    message: payload.body,
+  });
   let delivered = 0;
   const staleTokens: string[] = [];
 
   for (let i = 0; i < uniqueTokens.length; i += FCM_BATCH_SIZE) {
     const batch = uniqueTokens.slice(i, i + FCM_BATCH_SIZE);
     try {
+      // Data-only so Android always delivers to the app, which records the inbox item
+      // and shows the tray notification. A notification payload skips onMessageReceived
+      // while the app is backgrounded, so the tray badge appears with an empty inbox.
       const response = await messaging.sendEachForMulticast({
         tokens: batch,
-        notification: {
-          title: payload.title,
-          body: payload.body,
-        },
         data,
         android: {
           priority: 'high',
-          notification: {
-            channelId: 'servfex_offers',
-            sound: 'default',
-          },
         },
       });
       delivered += response.successCount;
