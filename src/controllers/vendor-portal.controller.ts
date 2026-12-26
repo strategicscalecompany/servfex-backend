@@ -300,7 +300,7 @@ export const hubRescheduleBookingSchema = z.object({
 });
 
 export const cancelHubOrderSchema = z.object({
-  reason: z.string().trim().min(2).max(500).optional(),
+  reason: z.string().trim().min(3, 'Cancellation reason is required').max(500),
 });
 
 export const hubEditOrderPackagesSchema = z
@@ -6206,7 +6206,11 @@ export const cancelHubOrder = async (req: Request, res: Response): Promise<void>
       return;
     }
 
-    const cancelReason = (reason || 'Cancelled by Operations Manager').trim();
+    const cancelReason = reason.trim();
+    if (cancelReason.length < 3) {
+      sendError(res, 'BAD_REQUEST', 'Cancellation reason is required', 400);
+      return;
+    }
     const changedByRole = (scoped.actor?.user?.role as any) || 'OPERATIONS_MANAGER';
     const updated = await prisma.$transaction(async (tx) => {
       for (const row of targets) {
