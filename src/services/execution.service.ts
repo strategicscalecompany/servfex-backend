@@ -22,6 +22,7 @@ import {
   normalizeStartOtp,
 } from '../utils/start-otp';
 import { buildUpiPaymentUri, formatRupeeAmount, isValidUpiId, isValidUtr, normalizeUpiId, normalizeUtr } from '../utils/upi';
+import { asDecimal } from '../utils/money';
 import { getDrivingDirections } from './directions.service';
 import { emitBookingRefresh, emitToBookingRoom, emitUserEvent } from '../utils/realtime';
 import { notifyUsers } from './notify.service';
@@ -1454,6 +1455,7 @@ export async function hubCheckOut(userId: string, latitude: number, longitude: n
     select: {
       id: true,
       vendorId: true,
+      expertKind: true,
       workRadiusMeters: true,
       hubCheckedInAt: true,
       vendor: { select: { latitude: true, longitude: true, companyName: true } },
@@ -1482,6 +1484,30 @@ export async function hubCheckOut(userId: string, latitude: number, longitude: n
   }
   void MIN_SHIFT_HOURS;
   await assertInsideHubRadius(profile, latitude, longitude, 'check out');
+  if (profile.expertKind !== 'SALES_MANAGER') {
+    const pendingCashBookings = await prisma.booking.findMany({
+      where: {
+        employeeId: profile.id,
+        status: 'COMPLETED',
+        AND: [
+          { OR: [{ cashSubmittedAt: null }, { cashSubmittedAt: { isSet: false } }] },
+          { OR: [{ paymentMethod: 'CASH' }, { cashCollectedAmount: { not: null } }] },
+        ],
+      },
+      select: { cashCollectedAmount: true, paymentMethod: true, totalAmount: true },
+    });
+    const hasPendingCash = pendingCashBookings.some((booking) => {
+      if (asDecimal(booking.cashCollectedAmount).gt(0)) return true;
+      return booking.paymentMethod === 'CASH' && asDecimal(booking.totalAmount).gt(0);
+    });
+    if (hasPendingCash) {
+      throw new DispatchError(
+        'CASH_SUBMIT_REQUIRED',
+        'Submit pending cash to the hub before checking out.',
+        409
+      );
+    }
+  }
   const checkedInAt = profile.hubCheckedInAt;
   await prisma.employeeProfile.update({
     where: { id: profile.id },
