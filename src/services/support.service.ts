@@ -62,6 +62,7 @@ async function platformSupportPhoneFallback(): Promise<{
   managerName: string;
   phone: string;
   distanceKm: number | null;
+  hubPhone: string;
 } | null> {
   const setting = await prisma.platformSetting.findUnique({
     where: { key: 'PLATFORM_GENERAL' },
@@ -75,6 +76,7 @@ async function platformSupportPhoneFallback(): Promise<{
     hubName: value.platformName || 'ServFex Support',
     managerName: 'ServFex Support',
     phone,
+    hubPhone: phone,
     distanceKm: null,
   };
 }
@@ -123,6 +125,7 @@ export async function resolveBomSupportContact(params: {
   hubName: string;
   managerName: string;
   phone: string;
+  hubPhone: string;
   distanceKm: number | null;
 } | null> {
   const hubs = await prisma.vendorProfile.findMany({
@@ -179,13 +182,15 @@ export async function resolveBomSupportContact(params: {
       row.hub.user?.status === 'ACTIVE' && !row.hub.user?.deletedAt
         ? digitsOnlyPhone(row.hub.user.phone)
         : '';
-    const phone = managerPhone || warehousePhone || ownerPhone;
-    if (!phone) continue;
+    const hubPhone = warehousePhone || ownerPhone;
+    const phone = managerPhone || hubPhone;
+    if (!phone && !hubPhone) continue;
     return {
       hubId: row.hub.id,
       hubName: row.hub.warehouseName || row.hub.companyName,
       managerName: manager?.name || row.hub.user?.name || 'Hub Operations',
-      phone,
+      phone: phone || hubPhone,
+      hubPhone,
       distanceKm: row.distanceKm,
     };
   }
@@ -470,6 +475,7 @@ export async function getCustomerSupportBootstrap(userId: string, latitude?: num
           hubName: contact.hubName,
           managerName: contact.managerName,
           phone: contact.phone,
+          hubPhone: contact.hubPhone || '',
         }
       : null,
     eligibleBookings: eligibleForNew,

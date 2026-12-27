@@ -239,6 +239,7 @@ const resolveNearestHubOperationsContact = async (
   hubName: string;
   managerName: string;
   phone: string;
+  hubPhone: string;
   distanceKm: number | null;
 } | null> => {
   const hubs = await loadContactHubs();
@@ -284,14 +285,16 @@ const resolveNearestHubOperationsContact = async (
       row.hub.user?.status === 'ACTIVE' && !row.hub.user?.deletedAt
         ? digitsOnlyPhone(row.hub.user.phone)
         : '';
-    const phone = managerPhone || warehousePhone || ownerPhone;
-    if (!phone) continue;
+    const hubPhone = warehousePhone || ownerPhone;
+    const phone = managerPhone || hubPhone;
+    if (!phone && !hubPhone) continue;
 
     return {
       hubId: row.hub.id,
       hubName: row.hub.warehouseName || row.hub.companyName,
       managerName: manager?.name || row.hub.user?.name || 'Hub Operations',
-      phone,
+      phone: phone || hubPhone,
+      hubPhone,
       distanceKm: row.distanceKm,
     };
   }
