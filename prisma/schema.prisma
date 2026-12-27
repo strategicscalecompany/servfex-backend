@@ -412,6 +412,8 @@ model EmployeeProfile {
   lateWorkerFlaggedAt DateTime?
   /// Pro requested late check-in after 09:30 IST; cleared on force check-in / checkout.
   lateCheckInRequestedAt DateTime?
+  /// Pro asked BOM to unlock check-out before the shift end. Cleared on unlock or reject.
+  earlyCheckoutRequestedAt DateTime?
   /// After 10h shift with no active job (or after last job completes while overdue): must checkout by this time.
   postShiftReturnDeadlineAt DateTime?
   /// Set when BOM unlocks early check-out. Pro still checks out themselves (radius + selfie + equipment + cash).

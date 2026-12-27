@@ -113,12 +113,15 @@ import {
   pingOrderLocation,
   bomAvailabilitySchema,
   postBomEmployeeAvailability,
+  postEarlyHubCheckOutRequest,
   postHomForceCheckIn,
   postHomForceCheckOut,
   postHubCheckIn,
   postHubCheckOut,
   postHubLocation,
   postLateHubCheckInRequest,
+  postRejectAttendanceRequest,
+  rejectAttendanceRequestSchema,
   postOrderMessage,
   resolveEscalationSchema,
   resolveEscalationTicket,
@@ -256,6 +259,7 @@ router.get('/me/professional', getMyProfessionalProfile);
 router.get('/me/hub-attendance', getMyHubAttendance);
 router.post('/me/hub-check-in', validate(hubCheckInSchema), postHubCheckIn);
 router.post('/me/hub-check-in/late-request', validate(hubCheckInSchema), postLateHubCheckInRequest);
+router.post('/me/hub-check-out/early-request', postEarlyHubCheckOutRequest);
 router.post('/me/hub-check-out', validate(hubCheckOutSchema), postHubCheckOut);
 router.post('/me/hub-location', validate(locationPingSchema), postHubLocation);
 router.get('/me/month-attendance', getMyMonthAttendanceSummary);
@@ -307,6 +311,12 @@ router.post('/payouts/:employeeId/settle', settleEmployeePayout);
 router.post('/payouts/verify', verifyEmployeePayout);
 router.post('/employees/:id/force-check-in', postHomForceCheckIn);
 router.post('/employees/:id/force-check-out', postHomForceCheckOut);
+router.post(
+  '/employees/:id/reject-attendance-request',
+  requireRole('OPERATIONS_MANAGER'),
+  validate(rejectAttendanceRequestSchema),
+  postRejectAttendanceRequest
+);
 router.post(
   '/employees/:id/bom-availability',
   requireRole('OPERATIONS_MANAGER'),

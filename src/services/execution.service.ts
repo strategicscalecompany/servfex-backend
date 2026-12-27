@@ -1194,6 +1194,7 @@ export async function getHubAttendanceStatus(userId: string) {
       shiftOverdueNotifiedAt: true,
       lateWorkerFlaggedAt: true,
       lateCheckInRequestedAt: true,
+      earlyCheckoutRequestedAt: true,
       postShiftReturnDeadlineAt: true,
       bomCheckoutUnlockedAt: true,
       isAvailable: true,
@@ -1260,6 +1261,9 @@ export async function getHubAttendanceStatus(userId: string) {
     checkInNeedsBomApproval: suspended,
     lateCheckInRequested: Boolean(profile.lateCheckInRequestedAt) && !checkedIn,
     lateCheckInRequestedAt: profile.lateCheckInRequestedAt,
+    canRequestEarlyCheckout:
+      checkedIn && !timing.canCheckOut && !profile.bomCheckoutUnlockedAt && !profile.earlyCheckoutRequestedAt,
+    earlyCheckoutRequested: checkedIn && Boolean(profile.earlyCheckoutRequestedAt) && !profile.bomCheckoutUnlockedAt,
     checkInWindowLabel: formatIstCheckInWindowLabel(bounds.windowStart, bounds.windowEnd),
     isSuspended: suspended,
     isAbsent: isAbsentAfterNoon(checkedIn),
@@ -1509,14 +1513,14 @@ export async function requestLateHubCheckIn(
       ...profile.vendor.managers.map((m) => m.userId),
     ].filter(Boolean) as string[];
     if (bomIds.length) {
-      void notifyUsers(
-        bomIds,
-        suspended ? 'Check-in approval needed' : 'Late check-in request',
-        suspended
-          ? `${profile.user.name} is suspended for a missed hub checkout and is requesting check-in at ${profile.vendor.companyName}. Force check-in to approve.`
-          : `${profile.user.name} missed the ${lateWindowLabel} window at ${profile.vendor.companyName} and requested late check-in.`,
-        { type: 'attendance:late_check_in_request', employeeUserId: userId, employeeProfileId: profile.id }
-      );
+      void notifyAttendanceRequest(bomIds, {
+        employeeProfileId: profile.id,
+        requestKind: suspended ? 'CHECK_IN' : 'LATE_CHECK_IN',
+        title: suspended ? 'Check-in approval needed' : 'Late check-in request',
+        message: suspended
+          ? `${profile.user.name} is suspended and is requesting check-in at ${profile.vendor.companyName}. Accept or reject this request.`
+          : `${profile.user.name} missed the ${lateWindowLabel} window at ${profile.vendor.companyName} and requested late check-in. Accept or reject this request.`,
+      });
     }
   } else {
     await prisma.employeeProfile.update({
@@ -1628,6 +1632,7 @@ export async function hubCheckOut(
       shiftOverdueNotifiedAt: null,
       lateWorkerFlaggedAt: null,
       lateCheckInRequestedAt: null,
+      earlyCheckoutRequestedAt: null,
       postShiftReturnDeadlineAt: null,
       lastLatitude: latitude,
       lastLongitude: longitude,
@@ -1767,12 +1772,19 @@ export async function homForceHubCheckIn(actorUserId: string, employeeProfileId:
       userId: true,
       vendorId: true,
       hubCheckedInAt: true,
+      lateCheckInRequestedAt: true,
       lastLatitude: true,
       lastLongitude: true,
       lastLocationAt: true,
       lastHubCheckInSelfieUrl: true,
       lastHubCheckInEquipmentUrls: true,
       user: { select: { name: true, status: true } },
+      vendor: {
+        select: {
+          userId: true,
+          managers: { where: { kind: 'OPERATIONS' }, select: { userId: true } },
+        },
+      },
     },
   });
   if (!profile) throw new DispatchError('NOT_FOUND', 'Professional not found', 404);
@@ -1802,6 +1814,7 @@ export async function homForceHubCheckIn(actorUserId: string, employeeProfileId:
   }
 
   const hasGps = isValidCoordinate(profile.lastLatitude, profile.lastLongitude);
+  const pendingRequestKind = profile.user.status === 'SUSPENDED' ? 'CHECK_IN' : 'LATE_CHECK_IN';
 
   await prisma.$transaction([
     prisma.employeeProfile.update({
@@ -1841,6 +1854,17 @@ export async function homForceHubCheckIn(actorUserId: string, employeeProfileId:
     selfieUrl: profile.lastHubCheckInSelfieUrl,
     equipmentUrls: profile.lastHubCheckInEquipmentUrls,
   });
+  if (profile.lateCheckInRequestedAt) {
+    void resolveAttendanceRequest(
+      [profile.vendor.userId, ...profile.vendor.managers.map((m) => m.userId)],
+      {
+        employeeProfileId: profile.id,
+        requestKind: pendingRequestKind,
+        decision: 'APPROVED',
+        proName: profile.user.name,
+      }
+    );
+  }
 
   return getHubAttendanceStatus(profile.userId);
 }
@@ -1962,9 +1986,11 @@ export async function homForceHubCheckOut(actorUserId: string, employeeProfileId
       vendorId: true,
       workRadiusMeters: true,
       hubCheckedInAt: true,
+      earlyCheckoutRequestedAt: true,
       lastLatitude: true,
       lastLongitude: true,
       vendor: { select: { latitude: true, longitude: true, companyName: true } },
+      user: { select: { name: true } },
     },
   });
   if (!profile) throw new DispatchError('NOT_FOUND', 'Professional not found', 404);
@@ -2014,9 +2040,10 @@ export async function homForceHubCheckOut(actorUserId: string, employeeProfileId
     );
   }
 
+  const requestedEarly = Boolean(profile.earlyCheckoutRequestedAt);
   await prisma.employeeProfile.update({
     where: { id: profile.id },
-    data: { bomCheckoutUnlockedAt: new Date() },
+    data: { bomCheckoutUnlockedAt: new Date(), earlyCheckoutRequestedAt: null },
   });
 
   void notifyUsers(
@@ -2025,7 +2052,185 @@ export async function homForceHubCheckOut(actorUserId: string, employeeProfileId
     `Your BOM unlocked check-out. Stay within the hub radius and complete selfie, equipment photos, and cash submit.`,
     { type: 'attendance:checkout_unlocked', employeeProfileId: profile.id }
   );
+  if (requestedEarly) {
+    const bomIds = await operationsUserIdsForHub(profile.vendorId);
+    void resolveAttendanceRequest(bomIds, {
+      employeeProfileId: profile.id,
+      requestKind: 'EARLY_CHECK_OUT',
+      decision: 'APPROVED',
+      proName: profile.user.name,
+    });
+  }
 
+  return getHubAttendanceStatus(profile.userId);
+}
+
+type AttendanceRequestKind = 'LATE_CHECK_IN' | 'CHECK_IN' | 'EARLY_CHECK_OUT';
+
+async function operationsUserIdsForHub(vendorId: string): Promise<string[]> {
+  const hub = await prisma.vendorProfile.findUnique({
+    where: { id: vendorId },
+    select: {
+      userId: true,
+      managers: { where: { kind: 'OPERATIONS' }, select: { userId: true } },
+    },
+  });
+  if (!hub) return [];
+  return [hub.userId, ...hub.managers.map((m) => m.userId)].filter(Boolean) as string[];
+}
+
+function notifyAttendanceRequest(
+  userIds: string[],
+  input: {
+    employeeProfileId: string;
+    requestKind: AttendanceRequestKind;
+    title: string;
+    message: string;
+  }
+) {
+  void notifyUsers(userIds, input.title, input.message, {
+    type: `attendance:${input.requestKind.toLowerCase()}_request`,
+    employeeProfileId: input.employeeProfileId,
+    requestKind: input.requestKind,
+    ongoing: '1',
+  });
+}
+
+function resolveAttendanceRequest(
+  userIds: string[],
+  input: {
+    employeeProfileId: string;
+    requestKind: AttendanceRequestKind;
+    decision: 'APPROVED' | 'REJECTED';
+    proName: string;
+  }
+) {
+  const label =
+    input.requestKind === 'EARLY_CHECK_OUT'
+      ? 'Early check-out'
+      : input.requestKind === 'CHECK_IN'
+        ? 'Check-in'
+        : 'Late check-in';
+  const decision = input.decision === 'APPROVED' ? 'approved' : 'rejected';
+  void notifyUsers(userIds, `${label} ${decision}`, `${input.proName}: ${label.toLowerCase()} request ${decision}.`, {
+    type: 'attendance:request_resolved',
+    employeeProfileId: input.employeeProfileId,
+    requestKind: input.requestKind,
+    decision: input.decision,
+  });
+}
+
+/** Checked-in pro asks BOM to unlock check-out before 18:00 IST. */
+export async function requestEarlyHubCheckOut(userId: string) {
+  const profile = await prisma.employeeProfile.findUnique({
+    where: { userId },
+    select: {
+      id: true,
+      vendorId: true,
+      hubCheckedInAt: true,
+      bomCheckoutUnlockedAt: true,
+      earlyCheckoutRequestedAt: true,
+      postShiftReturnDeadlineAt: true,
+      user: { select: { name: true } },
+      vendor: { select: { companyName: true } },
+    },
+  });
+  if (!profile) throw new DispatchError('FORBIDDEN', 'Only hub staff can request early check-out', 403);
+  if (!profile.hubCheckedInAt) {
+    throw new DispatchError('NOT_CHECKED_IN', 'Check in before requesting early check-out', 409);
+  }
+  const timing = computeShiftTiming(profile.hubCheckedInAt, new Date(), profile.postShiftReturnDeadlineAt);
+  if (timing.canCheckOut || profile.bomCheckoutUnlockedAt) {
+    throw new DispatchError('BAD_REQUEST', 'Check-out is already open. Use Check out at the hub.', 409);
+  }
+  const activeJob = await findActiveFieldJob(profile.id);
+  if (activeJob) {
+    throw new DispatchError(
+      'ACTIVE_JOB',
+      `Finish booking #${activeJob.bookingNumber} before requesting early check-out.`,
+      409
+    );
+  }
+  if (!profile.earlyCheckoutRequestedAt) {
+    await prisma.employeeProfile.update({
+      where: { id: profile.id },
+      data: { earlyCheckoutRequestedAt: new Date() },
+    });
+    const bomIds = await operationsUserIdsForHub(profile.vendorId);
+    notifyAttendanceRequest(bomIds, {
+      employeeProfileId: profile.id,
+      requestKind: 'EARLY_CHECK_OUT',
+      title: 'Early check-out request',
+      message: `${profile.user.name} is requesting early check-out at ${profile.vendor.companyName}. Accept or reject this request.`,
+    });
+  }
+  return getHubAttendanceStatus(userId);
+}
+
+export async function rejectAttendanceRequest(
+  actorUserId: string,
+  employeeProfileId: string,
+  requestKind: AttendanceRequestKind
+) {
+  const actor = await prisma.user.findUnique({
+    where: { id: actorUserId },
+    select: { role: true, managerProfile: { select: { vendorId: true, zone: true } } },
+  });
+  if (!actor || actor.role !== 'OPERATIONS_MANAGER') {
+    throw new DispatchError('FORBIDDEN', 'Only Business Operation Managers can reject attendance requests', 403);
+  }
+  const profile = await prisma.employeeProfile.findUnique({
+    where: { id: employeeProfileId },
+    select: {
+      id: true,
+      userId: true,
+      vendorId: true,
+      hubCheckedInAt: true,
+      lateCheckInRequestedAt: true,
+      earlyCheckoutRequestedAt: true,
+      user: { select: { name: true } },
+    },
+  });
+  if (!profile) throw new DispatchError('NOT_FOUND', 'Professional not found', 404);
+  await assertHomOwnsEmployeeHub(actor.managerProfile, profile.vendorId);
+
+  if (requestKind === 'EARLY_CHECK_OUT') {
+    if (!profile.earlyCheckoutRequestedAt) {
+      throw new DispatchError('BAD_REQUEST', 'There is no pending early check-out request', 409);
+    }
+    await prisma.employeeProfile.update({
+      where: { id: profile.id },
+      data: { earlyCheckoutRequestedAt: null },
+    });
+    void notifyUsers(
+      [profile.userId],
+      'Early check-out rejected',
+      'Your BOM rejected the early check-out request. Stay on shift until 18:00 IST.',
+      { type: 'attendance:early_checkout_rejected', employeeProfileId: profile.id }
+    );
+  } else {
+    if (!profile.lateCheckInRequestedAt || profile.hubCheckedInAt) {
+      throw new DispatchError('BAD_REQUEST', 'There is no pending check-in request', 409);
+    }
+    await prisma.employeeProfile.update({
+      where: { id: profile.id },
+      data: { lateCheckInRequestedAt: null },
+    });
+    void notifyUsers(
+      [profile.userId],
+      requestKind === 'CHECK_IN' ? 'Check-in rejected' : 'Late check-in rejected',
+      'Your BOM rejected the check-in request.',
+      { type: 'attendance:check_in_rejected', employeeProfileId: profile.id }
+    );
+  }
+
+  const bomIds = await operationsUserIdsForHub(profile.vendorId);
+  resolveAttendanceRequest(bomIds, {
+    employeeProfileId: profile.id,
+    requestKind,
+    decision: 'REJECTED',
+    proName: profile.user.name,
+  });
   return getHubAttendanceStatus(profile.userId);
 }
 

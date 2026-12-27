@@ -1790,6 +1790,8 @@ export const getManagerDashboard = async (req: Request, res: Response): Promise<
             lastHubCheckOutAt: true,
             lateWorkerFlaggedAt: true,
             lateCheckInRequestedAt: true,
+            earlyCheckoutRequestedAt: true,
+            bomCheckoutUnlockedAt: true,
             postShiftReturnDeadlineAt: true,
             completedJobs: true,
             user: { select: { name: true, phone: true, status: true } },
@@ -1832,6 +1834,8 @@ export const getManagerDashboard = async (req: Request, res: Response): Promise<
           lastHubCheckOutAt: true,
           lateWorkerFlaggedAt: true,
           lateCheckInRequestedAt: true,
+          earlyCheckoutRequestedAt: true,
+          bomCheckoutUnlockedAt: true,
           postShiftReturnDeadlineAt: true,
           completedJobs: true,
           user: { select: { name: true, phone: true, status: true } },
@@ -1889,6 +1893,8 @@ export const getManagerDashboard = async (req: Request, res: Response): Promise<
         lastHubCheckOutAt: emp.lastHubCheckOutAt,
         isLateWorker: Boolean(emp.lateWorkerFlaggedAt),
         lateCheckInRequested: Boolean(emp.lateCheckInRequestedAt) && !checkedIn,
+        earlyCheckoutRequested:
+          Boolean(emp.earlyCheckoutRequestedAt) && checkedIn && !emp.bomCheckoutUnlockedAt,
         isSuspended: suspended,
         isAbsent: isAbsentAfterNoon(checkedIn),
         hasAttendanceRedFlag: hasAttendanceRedFlag({
@@ -4471,6 +4477,7 @@ export const getVendorEmployees = async (req: Request, res: Response): Promise<v
               emp.acceptingRequests !== false,
             isLateWorker: Boolean(emp.lateWorkerFlaggedAt),
             lateCheckInRequested: Boolean(emp.lateCheckInRequestedAt) && !checkedIn,
+            earlyCheckoutRequested: Boolean(emp.earlyCheckoutRequestedAt) && checkedIn && !emp.bomCheckoutUnlockedAt,
             isSuspended: suspended,
             isAbsent: isAbsentAfterNoon(checkedIn),
             hasAttendanceRedFlag: hasAttendanceRedFlag({
@@ -4706,6 +4713,7 @@ export const getEmployeeDayBoard = async (req: Request, res: Response): Promise<
         checkedOutToday,
         isLateWorker: Boolean(emp.lateWorkerFlaggedAt),
         lateCheckInRequested: Boolean(emp.lateCheckInRequestedAt) && !checkedIn,
+        earlyCheckoutRequested: Boolean(emp.earlyCheckoutRequestedAt) && checkedIn && !emp.bomCheckoutUnlockedAt,
         isSuspended: suspended,
         isAbsent: isAbsentAfterNoon(checkedIn),
         hasAttendanceRedFlag: hasAttendanceRedFlag({

@@ -14,6 +14,8 @@ import {
   hubCheckOut,
   pingHubLocation,
   pingProfessionalLocation,
+  rejectAttendanceRequest,
+  requestEarlyHubCheckOut,
   requestLateHubCheckIn,
   saveProviderUpi,
   setBomEmployeeAvailability,
@@ -283,6 +285,16 @@ export const postLateHubCheckInRequest = async (req: Request, res: Response): Pr
   }
 };
 
+export const postEarlyHubCheckOutRequest = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const attendance = await requestEarlyHubCheckOut(req.user!.userId);
+    sendSuccess(res, { attendance });
+  } catch (err: any) {
+    if (handleDispatchError(res, err)) return;
+    sendError(res, 'INTERNAL_SERVER_ERROR', err.message, 500);
+  }
+};
+
 export const postHubCheckOut = async (req: Request, res: Response): Promise<void> => {
   try {
     const attendance = await hubCheckOut(
@@ -325,6 +337,24 @@ export const postHomForceCheckIn = async (req: Request, res: Response): Promise<
 };
 
 /** HOM unlocks pro check-out — does not check the professional out. */
+export const rejectAttendanceRequestSchema = z.object({
+  requestKind: z.enum(['LATE_CHECK_IN', 'CHECK_IN', 'EARLY_CHECK_OUT']),
+});
+
+export const postRejectAttendanceRequest = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const attendance = await rejectAttendanceRequest(
+      req.user!.userId,
+      paramId(req),
+      req.body.requestKind
+    );
+    sendSuccess(res, { attendance });
+  } catch (err: any) {
+    if (handleDispatchError(res, err)) return;
+    sendError(res, 'INTERNAL_SERVER_ERROR', err.message, 500);
+  }
+};
+
 export const postHomForceCheckOut = async (req: Request, res: Response): Promise<void> => {
   try {
     const attendance = await homForceHubCheckOut(req.user!.userId, paramId(req));
