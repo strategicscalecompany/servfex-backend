@@ -1746,7 +1746,7 @@ export async function pingHubLocation(userId: string, latitude: number, longitud
 
 /**
  * BOM force check-in after 09:30 IST.
- * Discretionary: BOM may check in late/absent pros without requiring fresh GPS at the hub.
+ * BOM works remotely, so there is no hub-radius limit and no fresh GPS requirement.
  * Still marks lateWorkerFlaggedAt so the profile stays red for the day.
  * Also clears attendance suspension from a prior missed checkout.
  * Does NOT exempt the pro from hub-day end: after 18:00 IST they still get 30m grace,
@@ -1963,6 +1963,7 @@ export async function setBomEmployeeAvailability(
 
 /**
  * HOM unlocks check-out for a checked-in professional.
+ * BOM works remotely, so this has no hub-radius limit.
  * Does not check them out — the pro must still be inside the hub radius and complete
  * the normal flow (selfie, equipment photos, pending cash).
  */
@@ -1984,12 +1985,8 @@ export async function homForceHubCheckOut(actorUserId: string, employeeProfileId
       id: true,
       userId: true,
       vendorId: true,
-      workRadiusMeters: true,
       hubCheckedInAt: true,
       earlyCheckoutRequestedAt: true,
-      lastLatitude: true,
-      lastLongitude: true,
-      vendor: { select: { latitude: true, longitude: true, companyName: true } },
       user: { select: { name: true } },
     },
   });
@@ -2005,37 +2002,6 @@ export async function homForceHubCheckOut(actorUserId: string, employeeProfileId
     throw new DispatchError(
       'ACTIVE_JOB',
       `Finish or reassign booking #${activeJob.bookingNumber} before unlocking check-out.`,
-      409
-    );
-  }
-
-  if (!isValidCoordinate(profile.lastLatitude, profile.lastLongitude)) {
-    throw new DispatchError(
-      'GPS_REQUIRED',
-      'Professional GPS is not available. Ask them to open the app inside the hub radius.',
-      409
-    );
-  }
-  const hubLat = profile.vendor.latitude;
-  const hubLng = profile.vendor.longitude;
-  if (!isValidCoordinate(hubLat, hubLng)) {
-    throw new DispatchError(
-      'HUB_LOCATION_MISSING',
-      'Hub GPS is not set. Ask Super Admin / Development Manager to pin the hub.',
-      409
-    );
-  }
-  const radiusM = profile.workRadiusMeters > 0 ? profile.workRadiusMeters : DEFAULT_WORK_RADIUS_METERS;
-  const distanceM = metersBetween(
-    profile.lastLatitude as number,
-    profile.lastLongitude as number,
-    hubLat as number,
-    hubLng as number
-  );
-  if (distanceM > radiusM) {
-    throw new DispatchError(
-      'OUTSIDE_HUB_RADIUS',
-      `This professional must be within ${Math.round(radiusM)} m of ${profile.vendor.companyName} to unlock check-out. They are about ${Math.round(distanceM)} m away.`,
       409
     );
   }

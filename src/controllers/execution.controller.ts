@@ -325,7 +325,7 @@ export const postHubLocation = async (req: Request, res: Response): Promise<void
   }
 };
 
-/** HOM force check-in after 09:30 — professional must be at hub (recent GPS). */
+/** HOM force check-in after 09:30. BOM works remotely, so there is no hub-radius limit. */
 export const postHomForceCheckIn = async (req: Request, res: Response): Promise<void> => {
   try {
     const attendance = await homForceHubCheckIn(req.user!.userId, paramId(req));
