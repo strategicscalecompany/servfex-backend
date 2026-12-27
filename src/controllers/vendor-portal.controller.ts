@@ -2061,10 +2061,6 @@ export const getManagerHubBoard = async (req: Request, res: Response): Promise<v
       expertPayout: true,
       helperPayoutAmount: true,
       leadPayoutAmount: true,
-      qrChallengeToken: true,
-      qrVerifiedAt: true,
-      completionOtpToken: true,
-      completionOtpVerifiedAt: true,
       service: { select: { name: true } },
       package: { select: { name: true } },
       cartGroupId: true,
@@ -2333,7 +2329,6 @@ export const getManagerHubBoard = async (req: Request, res: Response): Promise<v
         visitChainPrimaryId: b.visitChainPrimaryId || '',
         totalAmount: b.totalAmount,
         employeeName: b.employee?.user?.name || '',
-        ...managerOngoingPins(b),
         pastJobGrace: Boolean(pastGrace),
         scheduleDayExpired:
           settled || st === 'ON_HOLD' || !hasScheduleDay
@@ -2603,29 +2598,6 @@ function resolveProBookingPayout(
     return asDecimal(b.leadPayoutAmount);
   }
   return asDecimal(b.expertPayout ?? 0);
-}
-
-const MANAGER_ONGOING_STATUSES = new Set([
-  'ON_THE_WAY',
-  'ARRIVED',
-  'IN_PROGRESS',
-  'AWAITING_CUSTOMER_CONFIRMATION',
-  'AWAITING_PAYMENT',
-]);
-
-function managerOngoingPins(booking: {
-  status?: string | null;
-  qrChallengeToken?: string | null;
-  qrVerifiedAt?: Date | null;
-  completionOtpToken?: string | null;
-  completionOtpVerifiedAt?: Date | null;
-}) {
-  const status = String(booking.status || '').toUpperCase();
-  if (!MANAGER_ONGOING_STATUSES.has(status)) return {};
-  return {
-    startOtp: customerStartOtpPayload(booking),
-    completionOtp: customerCompletionOtpPayload(booking),
-  };
 }
 
 function sanitizeOrderForViewer(order: any, viewer: { isVendor: boolean; employeeId?: string; isManager?: boolean }) {
@@ -2910,7 +2882,6 @@ export const getVendorOrders = async (req: Request, res: Response): Promise<void
                 : [];
         return {
           ...base,
-          ...(isManager ? managerOngoingPins(o) : {}),
           customerId: o.customerId,
           addressId: o.addressId,
           cartGroupId,
