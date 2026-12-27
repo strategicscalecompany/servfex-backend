@@ -1,7 +1,21 @@
+import { randomUUID } from 'crypto';
 import { Prisma } from '@prisma/client';
 import { prisma } from '../config/prisma';
+import {
+  formatTimeSlotLabel,
+  resolveBookingDurationMinutes,
+} from '../config/scheduling';
 import { sumMoney, toMoney } from '../utils/money';
 import { emitBookingRefresh } from '../utils/realtime';
+import {
+  loadVisitChain,
+  relinkVisitChainForCartGroup,
+  sumChainAmount,
+} from './booking-visit-chain';
+import {
+  computeExpertPayoutFromPercent,
+  resolveExpertPercent,
+} from './vendor-expert-share.service';
 
 export type PackageChangeMode = 'REPLACE' | 'ADD';
 
@@ -279,13 +293,17 @@ export async function proposePackageChange(params: {
       });
     }
   } else {
+    const chain = await loadVisitChain(booking.id);
     const existingIds = new Set(
-      (booking.lineItems.length
-        ? booking.lineItems.map((l) => l.packageId)
-        : [booking.packageId].filter(Boolean)) as string[]
+      [
+        ...(booking.lineItems.length
+          ? booking.lineItems.map((l) => l.packageId)
+          : [booking.packageId].filter(Boolean)),
+        ...chain.map((row) => row.packageId),
+      ].filter(Boolean) as string[]
     );
     if (proposed.some((p) => existingIds.has(p.packageId))) {
-      throw Object.assign(new Error('That package is already on this order'), {
+      throw Object.assign(new Error('That package is already on this visit'), {
         code: 'BAD_REQUEST',
         status: 400,
       });
@@ -311,17 +329,30 @@ export async function proposePackageChange(params: {
           },
         ];
 
+  const chainForTotals = await loadVisitChain(booking.id);
+  const visitTotal =
+    chainForTotals.length >= 2 ? sumChainAmount(chainForTotals) : toMoney(booking.totalAmount);
   const oldTotal = toMoney(
-    booking.lineItems.length > 0
-      ? sumMoney(booking.lineItems.map((l) => l.unitPrice))
-      : booking.totalAmount
+    params.mode === 'ADD'
+      ? visitTotal
+      : booking.lineItems.length > 0
+        ? sumMoney(booking.lineItems.map((l) => l.unitPrice))
+        : booking.totalAmount
   );
 
   let newTotal: string;
   if (params.mode === 'REPLACE') {
-    newTotal = proposed[0].unitPrice;
+    const replaced = toMoney(proposed[0].unitPrice);
+    newTotal =
+      chainForTotals.length >= 2
+        ? toMoney(
+            sumMoney(
+              chainForTotals.map((row) => (row.id === booking.id ? replaced : row.totalAmount))
+            )
+          )
+        : replaced;
   } else {
-    newTotal = toMoney(sumMoney([...oldLines.map((l) => l.unitPrice), ...proposed.map((p) => p.unitPrice)]));
+    newTotal = toMoney(sumMoney([visitTotal, ...proposed.map((p) => p.unitPrice)]));
   }
 
   const request = await prisma.bookingPackageChangeRequest.create({
@@ -410,6 +441,7 @@ export async function respondToPackageChange(params: {
     throw Object.assign(new Error('Invalid package change payload'), { code: 'BAD_REQUEST', status: 400 });
   }
 
+  const addedBookingIds: string[] = [];
   await prisma.$transaction(async (tx) => {
     if (pending.mode === 'REPLACE') {
       const primary = proposed[0];
@@ -443,57 +475,13 @@ export async function respondToPackageChange(params: {
         },
       });
     } else {
-      // Ensure PRIMARY line exists for current package
-      const hasPrimary = booking.lineItems.some((l) => l.kind === 'PRIMARY');
-      if (!hasPrimary) {
-        await tx.bookingLineItem.create({
-          data: {
-            bookingId: booking.id,
-            packageId: booking.packageId || proposed[0].packageId,
-            serviceId: booking.serviceId,
-            name: packageDisplayName(booking.package || { name: booking.service.name }),
-            unitPrice: toMoney(booking.basePrice || booking.totalAmount),
-            kind: 'PRIMARY',
-          },
-        });
-      }
-      for (const item of proposed) {
-        await tx.bookingLineItem.create({
-          data: {
-            bookingId: booking.id,
-            packageId: item.packageId,
-            serviceId: item.serviceId,
-            name: item.name,
-            unitPrice: toMoney(item.unitPrice),
-            kind: 'ADDON',
-          },
-        });
-      }
-      const allLines = await tx.bookingLineItem.findMany({
-        where: { bookingId: booking.id },
-        select: { unitPrice: true, kind: true },
+      const createdIds = await createAddedVisitBookings({
+        tx,
+        sourceBookingId: booking.id,
+        proposed,
+        customerUserId: params.customerUserId,
       });
-      const primaryLine = allLines.find((l) => l.kind === 'PRIMARY');
-      const total = toMoney(sumMoney(allLines.map((l) => l.unitPrice)));
-      const addonSum = toMoney(
-        sumMoney(allLines.filter((l) => l.kind === 'ADDON').map((l) => l.unitPrice))
-      );
-      await tx.booking.update({
-        where: { id: booking.id },
-        data: {
-          basePrice: toMoney(primaryLine?.unitPrice || booking.basePrice),
-          extraCharges: addonSum,
-          totalAmount: total,
-          statusHistory: {
-            create: {
-              newStatus: booking.status,
-              changedBy: params.customerUserId,
-              changedByRole: 'CUSTOMER',
-              reason: `PACKAGE_ADDED:${proposed.map((p) => p.name).join(', ')}`,
-            },
-          },
-        },
-      });
+      addedBookingIds.push(...createdIds);
     }
 
     await tx.bookingPackageChangeRequest.update({
@@ -502,8 +490,203 @@ export async function respondToPackageChange(params: {
     });
   });
 
+  if (pending.mode === 'REPLACE') {
+    await syncBookingPayout(booking.id);
+  }
+  if (addedBookingIds.length > 0) {
+    const linked = await prisma.booking.findUnique({
+      where: { id: booking.id },
+      select: { cartGroupId: true },
+    });
+    if (linked?.cartGroupId) {
+      await relinkVisitChainForCartGroup(linked.cartGroupId);
+    }
+  }
+  for (const addedId of addedBookingIds) {
+    await syncBookingPayout(addedId);
+    await emitBookingRefresh(addedId, { reason: 'PACKAGE_CHANGE_ACCEPTED' });
+  }
+
   await emitBookingRefresh(booking.id, { reason: 'PACKAGE_CHANGE_ACCEPTED' });
   return { accepted: true, message: 'Package change applied to this order.' };
+}
+
+async function syncBookingPayout(bookingId: string): Promise<void> {
+  const row = await prisma.booking.findUnique({
+    where: { id: bookingId },
+    select: { id: true, vendorId: true, packageId: true, totalAmount: true },
+  });
+  if (!row) return;
+  const resolved = await resolveExpertPercent(row.vendorId, row.packageId);
+  if (resolved.expertPercent == null) return;
+  await prisma.booking.update({
+    where: { id: bookingId },
+    data: {
+      expertPayout: computeExpertPayoutFromPercent(row.totalAmount, resolved.expertPercent),
+    },
+  });
+}
+
+async function createAddedVisitBookings(params: {
+  tx: Prisma.TransactionClient;
+  sourceBookingId: string;
+  proposed: ProposedPackageItem[];
+  customerUserId: string;
+}): Promise<string[]> {
+  const source = await params.tx.booking.findUnique({
+    where: { id: params.sourceBookingId },
+    include: {
+      package: { select: { duration: true, durationMinutes: true } },
+      service: { select: { durationText: true } },
+      crewMembers: {
+        select: { employeeId: true, role: true, status: true },
+      },
+    },
+  });
+  if (!source) {
+    throw Object.assign(new Error('Booking not found'), { code: 'NOT_FOUND', status: 404 });
+  }
+
+  const chain = await loadVisitChain(source.id);
+  const last = chain[chain.length - 1] || source;
+  let cursorEnd = last.scheduledEndAt || source.scheduledEndAt;
+  if (!source.scheduledStartAt || !source.scheduledEndAt) {
+    const sourceDuration = resolveBookingDurationMinutes({
+      packageDurationMinutes: source.package?.durationMinutes,
+      packageDurationText: source.package?.duration,
+      serviceDurationText: source.service?.durationText,
+    });
+    const start = source.scheduledStartAt || new Date();
+    const end = source.scheduledEndAt || new Date(start.getTime() + sourceDuration * 60_000);
+    await params.tx.booking.update({
+      where: { id: source.id },
+      data: {
+        scheduledStartAt: start,
+        scheduledEndAt: end,
+        scheduledTimeSlot: formatTimeSlotLabel(start, end),
+      },
+    });
+    cursorEnd = cursorEnd || end;
+  }
+  let nextStart: Date = cursorEnd || new Date();
+
+  const cartGroupId = source.cartGroupId || randomUUID();
+  const primaryId = source.visitChainPrimaryId || source.id;
+  await params.tx.booking.update({
+    where: { id: source.id },
+    data: {
+      cartGroupId,
+      visitChainPrimaryId: primaryId,
+    },
+  });
+
+  const createdIds: string[] = [];
+  let nextIndex =
+    Math.max(source.cartGroupIndex ?? 0, ...chain.map((row) => row.cartGroupIndex ?? 0), 0) + 1;
+
+  for (const item of params.proposed) {
+    const pkg = await params.tx.servicePackage.findUnique({
+      where: { id: item.packageId },
+      select: {
+        duration: true,
+        durationMinutes: true,
+        service: { select: { durationText: true } },
+      },
+    });
+    const duration = resolveBookingDurationMinutes({
+      packageDurationMinutes: pkg?.durationMinutes,
+      packageDurationText: pkg?.duration,
+      serviceDurationText: pkg?.service?.durationText,
+    });
+    const start = nextStart;
+    const end = new Date(start.getTime() + duration * 60_000);
+    const bookingNumber = `SFX-${Date.now().toString().slice(-6)}-${Math.floor(100 + Math.random() * 900)}`;
+    const created = await params.tx.booking.create({
+      data: {
+        bookingNumber,
+        customerId: source.customerId,
+        serviceId: item.serviceId,
+        packageId: item.packageId,
+        addressId: source.addressId,
+        vendorId: source.vendorId,
+        employeeId: source.employeeId,
+        helperEmployeeId: source.helperEmployeeId,
+        helperPayoutAmount: source.helperPayoutAmount,
+        leadPayoutAmount: source.leadPayoutAmount,
+        scheduledDate: source.scheduledDate,
+        scheduledTimeSlot: formatTimeSlotLabel(start, end),
+        scheduledStartAt: start,
+        scheduledEndAt: end,
+        slotType: source.slotType,
+        requiredProfessionals: source.requiredProfessionals || 1,
+        status: source.status,
+        basePrice: toMoney(item.unitPrice),
+        taxes: toMoney(0),
+        discountAmount: toMoney(0),
+        extraCharges: toMoney(0),
+        totalAmount: toMoney(item.unitPrice),
+        paymentStatus: 'PENDING',
+        paymentMethod: source.paymentMethod,
+        bookingSource: source.bookingSource,
+        notes: source.notes,
+        qrChallengeToken: source.qrChallengeToken,
+        qrChallengeExpiresAt: source.qrChallengeExpiresAt,
+        serviceLatitude: source.serviceLatitude,
+        serviceLongitude: source.serviceLongitude,
+        serviceFormattedAddress: source.serviceFormattedAddress,
+        serviceLocationNote: source.serviceLocationNote,
+        onTheWayAt: source.onTheWayAt,
+        arrivedAt: source.arrivedAt || new Date(),
+        assignedAt: source.assignedAt,
+        acceptedAt: source.acceptedAt,
+        assignmentMethod: source.assignmentMethod,
+        cartGroupId,
+        cartGroupIndex: nextIndex,
+        visitChainPrimaryId: primaryId,
+        lineItems: {
+          create: {
+            packageId: item.packageId,
+            serviceId: item.serviceId,
+            name: item.name,
+            unitPrice: toMoney(item.unitPrice),
+            kind: 'PRIMARY',
+          },
+        },
+        statusHistory: {
+          create: {
+            newStatus: source.status,
+            changedBy: params.customerUserId,
+            changedByRole: 'CUSTOMER',
+            reason: `PACKAGE_ADDED:${item.name}`,
+          },
+        },
+      },
+    });
+    if (source.crewMembers.length > 0) {
+      await params.tx.bookingCrewMember.createMany({
+        data: source.crewMembers.map((member) => ({
+          bookingId: created.id,
+          employeeId: member.employeeId,
+          role: member.role,
+          status: member.status,
+        })),
+      });
+    } else if (source.employeeId) {
+      await params.tx.bookingCrewMember.create({
+        data: {
+          bookingId: created.id,
+          employeeId: source.employeeId,
+          role: 'LEAD',
+          status: 'ASSIGNED',
+        },
+      });
+    }
+    createdIds.push(created.id);
+    nextStart = end;
+    nextIndex += 1;
+  }
+
+  return createdIds;
 }
 
 /** Attach lineItems + pendingPackageChange onto an order DTO. */

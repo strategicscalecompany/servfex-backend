@@ -47,6 +47,7 @@ import {
   loadVisitChain,
   loadVisitChainsReadOnly,
   relinkVisitChainForCartGroup,
+  sumChainAmount,
   visitChainDto,
 } from '../services/booking-visit-chain';
 
@@ -1644,6 +1645,7 @@ export const getCustomerBookings = async (req: Request, res: Response): Promise<
           qrChallengeToken: startOtp || completionOtp,
           pinType: startOtp ? ('START' as const) : completionOtp ? ('COMPLETION' as const) : null,
           ...visitChainDto(chain),
+          visitChainTotalAmount: chain.length >= 2 ? sumChainAmount(chain) : b.totalAmount,
           hasReview,
           canReview: visitCompleted && paymentDone && !hasReview,
         };
@@ -1738,6 +1740,7 @@ export const getCustomerBookingById = async (req: Request, res: Response): Promi
       qrChallengeToken: startOtp || completionOtp,
       pinType: startOtp ? 'START' : completionOtp ? 'COMPLETION' : null,
       ...visitChainDto(chain),
+      visitChainTotalAmount: chain.length >= 2 ? sumChainAmount(chain) : booking.totalAmount,
       review: chainReview,
       hasReview: Boolean(chainReview),
       canReview: visitCompleted && paymentDone && !chainReview,
