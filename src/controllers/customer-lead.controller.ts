@@ -17,9 +17,11 @@ function cleanPhone(raw: string): string {
 
 function creatorRoleLabel(actor: {
   isManager: boolean;
+  isVendor?: boolean;
   expertKind?: string | null;
 }): string {
   if (actor.isManager) return 'BOM';
+  if (actor.isVendor) return 'Provider';
   if (actor.expertKind === 'SALES_MANAGER') return 'Sales Manager';
   return 'Expert';
 }
@@ -33,16 +35,20 @@ async function resolveLeadActor(userId: string) {
       role: true,
       employeeProfile: { select: { id: true, vendorId: true, expertKind: true } },
       managerProfile: { select: { id: true, vendorId: true, kind: true, zone: true } },
+      vendorProfile: { select: { id: true } },
     },
   });
   const isManager = user?.role === 'OPERATIONS_MANAGER';
   const isEmployee = user?.role === 'EMPLOYEE' && Boolean(user.employeeProfile);
+  const isVendor = user?.role === 'VENDOR' && Boolean(user.vendorProfile);
   return {
     user,
     isManager,
     isEmployee,
+    isVendor,
     expertKind: user?.employeeProfile?.expertKind || null,
     employeeVendorId: user?.employeeProfile?.vendorId || null,
+    vendorHubId: user?.vendorProfile?.id || null,
     managerVendorId: user?.managerProfile?.vendorId || null,
     managerZone: user?.managerProfile?.zone || '',
   };
@@ -54,6 +60,9 @@ async function hubIdsForLeadActor(
 ): Promise<string[]> {
   if (actor.isEmployee && actor.employeeVendorId) {
     return [actor.employeeVendorId];
+  }
+  if (actor.isVendor && actor.vendorHubId) {
+    return [actor.vendorHubId];
   }
   if (!actor.isManager) return [];
 
@@ -231,7 +240,7 @@ export async function attachConvertedLead(opts: {
 export const createCustomerLead = async (req: Request, res: Response): Promise<void> => {
   try {
     const actor = await resolveLeadActor(req.user!.userId);
-    if (!actor.user || (!actor.isManager && !actor.isEmployee)) {
+    if (!actor.user || (!actor.isManager && !actor.isEmployee && !actor.isVendor)) {
       sendError(res, 'FORBIDDEN', 'Only hub staff can create a lead', 403);
       return;
     }
@@ -274,7 +283,7 @@ export const createCustomerLead = async (req: Request, res: Response): Promise<v
 export const listCustomerLeads = async (req: Request, res: Response): Promise<void> => {
   try {
     const actor = await resolveLeadActor(req.user!.userId);
-    if (!actor.user || (!actor.isManager && !actor.isEmployee)) {
+    if (!actor.user || (!actor.isManager && !actor.isEmployee && !actor.isVendor)) {
       sendError(res, 'FORBIDDEN', 'Only hub staff can view leads', 403);
       return;
     }
@@ -287,10 +296,10 @@ export const listCustomerLeads = async (req: Request, res: Response): Promise<vo
     const queryHub = typeof req.query.vendorId === 'string' ? req.query.vendorId.trim() : '';
 
     let where: Record<string, unknown> = {};
-    if (actor.isManager) {
+    if (actor.isManager || actor.isVendor) {
       const hubIds = await hubIdsForLeadActor(actor, queryHub || headerHub || null);
       if (hubIds.length === 0) {
-        sendError(res, 'HUB_NOT_ASSIGNED', 'This manager is not assigned to a local provider hub yet', 403);
+        sendError(res, 'HUB_NOT_ASSIGNED', 'This account is not linked to a local provider hub yet', 403);
         return;
       }
       where.vendorId = hubIds.length === 1 ? hubIds[0] : { in: hubIds };
