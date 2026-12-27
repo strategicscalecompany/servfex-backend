@@ -114,6 +114,7 @@ import {
   getPaymentQr,
   listEscalations,
   hubCheckInSchema,
+  lateHubCheckInRequestSchema,
   hubCheckOutSchema,
   locationPingSchema,
   pingOrderLocation,
@@ -267,7 +268,7 @@ router.post('/orders/:id/confirm-upi', validate(confirmUpiSchema), confirmUpiPay
 router.get('/me/professional', getMyProfessionalProfile);
 router.get('/me/hub-attendance', getMyHubAttendance);
 router.post('/me/hub-check-in', validate(hubCheckInSchema), postHubCheckIn);
-router.post('/me/hub-check-in/late-request', validate(hubCheckInSchema), postLateHubCheckInRequest);
+router.post('/me/hub-check-in/late-request', validate(lateHubCheckInRequestSchema), postLateHubCheckInRequest);
 router.post('/me/hub-check-out/early-request', postEarlyHubCheckOutRequest);
 router.post('/me/hub-check-out', validate(hubCheckOutSchema), postHubCheckOut);
 router.post('/me/hub-location', validate(locationPingSchema), postHubLocation);

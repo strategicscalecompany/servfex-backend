@@ -42,6 +42,60 @@ import {
   recordAttendanceCheckOut,
 } from './leave.service';
 
+function digitsOnlyPhone(raw?: string | null): string {
+  return String(raw || '').replace(/\D/g, '');
+}
+
+async function resolveHubBomPhone(vendorId: string, companyName: string): Promise<string> {
+  const vendor = await prisma.vendorProfile.findUnique({
+    where: { id: vendorId },
+    select: {
+      warehousePhone: true,
+      warehouseName: true,
+      user: { select: { phone: true, status: true, deletedAt: true } },
+      managers: {
+        where: { kind: 'OPERATIONS', user: { status: 'ACTIVE', deletedAt: null } },
+        take: 1,
+        orderBy: { createdAt: 'asc' },
+        select: { user: { select: { phone: true } } },
+      },
+    },
+  });
+  const linkedPhone = digitsOnlyPhone(vendor?.managers[0]?.user.phone);
+  if (linkedPhone) return linkedPhone;
+
+  const ops = await prisma.managerProfile.findMany({
+    where: { kind: 'OPERATIONS', user: { status: 'ACTIVE', deletedAt: null } },
+    select: { zone: true, vendorId: true, user: { select: { phone: true } } },
+  });
+  const hints = new Set(
+    [vendorId, companyName, vendor?.warehouseName || '']
+      .map((h) => h.trim().toLowerCase())
+      .filter(Boolean)
+  );
+  for (const manager of ops) {
+    if (manager.vendorId === vendorId) {
+      const phone = digitsOnlyPhone(manager.user.phone);
+      if (phone) return phone;
+    }
+    const parts = String(manager.zone || '')
+      .split(',')
+      .map((p) => p.trim().toLowerCase())
+      .filter(Boolean);
+    if (parts.some((p) => hints.has(p))) {
+      const phone = digitsOnlyPhone(manager.user.phone);
+      if (phone) return phone;
+    }
+  }
+
+  const warehousePhone = digitsOnlyPhone(vendor?.warehousePhone);
+  const ownerPhone =
+    vendor?.user?.status === 'ACTIVE' && !vendor.user.deletedAt
+      ? digitsOnlyPhone(vendor.user.phone)
+      : '';
+  return warehousePhone || ownerPhone;
+}
+
 const DEFAULT_WORK_RADIUS_METERS = 200;
 const MAX_CHECK_IN_SELFIE_BYTES = 8 * 1024 * 1024;
 const MIN_EQUIPMENT_PHOTOS = 10;
@@ -1214,6 +1268,7 @@ export async function getHubAttendanceStatus(userId: string) {
     },
   });
   if (!profile) throw new DispatchError('FORBIDDEN', 'Only Working Professionals and Sales Managers can use hub attendance', 403);
+  const bomPhone = await resolveHubBomPhone(profile.vendor.id, profile.vendor.companyName);
   const workRadiusMeters = profile.workRadiusMeters > 0 ? profile.workRadiusMeters : DEFAULT_WORK_RADIUS_METERS;
   const checkedIn = Boolean(profile.hubCheckedInAt);
   const checkInEvidenceRequired = checkedIn && Boolean(profile.forceCheckInEvidenceRequiredAt);
@@ -1270,6 +1325,7 @@ export async function getHubAttendanceStatus(userId: string) {
       checkedIn && !timing.canCheckOut && !profile.bomCheckoutUnlockedAt && !profile.earlyCheckoutRequestedAt,
     earlyCheckoutRequested: checkedIn && Boolean(profile.earlyCheckoutRequestedAt) && !profile.bomCheckoutUnlockedAt,
     checkInWindowLabel: formatIstCheckInWindowLabel(bounds.windowStart, bounds.windowEnd),
+    bomPhone,
     isSuspended: suspended,
     isAbsent: isAbsentAfterNoon(checkedIn),
     hasAttendanceRedFlag: hasAttendanceRedFlag({
@@ -1490,13 +1546,14 @@ export async function requestLateHubCheckIn(
   userId: string,
   latitude: number,
   longitude: number,
-  selfieImage: string,
+  selfieImage?: string,
   equipmentImages?: unknown
 ) {
   if (!isValidCoordinate(latitude, longitude)) {
     throw new DispatchError('BAD_REQUEST', 'Valid GPS coordinates are required for late check-in request', 400);
   }
-  const selfieUrl = await resolveCheckInSelfieUrl(selfieImage);
+  const selfiePayload = String(selfieImage || '').trim();
+  const selfieUrl = selfiePayload ? await resolveCheckInSelfieUrl(selfiePayload) : null;
   const profile = await prisma.employeeProfile.findUnique({
     where: { userId },
     select: {
@@ -1561,11 +1618,14 @@ export async function requestLateHubCheckIn(
 
   await assertInsideHubRadius(profile, latitude, longitude, 'request late check-in');
 
-  const equipmentUrls = await resolveEquipmentIfRequired(
-    profile.expertKind,
-    equipmentImages,
-    'servfex/check-in-equipment'
-  );
+  const equipmentUrls =
+    selfieUrl || (Array.isArray(equipmentImages) && equipmentImages.length > 0)
+      ? await resolveEquipmentIfRequired(
+          profile.expertKind,
+          equipmentImages,
+          'servfex/check-in-equipment'
+        )
+      : [];
 
   const now = new Date();
   if (!profile.lateCheckInRequestedAt) {
@@ -1573,8 +1633,8 @@ export async function requestLateHubCheckIn(
       where: { id: profile.id },
       data: {
         lateCheckInRequestedAt: now,
-        lastHubCheckInSelfieUrl: selfieUrl,
-        lastHubCheckInEquipmentUrls: equipmentUrls,
+        ...(selfieUrl ? { lastHubCheckInSelfieUrl: selfieUrl } : {}),
+        ...(equipmentUrls.length ? { lastHubCheckInEquipmentUrls: equipmentUrls } : {}),
         lastLatitude: latitude,
         lastLongitude: longitude,
         lastLocationAt: now,
@@ -1599,8 +1659,8 @@ export async function requestLateHubCheckIn(
     await prisma.employeeProfile.update({
       where: { id: profile.id },
       data: {
-        lastHubCheckInSelfieUrl: selfieUrl,
-        lastHubCheckInEquipmentUrls: equipmentUrls,
+        ...(selfieUrl ? { lastHubCheckInSelfieUrl: selfieUrl } : {}),
+        ...(equipmentUrls.length ? { lastHubCheckInEquipmentUrls: equipmentUrls } : {}),
         lastLatitude: latitude,
         lastLongitude: longitude,
         lastLocationAt: now,

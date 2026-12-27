@@ -42,11 +42,19 @@ export const locationPingSchema = z.object({
   longitude: z.number(),
 });
 
-/** Self check-in / late request — selfie is required (front-camera capture from expert app). */
+/** Self check-in — selfie is required (front-camera capture from expert app). */
 export const hubCheckInSchema = z.object({
   latitude: z.number(),
   longitude: z.number(),
   selfieImage: z.string().trim().min(32).max(12_000_000),
+  equipmentImages: z.array(z.string().trim().min(32).max(12_000_000)).max(20).optional(),
+});
+
+/** Late / suspended check-in request — GPS only. Selfie and equipment come after BOM approval. */
+export const lateHubCheckInRequestSchema = z.object({
+  latitude: z.number(),
+  longitude: z.number(),
+  selfieImage: z.string().trim().min(32).max(12_000_000).optional(),
   equipmentImages: z.array(z.string().trim().min(32).max(12_000_000)).max(20).optional(),
 });
 
