@@ -3,6 +3,12 @@ import { authenticate, requireRole } from '../middleware/auth';
 import { validate } from '../middleware/validate';
 import { generateCallToken } from '../controllers/call.controller';
 import {
+  createCustomerLead,
+  createCustomerLeadSchema,
+  listCustomerLeads,
+  rejectCustomerLead,
+} from '../controllers/customer-lead.controller';
+import {
   registerVendor,
   getVendorProfile,
   updateVendorProfile,
@@ -228,6 +234,9 @@ router.delete('/services/:id', deleteVendorService);
 router.get('/orders', getVendorOrders);
 router.post('/orders', validate(vendorInquirySchema), createVendorInquiry);
 router.post('/hub-bookings', validate(createHubBookingSchema), createHubBooking);
+router.get('/leads', listCustomerLeads);
+router.post('/leads', validate(createCustomerLeadSchema), createCustomerLead);
+router.post('/leads/:id/reject', requireRole('OPERATIONS_MANAGER'), rejectCustomerLead);
 router.get('/orders/:id', getVendorOrderById);
 router.get('/orders/:id/available-slots', getHubOrderAvailableSlots);
 router.post('/orders/:id/reschedule', validate(hubRescheduleBookingSchema), rescheduleHubOrder);

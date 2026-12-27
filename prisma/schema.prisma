@@ -34,6 +34,12 @@ enum BookingSource {
   SALES_MANAGER
 }
 
+enum CustomerLeadStatus {
+  OPEN
+  CONVERTED
+  REJECTED
+}
+
 /// Temporary testing-workflow expert classification. Existing employees default to SERVICE_PROFESSIONAL
 /// so the original job-assignment behaviour is preserved when the flag is off.
 enum ExpertKind {
@@ -346,6 +352,7 @@ model VendorProfile {
   bookings           Booking[]       @relation("VendorBookings")
   reviews            Review[]        @relation("VendorReviews")
   salesVisits        SalesVisit[]
+  customerLeads      CustomerLead[]
   hubPackageConfigs   HubPackageConfig[]
   hubCatalogSchedules HubCatalogSchedule[]
   slotHolds           SlotHold[]
@@ -775,6 +782,12 @@ model Booking {
   paymentStatus      PaymentStatus        @default(PENDING)
   paymentMethod      PaymentMethod        @default(ONLINE)
   bookingSource      BookingSource        @default(CUSTOMER_APP)
+  /// True when this order was created by converting a customer lead.
+  convertedFromLead  Boolean              @default(false)
+  sourceLeadId       String?
+  leadCreatorName    String?
+  /// Expert | Sales Manager | BOM
+  leadCreatorRole    String?
 
   notes              String?
   cancellationReason String?
@@ -934,6 +947,31 @@ model BookingPackageChangeRequest {
 
   @@index([bookingId, status])
   @@index([bookingId, createdAt(sort: Desc)])
+}
+
+/// Customer lead captured from the Leads page (name + mobile). BOM converts or rejects it.
+model CustomerLead {
+  id                      String             @id @default(uuid()) @map("_id")
+  vendorId                String
+  vendor                  VendorProfile      @relation(fields: [vendorId], references: [id], onDelete: Cascade)
+  customerName            String
+  customerPhone           String
+  status                  CustomerLeadStatus @default(OPEN)
+  createdByUserId         String
+  createdByName           String
+  /// Expert | Sales Manager | BOM
+  createdByRole           String
+  convertedBookingId      String?
+  convertedBookingNumber  String?
+  convertedAt             DateTime?
+  rejectedAt              DateTime?
+  rejectedByUserId        String?
+  createdAt               DateTime           @default(now())
+  updatedAt               DateTime           @updatedAt
+
+  @@index([vendorId, status, createdAt(sort: Desc)])
+  @@index([createdByUserId, createdAt(sort: Desc)])
+  @@index([convertedBookingId])
 }
 
 /// Lead-generation visit captured by a Sales Manager at a warehouse, hub, or business location.

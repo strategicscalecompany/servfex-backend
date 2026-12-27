@@ -266,6 +266,8 @@ export const createHubBookingSchema = z
     notes: z.string().optional(),
     source: z.enum(['PHONE_HUB', 'EXPERT_TEAM', 'SALES_MANAGER']).optional(),
     vendorId: z.string().uuid().optional(),
+    /** When set, BOM is converting this open lead into the new hub booking. */
+    leadId: z.string().uuid().optional(),
     employeeId: z.union([z.string().uuid(), z.literal('')]).optional(),
     idempotencyKey: z.string().min(8).max(80).optional(),
   })
@@ -5283,6 +5285,7 @@ export const createHubBooking = async (req: Request, res: Response): Promise<voi
       source,
       vendorId: requestedVendorId,
       employeeId,
+      leadId,
     } = req.body;
 
     const actor = await resolvePortalActor(userId);
@@ -5324,6 +5327,20 @@ export const createHubBooking = async (req: Request, res: Response): Promise<voi
     } else if (requestedVendorId && requestedVendorId !== actor.vendorId) {
       sendError(res, 'FORBIDDEN', 'You can only create orders for your own hub', 403);
       return;
+    }
+
+    if (leadId) {
+      try {
+        const { assertLeadConvertible } = await import('./customer-lead.controller');
+        await assertLeadConvertible({
+          leadId: String(leadId),
+          vendorId: targetVendorId,
+          isManager,
+        });
+      } catch (leadErr: any) {
+        sendError(res, leadErr.code || 'BAD_REQUEST', leadErr.message, leadErr.status || 400);
+        return;
+      }
     }
 
     const assigned = await resolveAssignedHubService(serviceId || undefined, serviceName, targetVendorId);
@@ -5503,6 +5520,22 @@ export const createHubBooking = async (req: Request, res: Response): Promise<voi
       orderBy: { createdAt: 'desc' },
     });
     if (recentDuplicate) {
+      if (leadId) {
+        try {
+          const { attachConvertedLead } = await import('./customer-lead.controller');
+          await attachConvertedLead({
+            leadId: String(leadId),
+            bookingId: recentDuplicate.id,
+            bookingNumber: recentDuplicate.bookingNumber,
+            vendorId: targetVendorId,
+            actorUserId: userId,
+            isManager,
+          });
+        } catch (leadErr: any) {
+          sendError(res, leadErr.code || 'BAD_REQUEST', leadErr.message, leadErr.status || 400);
+          return;
+        }
+      }
       sendSuccess(res, { order: stripStartOtp(recentDuplicate), duplicate: true }, 200);
       return;
     }
@@ -5930,6 +5963,23 @@ export const createHubBooking = async (req: Request, res: Response): Promise<voi
       body: `${service.name} for ${customerName}. Open ServFex now.`,
       data: { bookingId: finalBooking.id, type: 'booking:new' },
     }).catch((err) => console.warn('[DeskBooking] push failed', err?.message || err));
+
+    if (leadId && finalBooking?.id) {
+      try {
+        const { attachConvertedLead } = await import('./customer-lead.controller');
+        await attachConvertedLead({
+          leadId: String(leadId),
+          bookingId: finalBooking.id,
+          bookingNumber: finalBooking.bookingNumber,
+          vendorId: targetVendorId,
+          actorUserId: userId,
+          isManager,
+        });
+      } catch (leadErr: any) {
+        sendError(res, leadErr.code || 'BAD_REQUEST', leadErr.message, leadErr.status || 400);
+        return;
+      }
+    }
 
     sendSuccess(res, { order: stripStartOtp(finalBooking) }, 201);
   } catch (err: any) {
