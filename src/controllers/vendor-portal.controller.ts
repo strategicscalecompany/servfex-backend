@@ -5224,6 +5224,37 @@ export const createVendorInquiry = async (req: Request, res: Response): Promise<
   }
 };
 
+function isDeskWriteConflict(err: any): boolean {
+  const msg = String(err?.message || '');
+  return (
+    err?.code === 'P2034' ||
+    err?.code === 112 ||
+    Boolean(err?.errorLabels?.includes?.('TransientTransactionError')) ||
+    /write conflict|deadlock|transaction.*aborted|TransientTransactionError/i.test(msg)
+  );
+}
+
+/** Pro GPS pings write the same EmployeeProfile row the desk claim stamps. Retry the aborted transaction. */
+async function retryDeskWriteConflict<T>(run: () => Promise<T>, attempts = 4): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await run();
+    } catch (err: any) {
+      if (
+        attempt >= attempts ||
+        err?.code === 'SLOT_TAKEN' ||
+        err?.code === 'EXPERT_BUSY' ||
+        err?.code === 'EXPERT_REQUIRED' ||
+        err?.code === 'ASSIGNMENT_FAILED' ||
+        !isDeskWriteConflict(err)
+      ) {
+        throw err;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 150 * attempt));
+    }
+  }
+}
+
 export const createHubBooking = async (req: Request, res: Response): Promise<void> => {
   try {
     const userId = req.user!.userId;
@@ -5677,7 +5708,7 @@ export const createHubBooking = async (req: Request, res: Response): Promise<voi
         }
       }
 
-      const createdId = await prisma.$transaction(
+      const createdId = await retryDeskWriteConflict(() => prisma.$transaction(
         async (tx) => {
           let crewIds: string[] = [];
           let method: AssignmentMethod = AssignmentMethod.AUTO;
@@ -5705,6 +5736,14 @@ export const createHubBooking = async (req: Request, res: Response): Promise<voi
                 { code: 'SLOT_TAKEN', httpStatus: 409 }
               );
             }
+          }
+
+          // Stamp the pro first. A later GPS ping on the same row can abort the claim.
+          if (crewIds.length > 0) {
+            await tx.employeeProfile.updateMany({
+              where: { id: { in: crewIds } },
+              data: { lastAssignedAt: new Date() },
+            });
           }
 
           const booking = await tx.booking.create({
@@ -5767,7 +5806,7 @@ export const createHubBooking = async (req: Request, res: Response): Promise<voi
           return booking.id;
         },
         { maxWait: 15_000, timeout: 45_000 }
-      );
+      ));
 
       finalBooking = await prisma.booking.findUniqueOrThrow({
         where: { id: createdId },
@@ -5802,6 +5841,15 @@ export const createHubBooking = async (req: Request, res: Response): Promise<voi
           res,
           'ASSIGNMENT_TIMEOUT',
           'Booking timed out while assigning a professional. Please try Place order again.',
+          503
+        );
+        return;
+      }
+      if (isDeskWriteConflict(createErr)) {
+        sendError(
+          res,
+          'ASSIGNMENT_CONFLICT',
+          'The professional was updated at the same moment. Please try Place order again.',
           503
         );
         return;
@@ -5887,6 +5935,15 @@ export const createHubBooking = async (req: Request, res: Response): Promise<voi
   } catch (err: any) {
     if (err instanceof DispatchError) {
       sendError(res, err.code, err.message, err.httpStatus);
+      return;
+    }
+    if (isDeskWriteConflict(err)) {
+      sendError(
+        res,
+        'ASSIGNMENT_CONFLICT',
+        'The professional was updated at the same moment. Please try Place order again.',
+        503
+      );
       return;
     }
     sendError(res, 'INTERNAL_SERVER_ERROR', err.message, 500);
