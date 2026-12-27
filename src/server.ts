@@ -39,6 +39,10 @@ import callRoutes from './routes/call.routes';
 import { startDispatchWorker, stopDispatchWorker } from './services/dispatch.worker';
 import { startAttendanceWorker, stopAttendanceWorker } from './services/attendance.worker';
 import { startBookingSlaWorker, stopBookingSlaWorker } from './services/booking-sla.worker';
+import {
+  startAttendancePhotoPurgeWorker,
+  stopAttendancePhotoPurgeWorker,
+} from './services/attendance-photo-purge.worker';
 
 const app = express();
 const server = http.createServer(app);
@@ -467,6 +471,12 @@ server.listen(env.PORT, env.HOST, async () => {
   } catch (err: any) {
     logger.error({ err }, 'Failed to initialize booking SLA worker on startup');
   }
+
+  try {
+    startAttendancePhotoPurgeWorker();
+  } catch (err: any) {
+    logger.error({ err }, 'Failed to initialize attendance photo purge on startup');
+  }
 });
 
 const handleShutdown = async (signal: string) => {
@@ -474,6 +484,7 @@ const handleShutdown = async (signal: string) => {
   stopDispatchWorker();
   stopAttendanceWorker();
   stopBookingSlaWorker();
+  stopAttendancePhotoPurgeWorker();
   server.close(async () => {
     try {
       await prisma.$disconnect();
