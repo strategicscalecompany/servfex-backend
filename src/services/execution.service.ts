@@ -26,6 +26,7 @@ import { asDecimal } from '../utils/money';
 import { getDrivingDirections } from './directions.service';
 import { emitBookingRefresh, emitToBookingRoom, emitUserEvent } from '../utils/realtime';
 import { notifyUsers } from './notify.service';
+import { ensureCustomerReviewNotification } from './review-notification.service';
 import {
   assertChainBeforePhotosReady,
   assertChainCompletionPhotosReady,
@@ -1137,6 +1138,7 @@ export async function confirmUpiCollection(userId: string, bookingId: string, ut
   for (const id of chainIds) {
     void emitBookingRefresh(id, { reason: 'UPI_PAID' });
   }
+  void ensureCustomerReviewNotification(bookingId);
   return {
     bookingId,
     paymentStatus: 'PAID',

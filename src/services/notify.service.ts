@@ -20,6 +20,7 @@ export async function notifyUsers(
         targetUserId,
         type: data?.type || 'BOOKING',
         serviceId: data?.serviceId || null,
+        bookingId: data?.bookingId || null,
       })),
     })
     .catch((err) => logger.warn({ err }, 'Failed to persist in-app notifications'));

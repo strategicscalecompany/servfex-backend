@@ -1199,6 +1199,7 @@ model Notification {
   senderUserId String?
   senderName   String?
   serviceId    String?
+  bookingId    String?
 
   @@index([targetUserId])
   @@index([sentAt])

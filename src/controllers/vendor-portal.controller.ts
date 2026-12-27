@@ -63,6 +63,7 @@ import { isValidUpiId, normalizeUpiId } from '../utils/upi';
 import { asDecimal, sumMoney, toMoney, toMoneyOrNull } from '../utils/money';
 import { sendPushToUserIds } from '../services/push.service';
 import { notifyUsers } from '../services/notify.service';
+import { ensureCustomerReviewNotification } from '../services/review-notification.service';
 import { env } from '../config/env';
 import { normalizeIndianMobile } from '../utils/otp.util';
 import { phonePlaceholderEmail } from '../services/customer-onboarding.service';
@@ -3916,6 +3917,7 @@ export const completeOrder = async (req: Request, res: Response): Promise<void> 
     for (const memberId of chainIds) {
       void emitBookingRefresh(memberId, { reason: 'SERVICE_COMPLETED' });
     }
+    void ensureCustomerReviewNotification(id);
     sendSuccess(
       res,
       {
@@ -4044,6 +4046,7 @@ export const recordCashCollection = async (req: Request, res: Response): Promise
     for (const memberId of chainIds) {
       void emitBookingRefresh(memberId, { reason: 'CASH_PAID' });
     }
+    void ensureCustomerReviewNotification(id);
     sendSuccess(res, { order: updated, message: 'Cash collection recorded successfully.' }, 200);
   } catch (err: any) {
     sendError(res, 'INTERNAL_SERVER_ERROR', err.message, 500);

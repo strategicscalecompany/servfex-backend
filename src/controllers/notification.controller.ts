@@ -222,6 +222,8 @@ export const markAllNotificationsAsRead = async (req: Request, res: Response): P
           { targetUserId: userId },
         ],
         isRead: false,
+        // Pending review stays unread until the customer submits the rating.
+        NOT: { type: 'booking:review' },
       },
       data: { isRead: true },
     });

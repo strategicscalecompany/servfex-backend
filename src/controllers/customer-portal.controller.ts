@@ -16,6 +16,10 @@ import {
 import { releaseDispatchOnCancel, syncDispatchTimer } from '../services/dispatch.service';
 import { issueCompletionOtp, issueStartOtp, setLocationSharing } from '../services/execution.service';
 import { notifyUsers } from '../services/notify.service';
+import {
+  ensureCustomerReviewNotification,
+  markCustomerReviewNotificationsRead,
+} from '../services/review-notification.service';
 import { scheduleDispatch } from '../services/dispatch.scheduler';
 import { asDecimal, toMoney } from '../utils/money';
 import { normalizeIndianMobile } from '../utils/otp.util';
@@ -1651,6 +1655,10 @@ export const getCustomerBookings = async (req: Request, res: Response): Promise<
         };
     });
 
+    for (const row of enriched) {
+      if (row.canReview) void ensureCustomerReviewNotification(row.id);
+    }
+
     sendSuccess(
       res,
       { bookings: enriched },
@@ -1745,6 +1753,7 @@ export const getCustomerBookingById = async (req: Request, res: Response): Promi
       hasReview: Boolean(chainReview),
       canReview: visitCompleted && paymentDone && !chainReview,
     });
+    if (visitCompleted && paymentDone && !chainReview) void ensureCustomerReviewNotification(booking.id);
     sendSuccess(res, { booking: bookingDto }, 200);
   } catch (err: any) {
     sendError(res, 'INTERNAL_SERVER_ERROR', err.message, 500);
@@ -2031,6 +2040,7 @@ export const submitCustomerReview = async (req: Request, res: Response): Promise
       return rev;
     });
 
+    void markCustomerReviewNotificationsRead(userId, chainIds);
     sendSuccess(res, { review }, 201);
   } catch (err: any) {
     sendError(res, 'INTERNAL_SERVER_ERROR', err.message, 500);
