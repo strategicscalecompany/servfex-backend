@@ -1197,6 +1197,7 @@ export async function getHubAttendanceStatus(userId: string) {
       earlyCheckoutRequestedAt: true,
       postShiftReturnDeadlineAt: true,
       bomCheckoutUnlockedAt: true,
+      forceCheckInEvidenceRequiredAt: true,
       isAvailable: true,
       acceptingRequests: true,
       user: { select: { status: true } },
@@ -1215,6 +1216,8 @@ export async function getHubAttendanceStatus(userId: string) {
   if (!profile) throw new DispatchError('FORBIDDEN', 'Only Working Professionals and Sales Managers can use hub attendance', 403);
   const workRadiusMeters = profile.workRadiusMeters > 0 ? profile.workRadiusMeters : DEFAULT_WORK_RADIUS_METERS;
   const checkedIn = Boolean(profile.hubCheckedInAt);
+  const checkInEvidenceRequired = checkedIn && Boolean(profile.forceCheckInEvidenceRequiredAt);
+  const checkoutUnlockedByBom = checkedIn && Boolean(profile.bomCheckoutUnlockedAt);
   const timing = computeShiftTiming(profile.hubCheckedInAt, new Date(), profile.postShiftReturnDeadlineAt);
   const isLateWorker = isLateWorkerFlagged(profile.lateWorkerFlaggedAt);
   const bounds = await getCheckInWindowBoundsForHub(profile.vendor.id, new Date(), profile.id);
@@ -1222,7 +1225,9 @@ export async function getHubAttendanceStatus(userId: string) {
   const suspended = profile.user.status === 'SUSPENDED';
   return {
     checkedIn,
-    canGoOnline: checkedIn && !suspended,
+    checkInEvidenceRequired,
+    canStartOrders: checkedIn && !suspended && !checkInEvidenceRequired && !checkoutUnlockedByBom,
+    canGoOnline: checkedIn && !suspended && !checkInEvidenceRequired,
     workRadiusMeters,
     hubServiceRadiusKm: profile.vendor.serviceRadiusKm ?? 15,
     hub: {
@@ -1249,7 +1254,7 @@ export async function getHubAttendanceStatus(userId: string) {
     needsReturnToHub: checkedIn && timing.needsReturnToHub,
     isLateWorker: (checkedIn && isLateWorker) || Boolean(profile.lateWorkerFlaggedAt && suspended),
     canCheckOut: checkedIn && (timing.canCheckOut || Boolean(profile.bomCheckoutUnlockedAt)),
-    checkoutUnlockedByBom: checkedIn && Boolean(profile.bomCheckoutUnlockedAt),
+    checkoutUnlockedByBom,
     isAvailable: profile.isAvailable,
     acceptingRequests: profile.acceptingRequests,
     checkInWindowPhase: phase,
@@ -1326,6 +1331,7 @@ export async function hubCheckIn(
       expertKind: true,
       workRadiusMeters: true,
       hubCheckedInAt: true,
+      forceCheckInEvidenceRequiredAt: true,
       user: { select: { status: true } },
       vendor: { select: { id: true, latitude: true, longitude: true, companyName: true } },
     },
@@ -1335,6 +1341,9 @@ export async function hubCheckIn(
     throw new DispatchError('ACCOUNT_SUSPENDED', 'Your account is suspended. Contact your Business Operation Manager.', 403);
   }
   if (profile.hubCheckedInAt) {
+    if (profile.forceCheckInEvidenceRequiredAt) {
+      return completeForceCheckInEvidence(userId, latitude, longitude, selfieImage, equipmentImages);
+    }
     return getHubAttendanceStatus(userId);
   }
   await assertNotOnApprovedLeave(profile.id);
@@ -1409,6 +1418,70 @@ export async function hubCheckIn(
     equipmentUrls,
   });
 
+  return getHubAttendanceStatus(userId);
+}
+
+/** After BOM force check-in, the pro submits selfie + equipment photos before starting orders. */
+export async function completeForceCheckInEvidence(
+  userId: string,
+  latitude: number,
+  longitude: number,
+  selfieImage: string,
+  equipmentImages?: unknown
+) {
+  if (!isValidCoordinate(latitude, longitude)) {
+    throw new DispatchError('BAD_REQUEST', 'Valid GPS coordinates are required for hub check-in photos', 400);
+  }
+  const selfieUrl = await resolveCheckInSelfieUrl(selfieImage);
+  const profile = await prisma.employeeProfile.findUnique({
+    where: { userId },
+    select: {
+      id: true,
+      vendorId: true,
+      expertKind: true,
+      workRadiusMeters: true,
+      hubCheckedInAt: true,
+      forceCheckInEvidenceRequiredAt: true,
+      lateWorkerFlaggedAt: true,
+      vendor: { select: { id: true, latitude: true, longitude: true, companyName: true } },
+    },
+  });
+  if (!profile) throw new DispatchError('FORBIDDEN', 'Only Working Professionals and Sales Managers can check in', 403);
+  if (!profile.hubCheckedInAt) {
+    throw new DispatchError('NOT_CHECKED_IN', 'You are not checked in at the hub', 409);
+  }
+  if (!profile.forceCheckInEvidenceRequiredAt) {
+    return getHubAttendanceStatus(userId);
+  }
+
+  await assertInsideHubRadius(profile, latitude, longitude, 'check in');
+  const equipmentUrls = await resolveEquipmentIfRequired(
+    profile.expertKind,
+    equipmentImages,
+    'servfex/check-in-equipment'
+  );
+  const now = new Date();
+  await prisma.employeeProfile.update({
+    where: { id: profile.id },
+    data: {
+      lastHubCheckInSelfieUrl: selfieUrl,
+      lastHubCheckInEquipmentUrls: equipmentUrls,
+      forceCheckInEvidenceRequiredAt: null,
+      lastLatitude: latitude,
+      lastLongitude: longitude,
+      lastLocationAt: now,
+      isAvailable: true,
+      acceptingRequests: true,
+    },
+  });
+  await recordAttendanceCheckIn({
+    employeeId: profile.id,
+    vendorId: profile.vendorId,
+    at: profile.hubCheckedInAt,
+    wasLate: Boolean(profile.lateWorkerFlaggedAt),
+    selfieUrl,
+    equipmentUrls,
+  });
   return getHubAttendanceStatus(userId);
 }
 
@@ -1629,6 +1702,7 @@ export async function hubCheckOut(
       lastHubCheckOutSelfieUrl: checkoutSelfieUrl,
       lastHubCheckOutEquipmentUrls: checkoutEquipmentUrls,
       bomCheckoutUnlockedAt: null,
+      forceCheckInEvidenceRequiredAt: null,
       shiftOverdueNotifiedAt: null,
       lateWorkerFlaggedAt: null,
       lateCheckInRequestedAt: null,
@@ -1692,6 +1766,7 @@ export async function forceCheckoutAndSuspend(employeeProfileId: string, reason:
         lateCheckInRequestedAt: null,
         postShiftReturnDeadlineAt: null,
         bomCheckoutUnlockedAt: null,
+        forceCheckInEvidenceRequiredAt: null,
         isAvailable: false,
         acceptingRequests: false,
       },
@@ -1829,6 +1904,7 @@ export async function homForceHubCheckIn(actorUserId: string, employeeProfileId:
         lateCheckInRequestedAt: null,
         postShiftReturnDeadlineAt: null,
         bomCheckoutUnlockedAt: null,
+        forceCheckInEvidenceRequiredAt: now,
         bomUnavailableAt: null,
         ...(hasGps
           ? {
@@ -1838,7 +1914,7 @@ export async function homForceHubCheckIn(actorUserId: string, employeeProfileId:
             }
           : {}),
         isAvailable: true,
-        acceptingRequests: true,
+        acceptingRequests: false,
       },
     }),
     prisma.user.update({
@@ -1851,9 +1927,15 @@ export async function homForceHubCheckIn(actorUserId: string, employeeProfileId:
     vendorId: profile.vendorId,
     at: now,
     wasLate: true,
-    selfieUrl: profile.lastHubCheckInSelfieUrl,
-    equipmentUrls: profile.lastHubCheckInEquipmentUrls,
+    selfieUrl: null,
+    equipmentUrls: [],
   });
+  void notifyUsers(
+    [profile.userId],
+    'Force check-in approved',
+    'Your BOM force-checked you in. Take a selfie and equipment photos before starting any order.',
+    { type: 'attendance:force_checkin_evidence', employeeProfileId: profile.id }
+  );
   if (profile.lateCheckInRequestedAt) {
     void resolveAttendanceRequest(
       [profile.vendor.userId, ...profile.vendor.managers.map((m) => m.userId)],
@@ -2009,13 +2091,17 @@ export async function homForceHubCheckOut(actorUserId: string, employeeProfileId
   const requestedEarly = Boolean(profile.earlyCheckoutRequestedAt);
   await prisma.employeeProfile.update({
     where: { id: profile.id },
-    data: { bomCheckoutUnlockedAt: new Date(), earlyCheckoutRequestedAt: null },
+    data: {
+      bomCheckoutUnlockedAt: new Date(),
+      earlyCheckoutRequestedAt: null,
+      acceptingRequests: false,
+    },
   });
 
   void notifyUsers(
     [profile.userId],
     'Check-out unlocked',
-    `Your BOM unlocked check-out. Stay within the hub radius and complete selfie, equipment photos, and cash submit.`,
+    `Your BOM unlocked check-out. Take a selfie and equipment photos, then submit cash if needed. You cannot start orders until check-out is complete.`,
     { type: 'attendance:checkout_unlocked', employeeProfileId: profile.id }
   );
   if (requestedEarly) {

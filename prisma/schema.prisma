@@ -418,6 +418,8 @@ model EmployeeProfile {
   postShiftReturnDeadlineAt DateTime?
   /// Set when BOM unlocks early check-out. Pro still checks out themselves (radius + selfie + equipment + cash).
   bomCheckoutUnlockedAt DateTime?
+  /// Set when BOM force-checks in. Pro must submit selfie + equipment photos before starting orders.
+  forceCheckInEvidenceRequiredAt DateTime?
   lastAssignedAt DateTime?
   lastLatitude   Float?
   lastLongitude  Float?

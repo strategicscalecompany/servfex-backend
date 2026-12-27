@@ -1108,6 +1108,30 @@ async function loadExpertContext(tx: Tx, userId: string) {
   return profile;
 }
 
+function assertExpertCanStartOrders(expert: {
+  hubCheckedInAt: Date | null;
+  forceCheckInEvidenceRequiredAt: Date | null;
+  bomCheckoutUnlockedAt: Date | null;
+}) {
+  if (!expert.hubCheckedInAt) {
+    throw new DispatchError('HUB_CHECKIN_REQUIRED', 'Check in at the hub before starting an order.', 409);
+  }
+  if (expert.forceCheckInEvidenceRequiredAt) {
+    throw new DispatchError(
+      'CHECKIN_EVIDENCE_REQUIRED',
+      'Take a selfie and equipment photos after the BOM force check-in before starting any order.',
+      409
+    );
+  }
+  if (expert.bomCheckoutUnlockedAt) {
+    throw new DispatchError(
+      'CHECKOUT_EVIDENCE_REQUIRED',
+      'Complete check-out selfie and equipment photos before starting another order.',
+      409
+    );
+  }
+}
+
 /**
  * Only the CURRENTLY assigned expert may accept, only while the booking is ASSIGNED. A stale offer
  * (re-assigned, expired, cancelled) is refused with 409 instead of silently succeeding.
@@ -1128,6 +1152,7 @@ export async function acceptAssignment(
 
   const result = await prisma.$transaction(async (tx) => {
     const expert = await loadExpertContext(tx, userId);
+    assertExpertCanStartOrders(expert);
     await lockBooking(tx, bookingId);
     const booking = await readBookingForDispatch(tx, bookingId);
     if (!booking) throw new DispatchError('NOT_FOUND', 'Order not found', 404);
@@ -1481,6 +1506,7 @@ export async function advanceTravelStatus(
 
   const result = await prisma.$transaction(async (tx) => {
     const expert = await loadExpertContext(tx, userId);
+    if (target === 'ON_THE_WAY') assertExpertCanStartOrders(expert);
     await lockBooking(tx, bookingId);
     const booking = await readBookingForDispatch(tx, bookingId);
     if (!booking) throw new DispatchError('NOT_FOUND', 'Order not found', 404);

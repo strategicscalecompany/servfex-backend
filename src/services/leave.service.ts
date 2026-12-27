@@ -457,6 +457,8 @@ export async function reviewLeaveRequest(params: {
             lastHubCheckOutAt: now,
             lateCheckInRequestedAt: null,
             postShiftReturnDeadlineAt: null,
+            forceCheckInEvidenceRequiredAt: null,
+            bomCheckoutUnlockedAt: null,
           },
         });
       }
