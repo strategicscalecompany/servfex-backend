@@ -2063,6 +2063,18 @@ export const getManagerHubBoard = async (req: Request, res: Response): Promise<v
       leadPayoutAmount: true,
       service: { select: { name: true } },
       package: { select: { name: true } },
+      cartGroupId: true,
+      visitChainPrimaryId: true,
+      cartGroupIndex: true,
+      serviceFormattedAddress: true,
+      address: {
+        select: {
+          addressLine1: true,
+          addressLine2: true,
+          city: true,
+          postalCode: true,
+        },
+      },
       customer: {
         select: {
           user: { select: { name: true, phone: true, email: true } },
@@ -2303,9 +2315,18 @@ export const getManagerHubBoard = async (req: Request, res: Response): Promise<v
         scheduledDate: day,
         scheduledTimeSlot: b.scheduledTimeSlot,
         serviceName: b.package?.name || b.service?.name || 'Service',
+        packageName: b.package?.name || '',
         customerName: b.customer?.user?.name || '',
         customerPhone: b.customer?.user?.phone || '',
         customerEmail: b.customer?.user?.email || '',
+        customerAddress:
+          b.serviceFormattedAddress ||
+          [b.address?.addressLine1, b.address?.addressLine2, b.address?.city, b.address?.postalCode]
+            .map((part) => String(part || '').trim())
+            .filter(Boolean)
+            .join(', '),
+        cartGroupId: b.cartGroupId || '',
+        visitChainPrimaryId: b.visitChainPrimaryId || '',
         totalAmount: b.totalAmount,
         employeeName: b.employee?.user?.name || '',
         pastJobGrace: Boolean(pastGrace),
