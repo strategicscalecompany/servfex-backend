@@ -8791,14 +8791,29 @@ export const requestCashSubmit = async (req: Request, res: Response): Promise<vo
     );
 
     if (emp.vendor?.userId) {
+      const employeeName = emp.user?.name || 'Professional';
       emitCashSubmitRequest(emp.vendor.userId, {
         employeeId: emp.id,
-        employeeName: emp.user?.name || 'Professional',
+        employeeName,
         employeePhone: emp.user?.phone || '',
         pendingAmount,
         pendingOrdersCount: cashOrders.length,
         pin,
       });
+      // Socket only reaches an open app. Push so the provider is notified while the app is closed.
+      void sendPushToUserIds([emp.vendor.userId], {
+        title: 'Cash submission request',
+        body: `${employeeName} is ready to submit ₹${pendingAmount}. Open ServFex to confirm the amount.`,
+        data: {
+          type: 'cash:submit-request',
+          employeeId: emp.id,
+          employeeName,
+          employeePhone: emp.user?.phone || '',
+          pendingAmount,
+          pendingOrdersCount: String(cashOrders.length),
+          pin,
+        },
+      }).catch((err) => console.warn('[CashSubmit] provider push failed', err?.message || err));
     }
 
     sendSuccess(
