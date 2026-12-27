@@ -2278,10 +2278,15 @@ export const getManagerHubBoard = async (req: Request, res: Response): Promise<v
     const mapRow = (b: (typeof bookings)[number]) => {
       const st = String(b.status || '').toUpperCase();
       const settled = hubTerminalOrSettled.has(st);
-      const day = dayKey(b) || b.scheduledDate;
+      const scheduled = String(b.scheduledDate || '').trim();
+      // Hold parks with a blank date. Never treat createdAt as the schedule day —
+      // that rewrites ON_HOLD rows as Needs reschedule after midnight.
+      const hasScheduleDay = /^\d{4}-\d{2}-\d{2}$/.test(scheduled);
+      const day = hasScheduleDay ? scheduled : '';
       const pastGrace =
         !settled &&
         hubOpenField.has(st) &&
+        hasScheduleDay &&
         isJobPastGrace(
           {
             scheduledDate: day,
@@ -2304,9 +2309,10 @@ export const getManagerHubBoard = async (req: Request, res: Response): Promise<v
         totalAmount: b.totalAmount,
         employeeName: b.employee?.user?.name || '',
         pastJobGrace: Boolean(pastGrace),
-        scheduleDayExpired: settled
-          ? false
-          : isBookingScheduleDayExpired(day),
+        scheduleDayExpired:
+          settled || st === 'ON_HOLD' || !hasScheduleDay
+            ? false
+            : isBookingScheduleDayExpired(day),
       };
     };
 
@@ -2730,16 +2736,57 @@ export const getVendorOrders = async (req: Request, res: Response): Promise<void
     }
 
     // Hub lists keep the newest window (today's jobs must never fall off a capped page), returned oldest-first.
-    const fetched = await prisma.booking.findMany({
-      where,
-      take: limit,
-      skip,
-      orderBy: isHubViewer
-        ? [{ scheduledDate: 'desc' }, { createdAt: 'desc' }]
-        : [{ scheduledDate: 'asc' }, { createdAt: 'asc' }],
-      include: ORDER_LIST_INCLUDE_SLIM,
-    });
-    const orders = isHubViewer ? fetched.reverse() : fetched;
+    // ON_HOLD rows store blank scheduledDate, so scheduledDate-desc + take drops them.
+    // Open jobs whose day already passed also sort behind future dates and fall off the same cap.
+    let fetched;
+    if (isHubViewer) {
+      const windowRows = await prisma.booking.findMany({
+        where,
+        take: limit,
+        skip,
+        orderBy: [{ scheduledDate: 'desc' }, { createdAt: 'desc' }],
+        include: ORDER_LIST_INCLUDE_SLIM,
+      });
+      let pinnedRows: typeof windowRows = [];
+      if (isManager && !statusQuery && page === 1) {
+        const today = ymdInBookingTz();
+        pinnedRows = await prisma.booking.findMany({
+          where: {
+            ...where,
+            OR: [
+              { status: 'ON_HOLD' },
+              {
+                status: { in: ['PENDING', 'ACCEPTED', 'ASSIGNED'] as BookingStatus[] },
+                scheduledDate: { gte: '1970-01-01', lt: today },
+              },
+            ],
+          },
+          take: 500,
+          orderBy: [{ updatedAt: 'desc' }],
+          include: ORDER_LIST_INCLUDE_SLIM,
+        });
+      }
+      const byId = new Map<string, (typeof windowRows)[number]>();
+      for (const row of pinnedRows) byId.set(row.id, row);
+      for (const row of windowRows) {
+        if (!byId.has(row.id)) byId.set(row.id, row);
+      }
+      fetched = Array.from(byId.values()).sort((a, b) => {
+        const da = String(a.scheduledDate || '');
+        const db = String(b.scheduledDate || '');
+        if (da !== db) return da.localeCompare(db);
+        return new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
+      });
+    } else {
+      fetched = await prisma.booking.findMany({
+        where,
+        take: limit,
+        skip,
+        orderBy: [{ scheduledDate: 'asc' }, { createdAt: 'asc' }],
+        include: ORDER_LIST_INCLUDE_SLIM,
+      });
+    }
+    const orders = fetched;
 
     const viewer = {
       isVendor,
