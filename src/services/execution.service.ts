@@ -2196,7 +2196,7 @@ export async function rejectAttendanceRequest(
 
   if (requestKind === 'EARLY_CHECK_OUT') {
     if (!profile.earlyCheckoutRequestedAt) {
-      throw new DispatchError('BAD_REQUEST', 'There is no pending early check-out request', 409);
+      return getHubAttendanceStatus(profile.userId);
     }
     await prisma.employeeProfile.update({
       where: { id: profile.id },
@@ -2210,7 +2210,7 @@ export async function rejectAttendanceRequest(
     );
   } else {
     if (!profile.lateCheckInRequestedAt || profile.hubCheckedInAt) {
-      throw new DispatchError('BAD_REQUEST', 'There is no pending check-in request', 409);
+      return getHubAttendanceStatus(profile.userId);
     }
     await prisma.employeeProfile.update({
       where: { id: profile.id },
