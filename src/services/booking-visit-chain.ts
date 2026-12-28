@@ -18,6 +18,7 @@ export type VisitChainBooking = {
   visitChainPrimaryId: string | null;
   employeeId: string | null;
   helperEmployeeId: string | null;
+  crewChoice?: string | null;
   addressId: string;
   scheduledStartAt: Date | null;
   scheduledEndAt: Date | null;
@@ -55,6 +56,7 @@ const CHAIN_SELECT = {
   visitChainPrimaryId: true,
   employeeId: true,
   helperEmployeeId: true,
+  crewChoice: true,
   addressId: true,
   scheduledStartAt: true,
   scheduledEndAt: true,

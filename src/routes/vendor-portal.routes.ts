@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import { chooseCrewSchema, getOrderCrew, postOrderCrew } from '../controllers/crew-team.controller';
 import { authenticate, requireRole } from '../middleware/auth';
 import { validate } from '../middleware/validate';
 import { generateCallToken } from '../controllers/call.controller';
@@ -245,6 +246,8 @@ router.get('/orders/:id/reschedule-experts', listRescheduleExperts);
 router.post('/orders/:id/cancel', validate(cancelHubOrderSchema), cancelHubOrder);
 router.post('/orders/:id/hold', requireRole('OPERATIONS_MANAGER'), holdHubOrder);
 router.post('/orders/:id/edit-packages', validate(hubEditOrderPackagesSchema), editHubOrderPackages);
+router.get('/orders/:id/crew', getOrderCrew);
+router.post('/orders/:id/crew', validate(chooseCrewSchema), postOrderCrew);
 router.patch('/orders/:id/status', validate(updateOrderStatusSchema), updateOrderStatus);
 router.post('/orders/:id/status', validate(updateOrderStatusSchema), updateOrderStatus);
 router.post('/orders/:id/verify-otp', validate(verifyOrderQrSchema), verifyOrderOtp);

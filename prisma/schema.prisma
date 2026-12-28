@@ -764,6 +764,10 @@ model Booking {
   scheduledEndAt     DateTime?
   slotType           SlotType             @default(NORMAL)
   requiredProfessionals Int               @default(1)
+  /// Lead's crew decision: PENDING, TEAM or SOLO. Null on single-pro and legacy bookings.
+  crewChoice         String?
+  /// Teammates beyond helperEmployeeId; each earns helperPayoutAmount.
+  extraCrewEmployeeIds String[]           @default([])
   quantity           Int                  @default(1)
   slotHoldId         String?
 

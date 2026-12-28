@@ -7,11 +7,12 @@ import {
 } from '@prisma/client';
 import { prisma } from '../config/prisma';
 import { TRAVEL_BUFFER_MINUTES, intervalsOverlap, ymdInBookingTz } from '../config/scheduling';
-import { findEligibleEmployeeIds, findEligibleEmployeesWithPriority } from './tag.eligibility';
+import { findEligibleEmployeeIds, findEligibleEmployeesWithPriority, resolveRequiredProfessionals } from './tag.eligibility';
 import { ACTIVE_JOB_STATUSES, haversineKm, isValidCoordinate } from './dispatch.rules';
 import { notifyUsers } from './notify.service';
 import { countFreeEligiblePros, SLOT_TAKEN_MESSAGE } from './slot.engine';
 import { employeeIdsOnApprovedLeave } from './leave.service';
+import { filterPresentEmployeeIds, requiresPresentPros, resetCrewChoiceFields, seatsNeededForSlot } from './crew.presence';
 
 type Tx = Prisma.TransactionClient;
 type Db = Tx | typeof prisma;
@@ -39,19 +40,21 @@ function bookingOverlapsWindow(
 }
 
 /** One calendar scan for every candidate pro — avoids a Mumbai round-trip per employee. */
-async function busyEmployeeIdSet(
+export async function busyEmployeeIdSet(
   tx: Db,
   employeeIds: string[],
   startAt: Date,
   endAt: Date,
-  excludeBookingId?: string
+  excludeBookingId?: string | string[]
 ): Promise<Set<string>> {
   const busy = new Set<string>();
   if (employeeIds.length === 0) return busy;
   const idSet = new Set(employeeIds);
   const rows = await tx.booking.findMany({
     where: {
-      id: excludeBookingId ? { not: excludeBookingId } : undefined,
+      id: Array.isArray(excludeBookingId)
+        ? { notIn: excludeBookingId }
+        : excludeBookingId ? { not: excludeBookingId } : undefined,
       status: { in: ACTIVE_JOB_STATUSES },
       OR: [
         { employeeId: { in: employeeIds } },
@@ -122,7 +125,11 @@ export async function pickCrewForSlot(params: {
     eligibleMatchesRaw.map((m) => m.employeeId),
     ymdInBookingTz(params.startAt)
   );
-  const eligibleMatches = eligibleMatchesRaw.filter((m) => !leaveBlocked.has(m.employeeId));
+  let eligibleMatches = eligibleMatchesRaw.filter((m) => !leaveBlocked.has(m.employeeId));
+  if (requiresPresentPros(ymdInBookingTz(params.startAt))) {
+    const present = new Set(await filterPresentEmployeeIds(eligibleMatches.map((m) => m.employeeId), db));
+    eligibleMatches = eligibleMatches.filter((m) => present.has(m.employeeId));
+  }
   const priorityByEmployee = new Map(
     eligibleMatches.map((m) => [m.employeeId, m.priority] as const)
   );
@@ -232,7 +239,7 @@ export async function pickCrewForSlot(params: {
 export async function claimFreeCrewOrThrow(
   params: Parameters<typeof pickCrewForSlot>[0] & { required: number }
 ): Promise<string[]> {
-  const required = Math.max(1, params.required);
+  const required = seatsNeededForSlot(params.required, ymdInBookingTz(params.startAt));
   // Same parallel pool as browse/BOM — refuse if a desk/customer job already took the seat.
   const freeSeats = await countFreeEligiblePros({
     vendorId: params.vendorId,
@@ -247,8 +254,13 @@ export async function claimFreeCrewOrThrow(
   if (freeSeats < required) {
     throw slotTakenError();
   }
-  const ids = await pickCrewForSlot({ ...params, required });
-  if (ids.length < required) {
+  // Only the lead is assigned; the lead picks any teammates on the job day.
+  const ids = await pickCrewForSlot({
+    ...params,
+    required: 1,
+    preferEmployeeIds: params.preferEmployeeIds?.slice(0, 1),
+  });
+  if (ids.length < 1) {
     throw slotTakenError();
   }
   const db = params.tx || prisma;
@@ -278,23 +290,11 @@ export async function writeCrewAssignmentInTx(
   }
 ): Promise<void> {
   if (params.employeeIds.length === 0) return;
-  const [leadId, ...rest] = params.employeeIds;
+  const leadId = params.employeeIds[0];
+  const employeeIds = [leadId];
   const now = new Date();
   const method = params.method || AssignmentMethod.AUTO;
 
-  await tx.booking.update({
-    where: { id: params.bookingId },
-    data: {
-      employeeId: leadId,
-      status: 'ASSIGNED',
-      assignmentMethod: method,
-      assignedAt: now,
-      helperEmployeeId: rest[0] || null,
-      helperTaggedAt: rest[0] ? now : null,
-    },
-  });
-
-  // Customer-app timed claims often create with null expertPayout — apply BOM Account share % here.
   const payoutRow = await tx.booking.findUnique({
     where: { id: params.bookingId },
     select: {
@@ -303,9 +303,29 @@ export async function writeCrewAssignmentInTx(
       packageId: true,
       totalAmount: true,
       expertPayout: true,
-      helperEmployeeId: true,
+      requiredProfessionals: true,
     },
   });
+  const required = payoutRow?.vendorId && payoutRow.packageId
+    ? Math.max(
+        payoutRow.requiredProfessionals || 1,
+        await resolveRequiredProfessionals({ vendorId: payoutRow.vendorId, packageId: payoutRow.packageId })
+      )
+    : payoutRow?.requiredProfessionals || 1;
+
+  await tx.booking.update({
+    where: { id: params.bookingId },
+    data: {
+      employeeId: leadId,
+      status: 'ASSIGNED',
+      assignmentMethod: method,
+      assignedAt: now,
+      requiredProfessionals: required,
+      ...resetCrewChoiceFields(required),
+    },
+  });
+
+  // Customer-app timed claims often create with null expertPayout — apply BOM Account share % here.
   if (payoutRow?.vendorId && payoutRow.packageId) {
     const existing = payoutRow.expertPayout != null ? Number(payoutRow.expertPayout) : 0;
     if (!(Number.isFinite(existing) && existing > 0)) {
@@ -316,18 +336,9 @@ export async function writeCrewAssignmentInTx(
         payoutRow.totalAmount
       );
       if (money) {
-        const split =
-          payoutRow.helperEmployeeId
-            ? (() => {
-                const pool = Number(money);
-                const helper = (Math.round((pool / 2) * 100) / 100).toFixed(2);
-                const lead = (Math.round((pool - Number(helper)) * 100) / 100).toFixed(2);
-                return { helperPayoutAmount: helper, leadPayoutAmount: lead };
-              })()
-            : {};
         await tx.booking.update({
           where: { id: payoutRow.id },
-          data: { expertPayout: money, ...split },
+          data: { expertPayout: money },
         });
       }
     }
@@ -335,16 +346,16 @@ export async function writeCrewAssignmentInTx(
 
   await tx.bookingCrewMember.deleteMany({ where: { bookingId: params.bookingId } });
   await tx.bookingCrewMember.createMany({
-    data: params.employeeIds.map((employeeId, idx) => ({
+    data: employeeIds.map((employeeId) => ({
       bookingId: params.bookingId,
       employeeId,
-      role: idx === 0 ? CrewMemberRole.LEAD : CrewMemberRole.MEMBER,
+      role: CrewMemberRole.LEAD,
       status: CrewMemberStatus.ASSIGNED,
     })),
   });
 
   await tx.bookingAssignment.createMany({
-    data: params.employeeIds.map((employeeId) => ({
+    data: employeeIds.map((employeeId) => ({
       bookingId: params.bookingId,
       employeeId,
       method,
@@ -356,7 +367,7 @@ export async function writeCrewAssignmentInTx(
   });
   // Same-doc write serializes concurrent claims for this pro on Mongo.
   await tx.employeeProfile.updateMany({
-    where: { id: { in: params.employeeIds } },
+    where: { id: { in: employeeIds } },
     data: { lastAssignedAt: now },
   });
 
@@ -368,7 +379,7 @@ export async function writeCrewAssignmentInTx(
         newStatus: 'ASSIGNED',
         changedBy: params.assignedBy,
         changedByRole: 'SUPER_ADMIN',
-        reason: `Auto-assigned ${params.employeeIds.length} professional(s) for timed slot`,
+        reason: 'Auto-assigned lead professional for timed slot',
       },
     });
   }
@@ -442,6 +453,40 @@ export async function markCrewAbsentAndMaybeSubstitute(params: {
   });
   if (!booking?.vendorId || !booking.scheduledStartAt || !booking.scheduledEndAt) {
     throw new Error('Booking not found or missing timed window');
+  }
+
+  if (booking.crewChoice && ['ASSIGNED', 'ACCEPTED'].includes(booking.status)) {
+    const isLead = booking.employeeId === params.absentEmployeeId;
+    if (isLead && params.substituteEmployeeId) {
+      const eligible = await findEligibleEmployeeIds({
+        vendorId: booking.vendorId,
+        categoryId: booking.service.categoryId,
+        subCategoryId: booking.service.subCategoryId,
+        packageId: booking.packageId,
+        requireCheckedIn: true,
+      });
+      if (!eligible.includes(params.substituteEmployeeId)) {
+        throw new Error('Substitute is not catalog-eligible or not checked in');
+      }
+      const subId = params.substituteEmployeeId;
+      await prisma.$transaction(async (tx) => {
+        if (await employeeBusy(tx, subId, booking.scheduledStartAt!, booking.scheduledEndAt!, booking.id)) {
+          throw new Error('Substitute professional is not free for this interval');
+        }
+        await tx.booking.update({
+          where: { id: booking.id },
+          data: { employeeId: subId, assignmentMethod: AssignmentMethod.PROVIDER, assignedAt: new Date() },
+        });
+        const { resetCrewChoiceInTx } = await import('./crew.team');
+        await resetCrewChoiceInTx(tx, booking.id);
+      });
+      return { mode: 'IN_APP_SUBSTITUTE' as const };
+    }
+    if (!isLead) {
+      const { resetCrewChoiceInTx } = await import('./crew.team');
+      await prisma.$transaction((tx) => resetCrewChoiceInTx(tx, booking.id));
+      return { mode: 'OFFLINE_PAIR' as const };
+    }
   }
 
   const now = new Date();

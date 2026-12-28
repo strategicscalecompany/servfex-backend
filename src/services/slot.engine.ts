@@ -15,6 +15,7 @@ import { findEligibleEmployeeIds, resolveRequiredProfessionals } from './tag.eli
 import { employeeIdsOnApprovedLeave } from './leave.service';
 import { ACTIVE_JOB_STATUSES } from './dispatch.rules';
 import { resolveDayBounds } from './hub-catalog-schedule.service';
+import { CREW_PENDING, filterPresentEmployeeIds, requiresPresentPros, seatsNeededForSlot } from './crew.presence';
 
 export interface SlotCandidate {
   scheduledDate: string;
@@ -201,6 +202,8 @@ async function loadHubCatalogBookings(params: {
     employeeId: string | null;
     helperEmployeeId: string | null;
     crewMembers: Array<{ employeeId: string }>;
+    crewChoice: string | null;
+    requiredProfessionals: number;
     package: { timeGapMinutes: number } | null;
   }>
 > {
@@ -232,6 +235,8 @@ async function loadHubCatalogBookings(params: {
       employeeId: true,
       helperEmployeeId: true,
       crewMembers: { where: { status: 'ASSIGNED' }, select: { employeeId: true } },
+      crewChoice: true,
+      requiredProfessionals: true,
       package: { select: { timeGapMinutes: true } },
     },
   });
@@ -242,6 +247,7 @@ type HubCatalogWindow = {
   end: Date;
   status: BookingStatus;
   crewIds: string[];
+  reservedCrewSeats: number;
 };
 
 /**
@@ -264,6 +270,7 @@ function countPoolSeatsTaken(
     }
     if (!w.crewIds.some((id) => eligibleSet.has(id))) continue;
     if (!BUSY_STATUSES.includes(w.status)) taken++;
+    taken += w.reservedCrewSeats;
   }
   return taken;
 }
@@ -279,21 +286,27 @@ async function loadHubCatalogWindows(params: {
   excludeBookingId?: string | null;
 }): Promise<HubCatalogWindow[]> {
   const rows = await loadHubCatalogBookings(params);
+  const reserveCrew = !requiresPresentPros(params.dateYmd);
   return rows
     .filter((b) => b.scheduledStartAt && b.scheduledEndAt)
     .map((b) => {
       const gapMs = Math.max(0, b.package?.timeGapMinutes || 15) * 60 * 1000;
+      const crewIds = [
+        ...new Set(
+          [b.employeeId, b.helperEmployeeId, ...b.crewMembers.map((c) => c.employeeId)].filter(
+            (id): id is string => !!id
+          )
+        ),
+      ];
       return {
         start: b.scheduledStartAt as Date,
         end: new Date((b.scheduledEndAt as Date).getTime() + gapMs),
         status: b.status,
-        crewIds: [
-          ...new Set(
-            [b.employeeId, b.helperEmployeeId, ...b.crewMembers.map((c) => c.employeeId)].filter(
-              (id): id is string => !!id
-            )
-          ),
-        ],
+        crewIds,
+        reservedCrewSeats:
+          reserveCrew && b.crewChoice === CREW_PENDING
+            ? Math.max(0, (b.requiredProfessionals || 1) - crewIds.length)
+            : 0,
       };
     });
 }
@@ -325,6 +338,9 @@ export async function countFreeEligiblePros(params: {
   const onLeave = await employeeIdsOnApprovedLeave(eligibleIds, dateYmd);
   if (onLeave.size > 0) {
     eligibleIds = eligibleIds.filter((id) => !onLeave.has(id));
+  }
+  if (requiresPresentPros(dateYmd)) {
+    eligibleIds = await filterPresentEmployeeIds(eligibleIds);
   }
   if (eligibleIds.length === 0) return 0;
   const { dayStart: windowStart, finishBy: windowEnd } = await resolveDayBounds({
@@ -404,7 +420,7 @@ export async function assertTimedSlotCapacity(params: {
   required: number;
   excludeBookingId?: string | null;
 }): Promise<void> {
-  const required = Math.max(1, params.required);
+  const required = seatsNeededForSlot(params.required, ymdInBookingTz(params.startAt));
   const free = await countFreeEligiblePros({
     vendorId: params.vendorId,
     categoryId: params.categoryId,
@@ -489,6 +505,11 @@ export async function generateAvailableSlots(params: {
           assignedCount: eligibleIds.length,
         })
   );
+  const presentOnly = requiresPresentPros(params.dateYmd, now);
+  if (presentOnly) {
+    eligibleIds = await filterPresentEmployeeIds(eligibleIds, prisma, now);
+  }
+  const seatsNeeded = presentOnly ? 1 : required;
 
   // Capacity = eligible pros free on calendar, minus same-subcategory jobs in that window
   // not yet on an eligible pro's calendar (BOM desk + customer share this pool).
@@ -563,7 +584,7 @@ export async function generateAvailableSlots(params: {
     if (endAt.getTime() > finishBy.getTime()) continue;
     if (isToday && startAt.getTime() <= now.getTime()) continue;
     const freeCount = countFreeForWindow(startAt, endAt);
-    if (freeCount >= required) {
+    if (freeCount >= seatsNeeded) {
       slots.push({
         scheduledDate: params.dateYmd,
         startAt,
@@ -596,7 +617,7 @@ export async function generateAvailableSlots(params: {
       if (startAt.getTime() > lastStartCapMs) continue;
 
       const freeCount = countFreeForWindow(startAt, endAt);
-      if (freeCount >= required) {
+      if (freeCount >= seatsNeeded) {
         slots.push({
           scheduledDate: params.dateYmd,
           startAt,
@@ -669,6 +690,56 @@ export async function listBookedSlotWindows(params: {
     });
   }
   return out.sort((a, b) => a.startAt.getTime() - b.startAt.getTime());
+}
+
+/** Same-day windows with no present professional, shown to customers as Booked. */
+export async function listAbsentDayWindows(params: {
+  vendorId: string;
+  categoryId: string;
+  subCategoryId?: string | null;
+  dateYmd: string;
+  durationMinutes: number;
+  available: SlotCandidate[];
+  booked: SlotCandidate[];
+  now?: Date;
+}): Promise<SlotCandidate[]> {
+  const now = params.now ?? new Date();
+  if (!requiresPresentPros(params.dateYmd, now)) return [];
+  const { dayStart, finishBy } = await resolveDayBounds({
+    vendorId: params.vendorId,
+    categoryId: params.categoryId,
+    subCategoryId: params.subCategoryId,
+    dateYmd: params.dateYmd,
+  });
+  const stepMs = SLOT_STEP_MINUTES * 60 * 1000;
+  const durationMs = Math.max(1, params.durationMinutes) * 60 * 1000;
+  const blockMs = Math.max(stepMs, Math.ceil(durationMs / stepMs) * stepMs);
+  let t = Math.ceil(now.getTime() / stepMs) * stepMs;
+  if (t <= now.getTime()) t += stepMs;
+  t = Math.max(dayStart.getTime(), t);
+
+  const openStarts = params.available.map((s) => s.startAt.getTime());
+  const out: SlotCandidate[] = [];
+  while (t + durationMs <= finishBy.getTime()) {
+    const blockEnd = t + blockMs;
+    const hasOpen = openStarts.some((s) => s >= t && s < blockEnd);
+    const hasBooked = params.booked.some((b) => b.startAt.getTime() < blockEnd && b.endAt.getTime() > t);
+    if (!hasOpen && !hasBooked) {
+      const startAt = new Date(t);
+      const endAt = new Date(t + durationMs);
+      out.push({
+        scheduledDate: params.dateYmd,
+        startAt,
+        endAt,
+        label: formatTimeSlotLabel(startAt, endAt),
+        slotType: SlotType.NORMAL,
+        requiredProfessionals: 1,
+        availablePros: 0,
+      });
+    }
+    t = blockEnd;
+  }
+  return out;
 }
 
 export async function listAvailableDates(params: {

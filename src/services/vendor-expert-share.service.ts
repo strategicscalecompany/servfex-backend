@@ -194,12 +194,25 @@ export async function ensureExpertPayoutPersisted<T extends {
     };
   }
 
-  await prisma.booking.update({
+  const updated = await prisma.booking.update({
     where: { id: order.id },
     data: { expertPayout: money },
+    select: { crewChoice: true, helperEmployeeId: true, extraCrewEmployeeIds: true, expertPayoutAdjustment: true },
   });
+  let crewSplit: { leadPayoutAmount?: string; helperPayoutAmount?: string } = {};
+  if (updated.crewChoice === 'TEAM' && updated.helperEmployeeId) {
+    const { splitCrewPayout } = await import('./crew.presence');
+    const adjustment = asDecimal(updated.expertPayoutAdjustment ?? 0);
+    const split = splitCrewPayout(toMoney(target.minus(adjustment)), 2 + (updated.extraCrewEmployeeIds?.length || 0));
+    crewSplit = {
+      leadPayoutAmount: toMoney(asDecimal(split.lead).plus(adjustment)),
+      helperPayoutAmount: split.member,
+    };
+    await prisma.booking.update({ where: { id: order.id }, data: crewSplit });
+  }
   return {
     ...order,
+    ...crewSplit,
     expertPayout: money,
     expertSharePercent: resolved.expertPercent,
     expertShareInheritedFrom: resolved.inheritedFrom,

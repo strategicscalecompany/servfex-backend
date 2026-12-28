@@ -2,21 +2,19 @@ import { prisma } from '../config/prisma';
 import { logger } from '../config/logger';
 import { notifyUsers } from './notify.service';
 import {
-  CHECK_IN_START_HOUR,
-  CHECK_IN_GRACE_MINUTES,
   POST_SHIFT_RETURN_MINUTES,
   ACTIVE_FIELD_JOB_STATUSES,
   computeShiftTiming,
   forceCheckoutAndSuspend,
   maybeStartPostShiftReturnGrace,
 } from './execution.service';
-import { ymdInBookingTz, atLocalTime } from '../config/scheduling';
-import { CrewMemberStatus } from '@prisma/client';
+import { migrateLegacyCrewBookings, sweepCrewPresence } from './crew.team';
 
 const ATTENDANCE_SWEEP_INTERVAL_MS = 60_000;
 
 let attendanceTimer: NodeJS.Timeout | null = null;
 let isSweeping = false;
+let legacyCrewMigrated = false;
 
 /**
  * Sweep (self check-in and BOM force check-in are treated the same):
@@ -64,7 +62,7 @@ export async function sweepHubAttendance(clock: () => Date = () => new Date()): 
       try {
         const activeJob = await prisma.booking.findFirst({
           where: {
-            OR: [{ employeeId: emp.id }, { helperEmployeeId: emp.id }],
+            OR: [{ employeeId: emp.id }, { helperEmployeeId: emp.id }, { extraCrewEmployeeIds: { has: emp.id } }],
             status: { in: [...ACTIVE_FIELD_JOB_STATUSES] },
           },
           select: { id: true, bookingNumber: true },
@@ -106,61 +104,12 @@ export async function sweepHubAttendance(clock: () => Date = () => new Date()): 
       }
     }
 
-    // Missing crew after check-in window (09:30 IST)
-    const ymd = ymdInBookingTz(now);
-    const deadline = atLocalTime(ymd, CHECK_IN_START_HOUR, CHECK_IN_GRACE_MINUTES);
-    if (now >= deadline) {
-      const todaysCrewJobs = await prisma.booking.findMany({
-        where: {
-          scheduledDate: ymd,
-          requiredProfessionals: { gt: 1 },
-          status: { in: ['ACCEPTED', 'ASSIGNED'] },
-          crewMembers: { some: { status: CrewMemberStatus.ASSIGNED } },
-        },
-        select: {
-          id: true,
-          bookingNumber: true,
-          vendorId: true,
-          vendor: {
-            select: {
-              userId: true,
-              managers: { where: { kind: 'OPERATIONS' }, select: { userId: true } },
-            },
-          },
-          crewMembers: {
-            where: { status: CrewMemberStatus.ASSIGNED },
-            select: {
-              employeeId: true,
-              employee: {
-                select: {
-                  hubCheckedInAt: true,
-                  user: { select: { name: true } },
-                },
-              },
-            },
-          },
-        },
-        take: 50,
-      });
-
-      for (const job of todaysCrewJobs) {
-        const missing = job.crewMembers.filter((c) => !c.employee.hubCheckedInAt);
-        if (missing.length === 0) continue;
-        const notifyIds = [
-          job.vendor?.userId,
-          ...(job.vendor?.managers.map((m) => m.userId) || []),
-        ].filter(Boolean) as string[];
-        if (!notifyIds.length) continue;
-        const names = missing.map((m) => m.employee.user.name).join(', ');
-        await notifyUsers(
-          notifyIds,
-          `Crew shortfall #${job.bookingNumber}`,
-          `${names} did not check in for a ${job.crewMembers.length}-person job. Pair a free checked-in pro if available, or continue with an off-app helper (not tracked in app).`,
-          { type: 'attendance:crew_shortfall', bookingId: job.id }
-        );
-        processed++;
-      }
+    // After the check-in window (09:30 IST), keep today's jobs with present professionals.
+    if (!legacyCrewMigrated) {
+      await migrateLegacyCrewBookings();
+      legacyCrewMigrated = true;
     }
+    processed += await sweepCrewPresence(now);
 
     return processed;
   } catch (err) {

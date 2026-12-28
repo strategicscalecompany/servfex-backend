@@ -724,7 +724,7 @@ export const assignEmployee = async (req: Request, res: Response, next: NextFunc
         scheduledDate: booking.scheduledDate,
         scheduledTimeSlot: booking.scheduledTimeSlot,
         status: { in: ['ASSIGNED', 'ACCEPTED', 'ON_THE_WAY', 'ARRIVED', 'IN_PROGRESS'] },
-        OR: [{ employeeId }, { helperEmployeeId: employeeId }],
+        OR: [{ employeeId }, { helperEmployeeId: employeeId }, { extraCrewEmployeeIds: { has: employeeId } }],
       },
     });
 
@@ -748,8 +748,13 @@ export const assignEmployee = async (req: Request, res: Response, next: NextFunc
           helperPayoutAmount: null,
           leadPayoutAmount: null,
           helperTaggedAt: null,
+          ...(booking.crewChoice ? { crewChoice: 'PENDING', extraCrewEmployeeIds: [] } : {}),
         },
       });
+      if (booking.crewChoice) {
+        await tx.bookingCrewMember.deleteMany({ where: { bookingId: id } });
+        await tx.bookingCrewMember.create({ data: { bookingId: id, employeeId, role: 'LEAD', status: 'ASSIGNED' } });
+      }
 
       await tx.bookingStatusHistory.create({
         data: {

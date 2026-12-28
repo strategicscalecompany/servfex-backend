@@ -1,6 +1,7 @@
 import { SlotHoldStatus, SlotType } from '@prisma/client';
 import { prisma } from '../config/prisma';
-import { SLOT_HOLD_TTL_SECONDS, formatTimeSlotLabel } from '../config/scheduling';
+import { SLOT_HOLD_TTL_SECONDS, formatTimeSlotLabel, ymdInBookingTz } from '../config/scheduling';
+import { seatsNeededForSlot } from './crew.presence';
 import { countFreeEligiblePros } from './slot.engine';
 import { resolveRequiredProfessionals } from './tag.eligibility';
 
@@ -112,7 +113,7 @@ export async function createSlotHold(params: {
     requireCheckedIn: false,
     excludeHoldCapacity: false,
   });
-  if (freeWithHolds < required) {
+  if (freeWithHolds < seatsNeededForSlot(required, ymdInBookingTz(params.startAt))) {
     throw new SlotHoldError(
       'SLOT_UNAVAILABLE',
       'Sorry, this slot was just taken by another customer. Please hurry and pick another before it’s gone.'

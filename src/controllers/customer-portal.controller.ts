@@ -1027,8 +1027,8 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
           preferCheckedIn: false,
           preferEmployeeIds,
         });
-        // Invariant: a timed slot booking is confirmed only with full crew assigned.
-        if (claimedCrewIds.length < requiredProfessionals) {
+        // Invariant: a timed slot booking is confirmed only with a lead assigned.
+        if (claimedCrewIds.length < 1) {
           throw Object.assign(new Error(SLOT_TAKEN_MESSAGE), {
             code: 'SLOT_TAKEN',
             httpStatus: 409,
@@ -1044,7 +1044,7 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
       }
 
       const createStatus =
-        timedHubClaim && claimedCrewIds.length >= requiredProfessionals
+        timedHubClaim && claimedCrewIds.length >= 1
           ? ('ASSIGNED' as const)
           : initialStatus;
 

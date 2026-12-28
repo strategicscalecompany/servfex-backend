@@ -336,7 +336,7 @@ export function isLateWorkerFlagged(lateWorkerFlaggedAt: Date | string | null | 
 export async function findActiveFieldJob(employeeProfileId: string) {
   return prisma.booking.findFirst({
     where: {
-      OR: [{ employeeId: employeeProfileId }, { helperEmployeeId: employeeProfileId }],
+      OR: [{ employeeId: employeeProfileId }, { helperEmployeeId: employeeProfileId }, { extraCrewEmployeeIds: { has: employeeProfileId } }],
       status: { in: [...ACTIVE_FIELD_JOB_STATUSES] },
     },
     select: { id: true, bookingNumber: true, status: true },

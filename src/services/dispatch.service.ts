@@ -30,7 +30,9 @@ import { isBookingScheduleDayExpired } from './booking-sla.service';
 import {
   findEligibleEmployeeIds,
   isEmployeeEligibleForCatalog,
+  resolveRequiredProfessionals,
 } from './tag.eligibility';
+import { isPresentToday, requiresPresentPros, resetCrewChoiceFields } from './crew.presence';
 
 export { DispatchError };
 
@@ -86,7 +88,7 @@ async function countActiveJobsInSlot(
   const baseWhere: Prisma.BookingWhereInput = {
     id: { not: slot.excludeBookingId },
     status: { in: ACTIVE_JOB_STATUSES },
-    OR: [{ employeeId }, { helperEmployeeId: employeeId }],
+    OR: [{ employeeId }, { helperEmployeeId: employeeId }, { extraCrewEmployeeIds: { has: employeeId } }],
   };
 
   if (slot.scheduledStartAt && slot.scheduledEndAt) {
@@ -179,9 +181,13 @@ async function loadBusyByExpert(
       id: { not: booking.id },
       status: { in: ACTIVE_JOB_STATUSES },
       ...timeWindow,
-      OR: [{ employeeId: { in: expertIds } }, { helperEmployeeId: { in: expertIds } }],
+      OR: [
+        { employeeId: { in: expertIds } },
+        { helperEmployeeId: { in: expertIds } },
+        { extraCrewEmployeeIds: { hasSome: expertIds } },
+      ],
     },
-    select: { employeeId: true, helperEmployeeId: true },
+    select: { employeeId: true, helperEmployeeId: true, extraCrewEmployeeIds: true },
   });
 
   const expertSet = new Set(expertIds);
@@ -191,6 +197,9 @@ async function loadBusyByExpert(
     }
     if (row.helperEmployeeId && expertSet.has(row.helperEmployeeId)) {
       busyByExpert.set(row.helperEmployeeId, (busyByExpert.get(row.helperEmployeeId) ?? 0) + 1);
+    }
+    for (const extraId of row.extraCrewEmployeeIds || []) {
+      if (expertSet.has(extraId)) busyByExpert.set(extraId, (busyByExpert.get(extraId) ?? 0) + 1);
     }
   }
   return busyByExpert;
@@ -311,6 +320,9 @@ const BOOKING_FOR_DISPATCH = {
   vendorId: true,
   employeeId: true,
   helperEmployeeId: true,
+  extraCrewEmployeeIds: true,
+  crewChoice: true,
+  requiredProfessionals: true,
   expertPayout: true,
   totalAmount: true,
   scheduledDate: true,
@@ -390,6 +402,12 @@ export async function offerToExpertInTx(tx: Tx, p: OfferParams): Promise<void> {
 
   // Always land on ASSIGNED. Professional starts when ready (no Accept / no auto-accept).
   const nextStatus = 'ASSIGNED' as const;
+  const required = booking.vendorId && booking.packageId
+    ? Math.max(
+        booking.requiredProfessionals || 1,
+        await resolveRequiredProfessionals({ vendorId: booking.vendorId, packageId: booking.packageId })
+      )
+    : booking.requiredProfessionals || 1;
   const claimed = await tx.booking.updateMany({
     where: {
       id: booking.id,
@@ -404,7 +422,8 @@ export async function offerToExpertInTx(tx: Tx, p: OfferParams): Promise<void> {
       dispatchDueAt: null,
       locationSharingEnabled: true,
       ...(confirmedEta ? { etaMinutes: confirmedEta, etaConfirmedAt: now } : {}),
-      ...CLEAR_HELPER_FIELDS,
+      requiredProfessionals: required,
+      ...resetCrewChoiceFields(required),
       ...(booking.vendorId ? { vendorId: booking.vendorId } : {}),
       ...(p.expertPayout ? { expertPayout: toMoney(p.expertPayout) } : {}),
       ...(p.dispatchNote ? { notes: p.dispatchNote } : {}),
@@ -412,6 +431,13 @@ export async function offerToExpertInTx(tx: Tx, p: OfferParams): Promise<void> {
   });
   if (claimed.count !== 1) {
     throw new DispatchError('ASSIGNMENT_CONFLICT', 'This booking was just assigned by someone else', 409);
+  }
+
+  if (required > 1 || booking.crewChoice) {
+    await tx.bookingCrewMember.deleteMany({ where: { bookingId: booking.id } });
+    await tx.bookingCrewMember.create({
+      data: { bookingId: booking.id, employeeId: employee.id, role: 'LEAD', status: 'ASSIGNED' },
+    });
   }
 
   // Invalidate any earlier outstanding offer (re-assignment) and record the new one.
@@ -677,6 +703,10 @@ async function offerAutoPick(
   now: Date,
   reason: string
 ): Promise<boolean> {
+  if (requiresPresentPros(booking.scheduledDate, now)) {
+    const row = await tx.employeeProfile.findUnique({ where: { id: pick.id }, select: { hubCheckedInAt: true } });
+    if (!isPresentToday(row?.hubCheckedInAt, now)) return false;
+  }
   try {
     const expertPayout = await resolvePayoutDecimalForBooking(booking);
     await offerToExpertInTx(tx, {
@@ -1232,6 +1262,9 @@ export async function acceptAssignment(
       leadPayoutAmount: string;
     } | null = null;
 
+    if (helper?.helperEmployeeId && booking.crewChoice) {
+      throw new DispatchError('CREW_CHOICE_REQUIRED', 'Choose your team from the job screen.', 409);
+    }
     if (helper?.helperEmployeeId) {
       if (helper.helperEmployeeId === expert.id) {
         throw new DispatchError('INVALID_TEAMMATE', 'You cannot tag yourself as the teammate', 400);
@@ -1301,7 +1334,7 @@ export async function acceptAssignment(
               leadPayoutAmount: helperTag.leadPayoutAmount,
               helperTaggedAt: now,
             }
-          : CLEAR_HELPER_FIELDS),
+          : booking.crewChoice ? {} : CLEAR_HELPER_FIELDS),
       },
     });
     if (flipped.count !== 1) {
@@ -1453,8 +1486,12 @@ export async function rejectAssignment(userId: string, bookingId: string, reason
         dispatchDueAt: now,
         dispatchAttempts: 0,
         ...CLEAR_HELPER_FIELDS,
+        ...(booking.crewChoice ? resetCrewChoiceFields(booking.requiredProfessionals) : {}),
       },
     });
+    if (booking.crewChoice) {
+      await tx.bookingCrewMember.deleteMany({ where: { bookingId } });
+    }
     await recordHistory(
       tx, bookingId, 'ASSIGNED', 'PENDING', userId, 'EMPLOYEE',
       `Rejected by ${expert.user.name}${reason ? `: ${reason.trim()}` : ''}`
@@ -1731,6 +1768,7 @@ export async function autoReassignAfterStaleHubReschedule(
         status: 'PENDING',
         employeeId: null,
         helperEmployeeId: null,
+        ...(booking.crewChoice ? resetCrewChoiceFields(booking.requiredProfessionals) : {}),
         assignmentMethod: null,
         assignedAt: null,
         acceptedAt: null,
@@ -1746,6 +1784,10 @@ export async function autoReassignAfterStaleHubReschedule(
         professionalLastLocationAt: null,
       },
     });
+
+    if (booking.crewChoice) {
+      await tx.bookingCrewMember.deleteMany({ where: { bookingId } });
+    }
 
     if (booking.status !== 'PENDING' || previousEmployeeId) {
       await recordHistory(

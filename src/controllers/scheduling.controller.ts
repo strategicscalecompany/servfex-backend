@@ -10,6 +10,7 @@ import {
 import {
   generateAvailableSlots,
   listBookedSlotWindows,
+  listAbsentDayWindows,
   listAvailableDates,
   resolveBookingDurationMinutes,
 } from '../services/slot.engine';
@@ -27,6 +28,7 @@ import {
   resolveRequiredProfessionals,
 } from '../services/tag.eligibility';
 import { SlotType } from '@prisma/client';
+import { requiresPresentPros } from '../services/crew.presence';
 
 export const availabilityQuerySchema = z.object({
   serviceId: z.string().uuid(),
@@ -261,9 +263,24 @@ export const getAvailableSlots = async (req: Request, res: Response): Promise<vo
     console.log(
       `[slots] date=${date} hub=${tHub - t0}ms gen=${Date.now() - tHub}ms total=${Date.now() - t0}ms n=${slots.length} booked=${bookedWindows.length} eligible=${eligiblePros.length} required=${requiredProfessionals}`
     );
+    const absentWindows = eligiblePros.length > 0 && slots.length === 0
+      ? await listAbsentDayWindows({
+          vendorId: resolved.vendorId,
+          categoryId: resolved.service.categoryId,
+          subCategoryId: resolved.service.subCategoryId,
+          dateYmd: date,
+          durationMinutes: duration,
+          available: slots,
+          booked: bookedWindows,
+        })
+      : [];
+    const shownBooked = [...bookedWindows, ...absentWindows].sort(
+      (a, b) => a.startAt.getTime() - b.startAt.getTime()
+    );
     let emptyReason: string | undefined;
     if (slots.length === 0) {
       if (eligiblePros.length === 0) emptyReason = 'NO_ELIGIBLE_PROS';
+      else if (shownBooked.length > 0 && requiresPresentPros(date)) emptyReason = 'DAY_BOOKED';
       else if (eligiblePros.length < requiredProfessionals) emptyReason = 'INSUFFICIENT_PROS';
       else emptyReason = 'NO_CAPACITY';
     }
@@ -295,7 +312,7 @@ export const getAvailableSlots = async (req: Request, res: Response): Promise<vo
     sendSuccess(res, {
       slots: slots.map(mapSlot),
       /** Real booking starts only (one per job), not every blocked 15-min start. */
-      bookedSlots: bookedWindows.map(mapSlot),
+      bookedSlots: shownBooked.map(mapSlot),
       vendorId: resolved.vendorId,
       durationMinutes: duration,
       timeGapMinutes,

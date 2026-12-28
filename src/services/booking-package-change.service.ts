@@ -1,6 +1,7 @@
 import { randomUUID } from 'crypto';
 import { Prisma } from '@prisma/client';
 import { prisma } from '../config/prisma';
+import { CREW_TEAM, splitCrewPayout } from './crew.presence';
 import {
   formatTimeSlotLabel,
   resolveBookingDurationMinutes,
@@ -514,15 +515,23 @@ export async function respondToPackageChange(params: {
 async function syncBookingPayout(bookingId: string): Promise<void> {
   const row = await prisma.booking.findUnique({
     where: { id: bookingId },
-    select: { id: true, vendorId: true, packageId: true, totalAmount: true },
+    select: {
+      id: true, vendorId: true, packageId: true, totalAmount: true,
+      crewChoice: true, helperEmployeeId: true, extraCrewEmployeeIds: true,
+    },
   });
   if (!row) return;
   const resolved = await resolveExpertPercent(row.vendorId, row.packageId);
   if (resolved.expertPercent == null) return;
+  const expertPayout = computeExpertPayoutFromPercent(row.totalAmount, resolved.expertPercent);
+  const split = row.crewChoice === CREW_TEAM && row.helperEmployeeId
+    ? splitCrewPayout(expertPayout, 2 + (row.extraCrewEmployeeIds?.length || 0))
+    : null;
   await prisma.booking.update({
     where: { id: bookingId },
     data: {
-      expertPayout: computeExpertPayoutFromPercent(row.totalAmount, resolved.expertPercent),
+      expertPayout,
+      ...(split ? { leadPayoutAmount: split.lead, helperPayoutAmount: split.member } : {}),
     },
   });
 }
@@ -613,6 +622,8 @@ async function createAddedVisitBookings(params: {
         helperEmployeeId: source.helperEmployeeId,
         helperPayoutAmount: source.helperPayoutAmount,
         leadPayoutAmount: source.leadPayoutAmount,
+        crewChoice: source.crewChoice,
+        extraCrewEmployeeIds: source.extraCrewEmployeeIds || [],
         scheduledDate: source.scheduledDate,
         scheduledTimeSlot: formatTimeSlotLabel(start, end),
         scheduledStartAt: start,

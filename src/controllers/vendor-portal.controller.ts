@@ -1591,9 +1591,9 @@ export const getDeskContext = async (req: Request, res: Response): Promise<void>
         const ongoingBookings = await prisma.booking.findMany({
           where: {
             status: { in: [...ongoingStatuses] },
-            OR: [{ employeeId: { in: employeeIds } }, { helperEmployeeId: { in: employeeIds } }],
+            OR: [{ employeeId: { in: employeeIds } }, { helperEmployeeId: { in: employeeIds } }, { extraCrewEmployeeIds: { hasSome: employeeIds } }],
           },
-          select: { employeeId: true, helperEmployeeId: true },
+          select: { employeeId: true, helperEmployeeId: true, extraCrewEmployeeIds: true },
         });
         for (const booking of ongoingBookings) {
           if (booking.employeeId && employeeIds.includes(booking.employeeId)) {
@@ -1608,6 +1608,9 @@ export const getDeskContext = async (req: Request, res: Response): Promise<void>
               booking.helperEmployeeId,
               (ongoingCounts.get(booking.helperEmployeeId) || 0) + 1
             );
+          }
+          for (const extraId of booking.extraCrewEmployeeIds || []) {
+            if (employeeIds.includes(extraId)) ongoingCounts.set(extraId, (ongoingCounts.get(extraId) || 0) + 1);
           }
         }
       }
@@ -1816,13 +1819,13 @@ export const getManagerDashboard = async (req: Request, res: Response): Promise<
         status: 'COMPLETED',
         scheduledDate: ymdInBookingTz(),
       },
-      select: { employeeId: true, helperEmployeeId: true },
+      select: { employeeId: true, helperEmployeeId: true, extraCrewEmployeeIds: true },
     });
     // Pros who finished jobs today belong on the crew list even without a hub check-in today.
     const knownCrewIds = new Set(crewToday.map((c) => c.id));
     const workedTodayIds = [
       ...new Set(
-        completedToday.flatMap((b) => [b.employeeId, b.helperEmployeeId]).filter((id): id is string => Boolean(id))
+        completedToday.flatMap((b) => [b.employeeId, b.helperEmployeeId, ...(b.extraCrewEmployeeIds || [])]).filter((id): id is string => Boolean(id))
       ),
     ].filter((id) => !knownCrewIds.has(id));
     if (workedTodayIds.length > 0) {
@@ -1863,6 +1866,11 @@ export const getManagerDashboard = async (req: Request, res: Response): Promise<
             b.helperEmployeeId,
             (completedTodayByEmployee.get(b.helperEmployeeId) || 0) + 1
           );
+        }
+        for (const extraId of b.extraCrewEmployeeIds || []) {
+          if (crewIds.includes(extraId)) {
+            completedTodayByEmployee.set(extraId, (completedTodayByEmployee.get(extraId) || 0) + 1);
+          }
         }
       }
     }
@@ -2597,18 +2605,24 @@ function resolveProBookingPayout(
   b: {
     employeeId?: string | null;
     helperEmployeeId?: string | null;
+    extraCrewEmployeeIds?: string[] | null;
     expertPayout?: string | null;
     leadPayoutAmount?: string | null;
     helperPayoutAmount?: string | null;
+    crewChoice?: string | null;
   },
   empId: string
 ): Prisma.Decimal {
-  const isHelper = Boolean(b.helperEmployeeId && b.helperEmployeeId === empId && b.employeeId !== empId);
+  const isHelper = Boolean(
+    b.helperEmployeeId &&
+      b.employeeId !== empId &&
+      (b.helperEmployeeId === empId || (b.extraCrewEmployeeIds || []).includes(empId))
+  );
   const hasSplit = Boolean(b.helperEmployeeId && b.helperEmployeeId !== b.employeeId);
   if (isHelper) {
     return asDecimal(b.helperPayoutAmount ?? 0);
   }
-  if (hasSplit && b.leadPayoutAmount != null && asDecimal(b.leadPayoutAmount).gt(0)) {
+  if (hasSplit && b.leadPayoutAmount != null && (b.crewChoice === 'TEAM' || asDecimal(b.leadPayoutAmount).gt(0))) {
     return asDecimal(b.leadPayoutAmount);
   }
   return asDecimal(b.expertPayout ?? 0);
@@ -2637,13 +2651,34 @@ function managerOngoingPins(booking: {
   };
 }
 
+async function withExtraCrew<T extends { extraCrewEmployeeIds?: string[] | null }>(orders: T[]): Promise<T[]> {
+  const ids = [...new Set(orders.flatMap((o) => o.extraCrewEmployeeIds || []))];
+  if (ids.length === 0) return orders;
+  const rows = await prisma.employeeProfile.findMany({
+    where: { id: { in: ids } },
+    select: { id: true, userId: true, user: { select: { name: true, phone: true } } },
+  });
+  const byId = new Map(rows.map((r) => [r.id, r]));
+  return orders.map((o) => {
+    const extraCrew = (o.extraCrewEmployeeIds || []).map((id) => byId.get(id)).filter(Boolean);
+    return extraCrew.length ? { ...o, extraCrew } : o;
+  });
+}
+
+function visitCrewChoiceOf(rows: Array<{ crewChoice?: string | null }>): string | null {
+  const choices = rows.map((r) => r.crewChoice).filter((c): c is string => Boolean(c));
+  if (choices.includes('PENDING')) return 'PENDING';
+  if (choices.includes('TEAM')) return 'TEAM';
+  return choices[0] || null;
+}
+
 function sanitizeOrderForViewer(order: any, viewer: { isVendor: boolean; employeeId?: string; isManager?: boolean }) {
   if (!order) return order;
   const withoutOtp = stripStartOtp(order);
   const hubManagerPhone = resolveHubManagerPhone(order);
   const isAssigned =
     !!viewer.employeeId &&
-    (order.employeeId === viewer.employeeId || order.helperEmployeeId === viewer.employeeId);
+    (order.employeeId === viewer.employeeId || order.helperEmployeeId === viewer.employeeId || (order.extraCrewEmployeeIds || []).includes(viewer.employeeId));
   const role: LocationViewerRole = viewer.isVendor || viewer.isManager
     ? 'VENDOR_OWNER'
     : isAssigned
@@ -2652,9 +2687,19 @@ function sanitizeOrderForViewer(order: any, viewer: { isVendor: boolean; employe
 
   const exactAllowed = canSeeExactLocation(role, order.status);
   const hideCustomerContact = !viewer.isVendor && !viewer.isManager;
+  const extraCrewViewer =
+    !viewer.isVendor && !viewer.isManager && viewer.employeeId
+      ? (order.extraCrew || []).find((m: any) => m?.id === viewer.employeeId)
+      : null;
   const proShareOverride =
     !viewer.isVendor && !viewer.isManager && isAssigned && viewer.employeeId && order.helperEmployeeId
-      ? { expertPayout: toMoney(resolveProBookingPayout(order, viewer.employeeId)) }
+      ? {
+          expertPayout: toMoney(resolveProBookingPayout(order, viewer.employeeId)),
+          // Present additional crew members through the existing teammate view.
+          ...(extraCrewViewer
+            ? { helperEmployeeId: extraCrewViewer.id, helperEmployee: extraCrewViewer }
+            : {}),
+        }
       : {};
 
   const sanitizedCustomer = hideCustomerContact && order.customer
@@ -2768,6 +2813,7 @@ export const getVendorOrders = async (req: Request, res: Response): Promise<void
         const assignedOr = [
           { employeeId: user.employeeProfile.id },
           { helperEmployeeId: user.employeeProfile.id },
+          { extraCrewEmployeeIds: { has: user.employeeProfile.id } },
         ];
         if (!statusQuery) {
           where.AND = [
@@ -2844,7 +2890,7 @@ export const getVendorOrders = async (req: Request, res: Response): Promise<void
         include: ORDER_LIST_INCLUDE_SLIM,
       });
     }
-    const orders = fetched;
+    const orders = await withExtraCrew(fetched);
 
     const viewer = {
       isVendor,
@@ -2927,6 +2973,11 @@ export const getVendorOrders = async (req: Request, res: Response): Promise<void
           visitChainPrimaryId: primaryId,
           isVisitChain: siblingBookingIds.length >= 2,
           siblingBookingIds,
+          visitCrewChoice: visitCrewChoiceOf(
+            siblingBookingIds.length >= 2
+              ? orders.filter((x) => siblingBookingIds.includes(x.id) && x.employeeId === o.employeeId)
+              : [o]
+          ),
         };
       })
     );
@@ -2971,6 +3022,7 @@ export const getVendorOrderById = async (req: Request, res: Response): Promise<v
         where.OR = [
           { employeeId: user.employeeProfile.id },
           { helperEmployeeId: user.employeeProfile.id },
+          { extraCrewEmployeeIds: { has: user.employeeProfile.id } },
           { vendorId: user.employeeProfile.vendorId },
         ];
       }
@@ -3036,16 +3088,75 @@ export const getVendorOrderById = async (req: Request, res: Response): Promise<v
       }
     }
 
-    const visitChainExpertPayout =
+    let visitChainExpertPayout =
       chain.length >= 2
         ? toMoney(sumMoney(chain.map((c) => c.expertPayout ?? 0)))
         : null;
+    if (chain.length >= 2 && !isVendor && !isManager && employeeId && chain.some((c) => c.crewChoice === 'TEAM')) {
+      const shareRows = await prisma.booking.findMany({
+        where: { id: { in: chain.map((c) => c.id) } },
+        select: {
+          employeeId: true, helperEmployeeId: true, extraCrewEmployeeIds: true, crewChoice: true,
+          expertPayout: true, leadPayoutAmount: true, helperPayoutAmount: true,
+        },
+      });
+      visitChainExpertPayout = toMoney(sumMoney(
+        shareRows
+          .filter((r) => r.employeeId === employeeId || r.helperEmployeeId === employeeId || (r.extraCrewEmployeeIds || []).includes(employeeId))
+          .map((r) => resolveProBookingPayout(r, employeeId))
+      ));
+    }
     const visitChainExpertIncentive =
       chain.length >= 2
         ? toMoney(sumMoney(chain.map((c) => (c as any).expertIncentive ?? 0)))
         : null;
 
-    const sanitizedOrder = sanitizeOrderForViewer(orderWithPayout, viewer);
+    let visitCrewRows: Array<{ id: string; crewChoice?: string | null }> =
+      chain.length >= 2 ? chain.filter((c) => c.employeeId === order.employeeId) : [order];
+    if (
+      chain.length < 2 &&
+      order.employeeId &&
+      (['ASSIGNED', 'ACCEPTED'].includes(order.status) ||
+        ((viewer.isVendor || viewer.isManager) && !['CANCELLED', 'DECLINED'].includes(order.status)))
+    ) {
+      const sameDoor = await prisma.booking.findMany({
+        where: {
+          customerId: order.customerId,
+          addressId: order.addressId,
+          scheduledDate: order.scheduledDate,
+          employeeId: order.employeeId,
+          status: { notIn: ['CANCELLED', 'DECLINED'] },
+        },
+        select: {
+          id: true, addressId: true, employeeId: true, scheduledStartAt: true,
+          scheduledEndAt: true, cartGroupIndex: true, crewChoice: true,
+        },
+      });
+      visitCrewRows = contiguousVisitSegmentAround(sameDoor, order.id);
+    }
+    const visitCrewChoice = visitCrewChoiceOf(visitCrewRows);
+    let visitCrew: { teammates: string[]; leadShare: string; teammateShare: string } | null = null;
+    const teamIds = visitCrewRows.filter((r) => r.crewChoice === 'TEAM').map((r) => r.id);
+    if (teamIds.length > 0 && (viewer.isVendor || viewer.isManager)) {
+      const teamRows = await prisma.booking.findMany({
+        where: { id: { in: teamIds } },
+        select: { helperEmployeeId: true, extraCrewEmployeeIds: true, leadPayoutAmount: true, helperPayoutAmount: true },
+      });
+      const memberIds = [...new Set(teamRows.flatMap((r) => [r.helperEmployeeId, ...(r.extraCrewEmployeeIds || [])]))]
+        .filter((m): m is string => Boolean(m));
+      const members = await prisma.employeeProfile.findMany({
+        where: { id: { in: memberIds } },
+        select: { id: true, user: { select: { name: true } } },
+      });
+      const nameById = new Map(members.map((m) => [m.id, m.user?.name || 'Professional']));
+      visitCrew = {
+        teammates: memberIds.map((m) => nameById.get(m) || 'Professional'),
+        leadShare: toMoney(sumMoney(teamRows.map((r) => r.leadPayoutAmount ?? 0))),
+        teammateShare: toMoney(sumMoney(teamRows.map((r) => r.helperPayoutAmount ?? 0))),
+      };
+    }
+    const [orderWithCrew] = await withExtraCrew([orderWithPayout as any]);
+    const sanitizedOrder = sanitizeOrderForViewer(orderWithCrew, viewer);
 
     // BOM / hub partner: ensure PINs exist so detail always shows start / completion codes.
     let managerPins: {
@@ -3089,6 +3200,8 @@ export const getVendorOrderById = async (req: Request, res: Response): Promise<v
       visitChainTotalAmount: chain.length >= 2 ? sumChainAmount(chain) : sanitizedOrder.totalAmount,
       visitChainExpertPayout,
       visitChainExpertIncentive,
+      visitCrewChoice,
+      visitCrew,
       ...managerPins,
       expertSharePercent: orderWithPayout.expertSharePercent ?? null,
       expertShareInheritedFrom: orderWithPayout.expertShareInheritedFrom ?? null,
@@ -3099,7 +3212,7 @@ export const getVendorOrderById = async (req: Request, res: Response): Promise<v
         chain.every((row) => row.paymentStatus === 'PAID' || Boolean(row.cashCollectedAt)) &&
         !chain.some((row) => Boolean(row.proCustomerReviewedAt)) &&
         Boolean(employeeId) &&
-        (order.employeeId === employeeId || order.helperEmployeeId === employeeId),
+        (order.employeeId === employeeId || order.helperEmployeeId === employeeId || (order.extraCrewEmployeeIds || []).includes(employeeId as string)),
     });
 
     sendSuccess(res, { order: orderWithPackages }, 200);
@@ -3130,6 +3243,7 @@ export const getOrderPackageOptions = async (req: Request, res: Response): Promi
               OR: [
                 { employeeId: actor.employeeId },
                 { helperEmployeeId: actor.employeeId },
+                { extraCrewEmployeeIds: { has: actor.employeeId } },
                 ...(actor.vendorId ? [{ vendorId: actor.vendorId }] : []),
               ],
             }
@@ -3265,6 +3379,8 @@ export const updateOrderStatus = async (req: Request, res: Response): Promise<vo
         return;
       }
       if (status === 'ON_THE_WAY' || status === 'ARRIVED') {
+        const { assertCrewReadyForJourney } = await import('../services/crew.team');
+        await assertCrewReadyForJourney(id, userId);
         await advanceTravelStatus(userId, id, status, { latitude, longitude });
         // Mirror journey status across same-pro back-to-back visit chain.
         try {
@@ -3377,6 +3493,7 @@ export const updateOrderStatus = async (req: Request, res: Response): Promise<vo
     if (['AWAITING_CUSTOMER_CONFIRMATION', 'AWAITING_PAYMENT', 'COMPLETED', 'CANCELLED'].includes(status)) {
       void onEmployeeLeftActiveFieldJob(updated.employeeId);
       void onEmployeeLeftActiveFieldJob(updated.helperEmployeeId);
+      for (const extraId of updated.extraCrewEmployeeIds || []) void onEmployeeLeftActiveFieldJob(extraId);
     }
     void emitBookingRefresh(id);
     sendSuccess(res, { order: updated }, 200);
@@ -3922,6 +4039,7 @@ export const completeOrder = async (req: Request, res: Response): Promise<void> 
     await setLocationSharing(id, false);
     void onEmployeeLeftActiveFieldJob(updated?.employeeId);
     void onEmployeeLeftActiveFieldJob(updated?.helperEmployeeId);
+    for (const extraId of updated?.extraCrewEmployeeIds || []) void onEmployeeLeftActiveFieldJob(extraId);
     for (const memberId of chainIds) {
       void emitBookingRefresh(memberId, { reason: 'SERVICE_COMPLETED' });
     }
@@ -4415,11 +4533,13 @@ export const getVendorEmployees = async (req: Request, res: Response): Promise<v
             where: {
               status: 'COMPLETED',
               scheduledDate: { gte: statsMonthFrom, lte: statsToday },
-              OR: [{ employeeId: { in: employeeIds } }, { helperEmployeeId: { in: employeeIds } }],
+              OR: [{ employeeId: { in: employeeIds } }, { helperEmployeeId: { in: employeeIds } }, { extraCrewEmployeeIds: { hasSome: employeeIds } }],
             },
             select: {
               employeeId: true,
               helperEmployeeId: true,
+              extraCrewEmployeeIds: true,
+              crewChoice: true,
               scheduledDate: true,
               expertPayout: true,
               leadPayoutAmount: true,
@@ -4449,6 +4569,9 @@ export const getVendorEmployees = async (req: Request, res: Response): Promise<v
       if (b.employeeId) addStat(b.employeeId, b.scheduledDate, resolveProBookingPayout(b, b.employeeId));
       if (b.helperEmployeeId && b.helperEmployeeId !== b.employeeId) {
         addStat(b.helperEmployeeId, b.scheduledDate, resolveProBookingPayout(b, b.helperEmployeeId));
+        for (const extraId of b.extraCrewEmployeeIds || []) {
+          addStat(extraId, b.scheduledDate, resolveProBookingPayout(b, extraId));
+        }
       }
     }
 
@@ -4574,7 +4697,7 @@ export const getEmployeeDayBoard = async (req: Request, res: Response): Promise<
     } as const;
 
     const assignedToEmp = {
-      OR: [{ employeeId: emp.id }, { helperEmployeeId: emp.id }],
+      OR: [{ employeeId: emp.id }, { helperEmployeeId: emp.id }, { extraCrewEmployeeIds: { has: emp.id } }],
     };
 
     const [openBookings, completedBookings, activeLive] = await Promise.all([
@@ -5719,6 +5842,7 @@ export const createHubBooking = async (req: Request, res: Response): Promise<voi
             OR: [
               { employeeId: technicianToAssign.id },
               { helperEmployeeId: technicianToAssign.id },
+              { extraCrewEmployeeIds: { has: technicianToAssign.id } },
               {
                 crewMembers: {
                   some: { employeeId: technicianToAssign.id, status: CrewMemberStatus.ASSIGNED },
@@ -5761,7 +5885,7 @@ export const createHubBooking = async (req: Request, res: Response): Promise<voi
               required: requiredCrew,
               preferCheckedIn: false,
             });
-            if (crewIds.length < requiredCrew) {
+            if (crewIds.length < 1) {
               throw Object.assign(
                 new Error(
                   'No free professional tagged for this service in that slot. Pick another slot or choose an expert.'
@@ -6027,6 +6151,7 @@ export const submitCustomerReviewByPro = async (req: Request, res: Response): Pr
         OR: [
           { employeeId: user.employeeProfile.id },
           { helperEmployeeId: user.employeeProfile.id },
+          { extraCrewEmployeeIds: { has: user.employeeProfile.id } },
         ],
       },
     });
@@ -6546,6 +6671,9 @@ export const holdHubOrder = async (req: Request, res: Response): Promise<void> =
           slotHoldId: null,
           employeeId: null,
           helperEmployeeId: null,
+          ...(booking.crewChoice
+            ? { crewChoice: 'PENDING', extraCrewEmployeeIds: [], helperPayoutAmount: null, leadPayoutAmount: null, helperTaggedAt: null }
+            : {}),
           assignedAt: null,
           assignmentMethod: null,
           acceptedAt: null,
@@ -7011,9 +7139,13 @@ export const editHubOrderPackages = async (req: Request, res: Response): Promise
           return;
         }
 
+        const { resolveRequiredProfessionals: resolveSiblingCrew } = await import('../services/tag.eligibility');
+        const siblingCrew = await resolveSiblingCrew({ vendorId, packageId: pkg.id });
         const sibling = await prisma.booking.create({
           data: {
             bookingNumber,
+            requiredProfessionals: siblingCrew,
+            crewChoice: siblingCrew > 1 ? 'PENDING' : null,
             customerId: primary.customerId,
             serviceId: pkg.serviceId,
             packageId: pkg.id,
@@ -7353,14 +7485,15 @@ export const rescheduleHubOrder = async (req: Request, res: Response): Promise<v
     // Keep-assignment path only: when we will auto-reassign (stale/missed/hold), skip this check.
     // Also skipped when BOM is swapping the professional (the new pro is checked at assign time).
     if (!wasStale && !isExpertChange && (booking.employeeId || booking.helperEmployeeId)) {
+      const keptHelperId = booking.crewChoice ? null : booking.helperEmployeeId;
       const conflict = await prisma.booking.findFirst({
         where: {
           id: { not: id },
           OR: [
             ...(booking.employeeId ? [{ employeeId: booking.employeeId }] : []),
-            ...(booking.helperEmployeeId ? [{ helperEmployeeId: booking.helperEmployeeId }] : []),
-            ...(booking.employeeId ? [{ helperEmployeeId: booking.employeeId }] : []),
-            ...(booking.helperEmployeeId ? [{ employeeId: booking.helperEmployeeId }] : []),
+            ...(keptHelperId ? [{ helperEmployeeId: keptHelperId }] : []),
+            ...(booking.employeeId ? [{ helperEmployeeId: booking.employeeId }, { extraCrewEmployeeIds: { has: booking.employeeId } }] : []),
+            ...(keptHelperId ? [{ employeeId: keptHelperId }] : []),
           ],
           status: { in: HUB_RESCHEDULE_STATUSES },
           AND: [
@@ -7407,6 +7540,10 @@ export const rescheduleHubOrder = async (req: Request, res: Response): Promise<v
       }
 
       const nextStatus: BookingStatus = fromHold ? 'PENDING' : booking.status;
+      if (booking.crewChoice && REASSIGNABLE_STATUSES.includes(booking.status)) {
+        const { resetCrewChoiceInTx } = await import('../services/crew.team');
+        await resetCrewChoiceInTx(tx, id);
+      }
       const b = await tx.booking.update({
         where: { id },
         data: {
@@ -7723,12 +7860,12 @@ export const listRescheduleExperts = async (req: Request, res: Response): Promis
           status: { in: HUB_RESCHEDULE_STATUSES },
           scheduledStartAt: { lt: endAt },
           scheduledEndAt: { gt: startAt },
-          OR: [{ employeeId: { in: empIds } }, { helperEmployeeId: { in: empIds } }],
+          OR: [{ employeeId: { in: empIds } }, { helperEmployeeId: { in: empIds } }, { extraCrewEmployeeIds: { hasSome: empIds } }],
         },
-        select: { employeeId: true, helperEmployeeId: true, bookingNumber: true },
+        select: { employeeId: true, helperEmployeeId: true, extraCrewEmployeeIds: true, bookingNumber: true },
       });
       for (const c of clashes) {
-        for (const eid of [c.employeeId, c.helperEmployeeId]) {
+        for (const eid of [c.employeeId, c.helperEmployeeId, ...(c.extraCrewEmployeeIds || [])]) {
           if (eid && empIds.includes(eid) && !busyByEmployee.has(eid)) {
             busyByEmployee.set(eid, c.bookingNumber || 'another booking');
           }
@@ -7924,6 +8061,8 @@ export const createPayoutAdjustment = async (req: Request, res: Response): Promi
           employeeId: true,
           expertPayout: true,
           expertPayoutAdjustment: true,
+          crewChoice: true,
+          leadPayoutAmount: true,
         },
       });
       if (!booking) {
@@ -7959,6 +8098,9 @@ export const createPayoutAdjustment = async (req: Request, res: Response): Promi
         data: {
           expertPayout: toMoney(after),
           expertPayoutAdjustment: toMoney(netAdjustment),
+          ...(booking.crewChoice === 'TEAM' && booking.leadPayoutAmount != null
+            ? { leadPayoutAmount: toMoney(asDecimal(booking.leadPayoutAmount).plus(signed)) }
+            : {}),
         },
       });
       if (updated.count !== 1) {
@@ -8090,11 +8232,13 @@ async function computeMonthPayoutBlock(
     where: {
       status: 'COMPLETED',
       scheduledDate: { gte: from, lte: to },
-      OR: [{ employeeId }, { helperEmployeeId: employeeId }],
+      OR: [{ employeeId }, { helperEmployeeId: employeeId }, { extraCrewEmployeeIds: { has: employeeId } }],
     },
     select: {
       employeeId: true,
       helperEmployeeId: true,
+      extraCrewEmployeeIds: true,
+      crewChoice: true,
       expertPayout: true,
       leadPayoutAmount: true,
       helperPayoutAmount: true,
@@ -8304,7 +8448,7 @@ export const getEmployeeLedger = async (req: Request, res: Response): Promise<vo
         ...(hubIds ? { vendorId: { in: hubIds } } : {}),
         status: 'COMPLETED',
         AND: [
-          { OR: [{ employeeId }, { helperEmployeeId: employeeId }] },
+          { OR: [{ employeeId }, { helperEmployeeId: employeeId }, { extraCrewEmployeeIds: { has: employeeId } }] },
           { OR: [{ scheduledDate: { gte: from, lte: to } }, { scheduledDate: today }] },
         ],
       },
@@ -8313,6 +8457,8 @@ export const getEmployeeLedger = async (req: Request, res: Response): Promise<vo
         bookingNumber: true,
         employeeId: true,
         helperEmployeeId: true,
+        extraCrewEmployeeIds: true,
+        crewChoice: true,
         scheduledDate: true,
         scheduledTimeSlot: true,
         updatedAt: true,
@@ -8937,6 +9083,8 @@ export const verifyCashSubmit = async (req: Request, res: Response): Promise<voi
           totalAmount: true,
           expertPayout: true,
           expertPayoutAdjustment: true,
+          crewChoice: true,
+          leadPayoutAmount: true,
         },
         orderBy: [{ createdAt: 'desc' }],
       });
@@ -8982,6 +9130,9 @@ export const verifyCashSubmit = async (req: Request, res: Response): Promise<voi
           data: {
             expertPayout: toMoney(after),
             expertPayoutAdjustment: toMoney(netAdjustment),
+            ...(anchor.crewChoice === 'TEAM' && anchor.leadPayoutAmount != null
+              ? { leadPayoutAmount: toMoney(asDecimal(anchor.leadPayoutAmount).minus(shortfall)) }
+              : {}),
           },
         });
 
@@ -9153,11 +9304,13 @@ async function computeEmployeePayoutSummary(employeeId: string, hubIds: string[]
       where: {
         vendorId: { in: hubIds },
         status: 'COMPLETED',
-        OR: [{ employeeId }, { helperEmployeeId: employeeId }],
+        OR: [{ employeeId }, { helperEmployeeId: employeeId }, { extraCrewEmployeeIds: { has: employeeId } }],
       },
       select: {
         employeeId: true,
         helperEmployeeId: true,
+        extraCrewEmployeeIds: true,
+        crewChoice: true,
         expertPayout: true,
         leadPayoutAmount: true,
         helperPayoutAmount: true,
