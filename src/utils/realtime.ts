@@ -417,6 +417,58 @@ export const emitPayoutRequest = (
   }
 };
 
+/** Signal-only attendance refresh for the professional, hub owner and assigned BOMs. */
+export const emitAttendanceUpdated = (
+  where: { employeeProfileId: string } | { userId: string },
+  reason: string,
+  actorUserId?: string
+): void => {
+  if (!ioInstance) return;
+  void (async () => {
+    try {
+      const profile = await prisma.employeeProfile.findUnique({
+        where: 'employeeProfileId' in where ? { id: where.employeeProfileId } : { userId: where.userId },
+        select: {
+          id: true,
+          userId: true,
+          vendorId: true,
+          hubCheckedInAt: true,
+          vendor: { select: { userId: true, companyName: true, warehouseName: true } },
+        },
+      });
+      if (!profile || !ioInstance) return;
+      const managers = await prisma.managerProfile.findMany({
+        where: { kind: 'OPERATIONS', user: { deletedAt: null, status: 'ACTIVE' } },
+        select: { userId: true, vendorId: true, zone: true },
+      });
+      const hubKeys = new Set(
+        [profile.vendorId, profile.vendor.companyName, profile.vendor.warehouseName]
+          .filter(Boolean)
+          .map((v) => String(v).trim().toLowerCase())
+      );
+      const userIds = new Set<string>([profile.userId]);
+      if (profile.vendor.userId) userIds.add(profile.vendor.userId);
+      if (actorUserId) userIds.add(actorUserId);
+      for (const m of managers) {
+        const zoneMatch = String(m.zone || '')
+          .split(',')
+          .some((part) => hubKeys.has(part.trim().toLowerCase()));
+        if (m.vendorId === profile.vendorId || zoneMatch) userIds.add(m.userId);
+      }
+      const safe = {
+        employeeProfileId: profile.id,
+        hubId: profile.vendorId,
+        checkedIn: Boolean(profile.hubCheckedInAt),
+        reason,
+        at: Date.now(),
+      };
+      for (const id of userIds) ioInstance.to(`user:${id}`).emit('attendance:updated', safe);
+    } catch (err) {
+      logger.warn({ err, reason }, 'Failed to emit attendance:updated');
+    }
+  })();
+};
+
 /** Notify both provider and pro when a payout PIN is verified and settled. */
 export const emitPayoutCompleted = (
   userIds: string[],

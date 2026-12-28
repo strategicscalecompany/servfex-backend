@@ -24,6 +24,7 @@ import {
 import { listBookingMessages, sendBookingMessage } from '../services/chat.service';
 import { listEscalationsForActor, resolveEscalation } from '../services/escalation.service';
 import { prisma } from '../config/prisma';
+import { emitAttendanceUpdated } from '../utils/realtime';
 
 function handleDispatchError(res: Response, err: unknown): boolean {
   if (err instanceof DispatchError) {
@@ -270,6 +271,7 @@ export const postHubCheckIn = async (req: Request, res: Response): Promise<void>
       String(req.body.selfieImage ?? ''),
       req.body.equipmentImages
     );
+    emitAttendanceUpdated({ userId: req.user!.userId }, 'CHECK_IN');
     sendSuccess(res, { attendance });
   } catch (err: any) {
     if (handleDispatchError(res, err)) return;
@@ -286,6 +288,7 @@ export const postLateHubCheckInRequest = async (req: Request, res: Response): Pr
       String(req.body.selfieImage ?? ''),
       req.body.equipmentImages
     );
+    emitAttendanceUpdated({ userId: req.user!.userId }, 'LATE_CHECK_IN_REQUEST');
     sendSuccess(res, { attendance });
   } catch (err: any) {
     if (handleDispatchError(res, err)) return;
@@ -296,6 +299,7 @@ export const postLateHubCheckInRequest = async (req: Request, res: Response): Pr
 export const postEarlyHubCheckOutRequest = async (req: Request, res: Response): Promise<void> => {
   try {
     const attendance = await requestEarlyHubCheckOut(req.user!.userId);
+    emitAttendanceUpdated({ userId: req.user!.userId }, 'EARLY_CHECK_OUT_REQUEST');
     sendSuccess(res, { attendance });
   } catch (err: any) {
     if (handleDispatchError(res, err)) return;
@@ -312,6 +316,7 @@ export const postHubCheckOut = async (req: Request, res: Response): Promise<void
       req.body.selfieImage ? String(req.body.selfieImage) : undefined,
       req.body.equipmentImages
     );
+    emitAttendanceUpdated({ userId: req.user!.userId }, 'CHECK_OUT');
     sendSuccess(res, { attendance });
   } catch (err: any) {
     if (handleDispatchError(res, err)) return;
@@ -337,6 +342,7 @@ export const postHubLocation = async (req: Request, res: Response): Promise<void
 export const postHomForceCheckIn = async (req: Request, res: Response): Promise<void> => {
   try {
     const attendance = await homForceHubCheckIn(req.user!.userId, paramId(req));
+    emitAttendanceUpdated({ employeeProfileId: paramId(req) }, 'FORCE_CHECK_IN', req.user!.userId);
     sendSuccess(res, { attendance });
   } catch (err: any) {
     if (handleDispatchError(res, err)) return;
@@ -356,6 +362,7 @@ export const postRejectAttendanceRequest = async (req: Request, res: Response): 
       paramId(req),
       req.body.requestKind
     );
+    emitAttendanceUpdated({ employeeProfileId: paramId(req) }, 'REQUEST_REJECTED', req.user!.userId);
     sendSuccess(res, { attendance });
   } catch (err: any) {
     if (handleDispatchError(res, err)) return;
@@ -366,6 +373,7 @@ export const postRejectAttendanceRequest = async (req: Request, res: Response): 
 export const postHomForceCheckOut = async (req: Request, res: Response): Promise<void> => {
   try {
     const attendance = await homForceHubCheckOut(req.user!.userId, paramId(req));
+    emitAttendanceUpdated({ employeeProfileId: paramId(req) }, 'FORCE_CHECK_OUT', req.user!.userId);
     sendSuccess(res, { attendance });
   } catch (err: any) {
     if (handleDispatchError(res, err)) return;
