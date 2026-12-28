@@ -717,6 +717,13 @@ export const assignEmployee = async (req: Request, res: Response, next: NextFunc
       return;
     }
 
+    const { findApprovedLeaveCoveringDate } = await import('../services/leave.service');
+    const leave = await findApprovedLeaveCoveringDate(employee.id, booking.scheduledDate);
+    if (leave) {
+      sendError(res, 'EXPERT_ON_LEAVE', `Technician is on leave from ${leave.startDateYmd} to ${leave.endDateYmd}`, 409);
+      return;
+    }
+
     // SERVER-SIDE CONCURRENCY / DOUBLE-BOOKING CHECK
     const overlappingBooking = await prisma.booking.findFirst({
       where: {

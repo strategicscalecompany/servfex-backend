@@ -9,6 +9,7 @@ import {
   maybeStartPostShiftReturnGrace,
 } from './execution.service';
 import { migrateLegacyCrewBookings, sweepCrewPresence } from './crew.team';
+import { releaseExpiredLeaveBlocks } from './leave.service';
 
 const ATTENDANCE_SWEEP_INTERVAL_MS = 60_000;
 
@@ -110,6 +111,7 @@ export async function sweepHubAttendance(clock: () => Date = () => new Date()): 
       legacyCrewMigrated = true;
     }
     processed += await sweepCrewPresence(now);
+    processed += await releaseExpiredLeaveBlocks(now);
 
     return processed;
   } catch (err) {

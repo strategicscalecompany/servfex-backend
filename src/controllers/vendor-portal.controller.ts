@@ -5833,6 +5833,17 @@ export const createHubBooking = async (req: Request, res: Response): Promise<voi
         });
       }
 
+      if (technicianToAssign) {
+        const { findApprovedLeaveCoveringDate } = await import('../services/leave.service');
+        const leave = await findApprovedLeaveCoveringDate(
+          technicianToAssign.id,
+          timedStart ? ymdInBookingTz(timedStart) : String(slotDate || ymdInBookingTz())
+        );
+        if (leave) {
+          sendError(res, 'EXPERT_ON_LEAVE', `Selected professional is on leave from ${leave.startDateYmd} to ${leave.endDateYmd}`, 409);
+          return;
+        }
+      }
       if (technicianToAssign && timedStart && timedEnd) {
         const clash = await prisma.booking.findFirst({
           where: {
@@ -7482,6 +7493,21 @@ export const rescheduleHubOrder = async (req: Request, res: Response): Promise<v
       }
     }
 
+    const keptEmployeeId = chosenEmployee?.id || (!wasStale ? booking.employeeId : null);
+    if (keptEmployeeId) {
+      const { findApprovedLeaveCoveringDate } = await import('../services/leave.service');
+      const leave = await findApprovedLeaveCoveringDate(keptEmployeeId, scheduledDate);
+      if (leave) {
+        sendError(
+          res,
+          'EXPERT_ON_LEAVE',
+          `This professional is on leave from ${leave.startDateYmd} to ${leave.endDateYmd}. Choose another professional.`,
+          409
+        );
+        return;
+      }
+    }
+
     // Keep-assignment path only: when we will auto-reassign (stale/missed/hold), skip this check.
     // Also skipped when BOM is swapping the professional (the new pro is checked at assign time).
     if (!wasStale && !isExpertChange && (booking.employeeId || booking.helperEmployeeId)) {
@@ -7873,9 +7899,14 @@ export const listRescheduleExperts = async (req: Request, res: Response): Promis
       }
     }
 
+    const { employeeIdsOnApprovedLeave } = await import('../services/leave.service');
+    const leaveDay = startAt && !Number.isNaN(startAt.getTime()) ? ymdInBookingTz(startAt) : booking.scheduledDate;
+    const onLeave = await employeeIdsOnApprovedLeave(employees.map((e) => e.id), leaveDay);
+    if (booking.employeeId && onLeave.has(booking.employeeId)) currentUnavailable = true;
+
     const visibleCurrentId = currentUnavailable ? null : booking.employeeId || null;
     const experts = employees
-      .filter((e) => !(e as { bomUnavailableAt?: Date | null }).bomUnavailableAt)
+      .filter((e) => !(e as { bomUnavailableAt?: Date | null }).bomUnavailableAt && !onLeave.has(e.id))
       .filter((e) => e.id === visibleCurrentId || (e.user.status === 'ACTIVE' && !e.user.deletedAt))
       .map((e) => ({
         id: e.id,

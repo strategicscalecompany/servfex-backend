@@ -345,21 +345,49 @@ export async function listMyLeaveRequests(userId: string) {
   return rows.map(serializeLeaveRequest);
 }
 
-export async function listHubLeaveRequests(managerUserId: string, status?: string) {
-  const manager = await prisma.managerProfile.findUnique({
-    where: { userId: managerUserId },
-    select: { vendorId: true, kind: true },
+/** Hub partners and Operations Managers can review leave for the hubs they own or oversee. */
+async function resolveLeaveReviewer(userId: string) {
+  const user = await prisma.user.findUnique({
+    where: { id: userId },
+    select: {
+      role: true,
+      vendorProfile: { select: { id: true } },
+      managerProfile: { select: { vendorId: true, kind: true, zone: true } },
+    },
   });
-  if (!manager?.vendorId || manager.kind !== 'OPERATIONS') {
-    throw new DispatchError('FORBIDDEN', 'Only Operations Managers can review leave requests', 403);
+  if (user?.role === 'VENDOR' && user.vendorProfile) {
+    return { hubIds: [user.vendorProfile.id], role: 'VENDOR' as const, label: 'Your hub partner' };
   }
+  const manager = user?.managerProfile;
+  if (user?.role !== 'OPERATIONS_MANAGER' || manager?.kind !== 'OPERATIONS') {
+    throw new DispatchError('FORBIDDEN', 'Only hub partners and Operations Managers can review leave requests', 403);
+  }
+  const hubIds = new Set<string>();
+  if (manager.vendorId) hubIds.add(manager.vendorId);
+  const parts = String(manager.zone || '').split(',').map((p) => p.trim().toLowerCase()).filter(Boolean);
+  if (parts.length) {
+    const vendors = await prisma.vendorProfile.findMany({ select: { id: true, companyName: true, warehouseName: true } });
+    for (const v of vendors) {
+      const keys = [v.id, v.companyName, v.warehouseName].filter(Boolean).map((k) => String(k).trim().toLowerCase());
+      if (keys.some((k) => parts.includes(k))) hubIds.add(v.id);
+    }
+  }
+  if (hubIds.size === 0) {
+    throw new DispatchError('FORBIDDEN', 'No hub assigned to you', 403);
+  }
+  return { hubIds: [...hubIds], role: 'OPERATIONS_MANAGER' as const, label: 'BOM' };
+}
+
+export async function listHubLeaveRequests(managerUserId: string, status?: string, employeeId?: string) {
+  const reviewer = await resolveLeaveReviewer(managerUserId);
   const statusFilter =
     status && Object.values(LeaveRequestStatus).includes(status as LeaveRequestStatus)
       ? (status as LeaveRequestStatus)
       : undefined;
   const rows = await prisma.leaveRequest.findMany({
     where: {
-      vendorId: manager.vendorId,
+      vendorId: { in: reviewer.hubIds },
+      ...(employeeId ? { employeeId } : {}),
       ...(statusFilter ? { status: statusFilter } : {}),
     },
     orderBy: { createdAt: 'desc' },
@@ -368,7 +396,59 @@ export async function listHubLeaveRequests(managerUserId: string, status?: strin
       employee: { select: { phone: true, user: { select: { name: true, phone: true } } } },
     },
   });
-  return rows.map(serializeLeaveRequest);
+  const { bookingsAffectedByLeave } = await import('./crew.team');
+  return Promise.all(rows.map(async (row) => {
+    const affected = row.status === LeaveRequestStatus.PENDING
+      ? await bookingsAffectedByLeave(row.employeeId, row.startDateYmd, row.endDateYmd)
+      : [];
+    return {
+      ...serializeLeaveRequest(row),
+      affectedBookings: affected.map((b) => ({
+        id: b.id,
+        bookingNumber: b.bookingNumber,
+        scheduledDate: b.scheduledDate,
+        serviceName: b.service.name,
+      })),
+    };
+  }));
+}
+
+export async function getEmployeeMonthAttendance(actorUserId: string, employeeId: string, monthYmd?: string) {
+  const reviewer = await resolveLeaveReviewer(actorUserId);
+  const employee = await prisma.employeeProfile.findFirst({
+    where: { id: employeeId, vendorId: { in: reviewer.hubIds } },
+    select: { id: true, vendorId: true },
+  });
+  if (!employee) throw new DispatchError('NOT_FOUND', 'Professional not found on your hubs', 404);
+  return buildMonthAttendance(employee, monthYmd, false);
+}
+
+/** Clears the old same-day leave block, which used to stay on after leave ended. */
+export async function releaseExpiredLeaveBlocks(now: Date = new Date()): Promise<number> {
+  const blocked = await prisma.employeeProfile.findMany({
+    where: { bomUnavailableAt: { not: null } },
+    select: { id: true, bomUnavailableAt: true },
+    take: 500,
+  });
+  if (blocked.length === 0) return 0;
+  const leaves = await prisma.leaveRequest.findMany({
+    where: { employeeId: { in: blocked.map((b) => b.id) }, status: LeaveRequestStatus.APPROVED },
+    select: { employeeId: true, reviewedAt: true, startDateYmd: true, endDateYmd: true },
+  });
+  const today = ymdInBookingTz(now);
+  let released = 0;
+  for (const emp of blocked) {
+    const mine = leaves.filter((l) => l.employeeId === emp.id);
+    const fromLeave = mine.some((l) => l.reviewedAt?.getTime() === emp.bomUnavailableAt?.getTime());
+    const stillOnLeave = mine.some((l) => l.startDateYmd <= today && l.endDateYmd >= today);
+    if (!fromLeave || stillOnLeave) continue;
+    const res = await prisma.employeeProfile.updateMany({
+      where: { id: emp.id, bomUnavailableAt: emp.bomUnavailableAt },
+      data: { bomUnavailableAt: null, isAvailable: true, acceptingRequests: true },
+    });
+    released += res.count;
+  }
+  return released;
 }
 
 export async function reviewLeaveRequest(params: {
@@ -377,13 +457,7 @@ export async function reviewLeaveRequest(params: {
   decision: 'APPROVED' | 'REJECTED';
   reviewNote?: string;
 }) {
-  const manager = await prisma.managerProfile.findUnique({
-    where: { userId: params.managerUserId },
-    select: { vendorId: true, kind: true, userId: true },
-  });
-  if (!manager?.vendorId || manager.kind !== 'OPERATIONS') {
-    throw new DispatchError('FORBIDDEN', 'Only Operations Managers can review leave requests', 403);
-  }
+  const reviewer = await resolveLeaveReviewer(params.managerUserId);
 
   const leave = await prisma.leaveRequest.findUnique({
     where: { id: params.leaveRequestId },
@@ -399,7 +473,7 @@ export async function reviewLeaveRequest(params: {
       },
     },
   });
-  if (!leave || leave.vendorId !== manager.vendorId) {
+  if (!leave || !reviewer.hubIds.includes(leave.vendorId)) {
     throw new DispatchError('NOT_FOUND', 'Leave request not found', 404);
   }
   if (leave.status !== LeaveRequestStatus.PENDING) {
@@ -411,14 +485,20 @@ export async function reviewLeaveRequest(params: {
   const approved = params.decision === 'APPROVED';
 
   const updated = await prisma.$transaction(async (tx) => {
-    const row = await tx.leaveRequest.update({
-      where: { id: leave.id },
+    const claimed = await tx.leaveRequest.updateMany({
+      where: { id: leave.id, status: LeaveRequestStatus.PENDING },
       data: {
         status: approved ? LeaveRequestStatus.APPROVED : LeaveRequestStatus.REJECTED,
-        reviewedByUserId: manager.userId,
+        reviewedByUserId: params.managerUserId,
         reviewedAt: now,
         reviewNote: String(params.reviewNote || '').trim() || null,
       },
+    });
+    if (claimed.count !== 1) {
+      throw new DispatchError('INVALID_STATE', 'This leave request was just reviewed by someone else', 409);
+    }
+    const row = await tx.leaveRequest.findUniqueOrThrow({
+      where: { id: leave.id },
       include: {
         employee: { select: { phone: true, user: { select: { name: true, phone: true } } } },
       },
@@ -444,14 +524,11 @@ export async function reviewLeaveRequest(params: {
         });
       }
 
-      // If leave includes today, take the pro offline for slot capacity immediately.
+      // Capacity and assignment check leave by date, so only end today's session here.
       if (leave.startDateYmd <= today && leave.endDateYmd >= today) {
         await tx.employeeProfile.update({
           where: { id: leave.employeeId },
           data: {
-            bomUnavailableAt: now,
-            isAvailable: false,
-            acceptingRequests: false,
             hubCheckedInAt: null,
             hubCheckedOutAt: now,
             lastHubCheckOutAt: now,
@@ -465,22 +542,46 @@ export async function reviewLeaveRequest(params: {
     }
 
     return row;
-  });
+  }, { maxWait: 10000, timeout: 30000 });
 
   void notifyUsers(
     [leave.employee.userId],
     approved ? 'Leave approved' : 'Leave rejected',
     approved
-      ? `BOM approved your leave ${leave.startDateYmd} → ${leave.endDateYmd}. Slots are closed and check-in is blocked for that period.`
-      : `BOM rejected your leave ${leave.startDateYmd} → ${leave.endDateYmd}.`,
+      ? `${reviewer.label} approved your leave ${leave.startDateYmd} → ${leave.endDateYmd}. Slots are closed and check-in is blocked for that period.`
+      : `${reviewer.label} rejected your leave ${leave.startDateYmd} → ${leave.endDateYmd}.`,
     { type: 'attendance:leave_review', leaveRequestId: leave.id, status: params.decision }
   );
 
-  return serializeLeaveRequest(updated);
+  let released = { moved: 0, unassigned: 0 };
+  if (approved) {
+    const { releaseJobsForLeave } = await import('./crew.team');
+    released = await releaseJobsForLeave({
+      employeeId: leave.employeeId,
+      employeeName: leave.employee.user.name,
+      startYmd: leave.startDateYmd,
+      endYmd: leave.endDateYmd,
+      actorUserId: params.managerUserId,
+      actorRole: reviewer.role,
+    }).catch((err) => {
+      console.error('Failed to release jobs for approved leave', err);
+      return released;
+    });
+  }
+
+  return { ...serializeLeaveRequest(updated), movedBookings: released.moved, unassignedBookings: released.unassigned };
 }
 
 export async function getMyMonthAttendance(userId: string, monthYmd?: string) {
   const profile = await loadEmployeeForLeave(userId);
+  return buildMonthAttendance(profile, monthYmd, true);
+}
+
+async function buildMonthAttendance(
+  profile: { id: string; vendorId: string },
+  monthYmd: string | undefined,
+  backfillIncentives: boolean
+) {
   const today = ymdInBookingTz(new Date());
   const anchor = monthYmd && YMD_RE.test(monthYmd) ? monthYmd : today;
   const year = Number(anchor.slice(0, 4));
@@ -559,7 +660,7 @@ export async function getMyMonthAttendance(userId: string, monthYmd?: string) {
   for (const d of daysInclusive(monthStartYmd, monthEndYmd)) {
     const dayNum = Number(d.slice(8, 10));
     if (d > today) {
-      dayCells.push({ day: dayNum, dateYmd: d, status: 'FUTURE' });
+      dayCells.push({ day: dayNum, dateYmd: d, status: !backfillIncentives && leaveDays.has(d) ? 'LEAVE' : 'FUTURE' });
       continue;
     }
     if (leaveDays.has(d) || byYmd.get(d)?.status === AttendanceDayStatus.LEAVE) {
@@ -585,7 +686,7 @@ export async function getMyMonthAttendance(userId: string, monthYmd?: string) {
   });
 
   // When the expert qualifies, backfill incentive on this month's completed jobs.
-  if (incentive.qualified && incentive.incentivePercent != null) {
+  if (backfillIncentives && incentive.qualified && incentive.incentivePercent != null) {
     const monthStart = atLocalTime(monthStartYmd, 0, 0);
     const monthEndExclusive = atLocalTime(
       ymdInBookingTz(new Date(atLocalTime(monthEndYmd, 0, 0).getTime() + 24 * 60 * 60 * 1000)),

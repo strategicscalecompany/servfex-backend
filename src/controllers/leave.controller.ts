@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { sendError, sendSuccess } from '../utils/response';
 import { DispatchError } from '../services/dispatch.errors';
 import {
+  getEmployeeMonthAttendance,
   getMyMonthAttendance,
   listHubLeaveRequests,
   listMyLeaveRequests,
@@ -67,10 +68,22 @@ export const getMyMonthAttendanceSummary = async (req: Request, res: Response): 
   }
 };
 
+export const getEmployeeMonthAttendanceSummary = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const month = typeof req.query.month === 'string' ? req.query.month : undefined;
+    const summary = await getEmployeeMonthAttendance(req.user!.userId, String(req.params.id), month);
+    sendSuccess(res, { summary });
+  } catch (err: any) {
+    if (handleDispatchError(res, err)) return;
+    sendError(res, 'INTERNAL_SERVER_ERROR', err.message, 500);
+  }
+};
+
 export const getHubLeaveRequests = async (req: Request, res: Response): Promise<void> => {
   try {
     const status = typeof req.query.status === 'string' ? req.query.status : undefined;
-    const leaves = await listHubLeaveRequests(req.user!.userId, status);
+    const employeeId = typeof req.query.employeeId === 'string' ? req.query.employeeId : undefined;
+    const leaves = await listHubLeaveRequests(req.user!.userId, status, employeeId);
     sendSuccess(res, { leaves });
   } catch (err: any) {
     if (handleDispatchError(res, err)) return;

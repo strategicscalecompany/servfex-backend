@@ -28,7 +28,7 @@ import {
   resolveRequiredProfessionals,
 } from '../services/tag.eligibility';
 import { SlotType } from '@prisma/client';
-import { requiresPresentPros } from '../services/crew.presence';
+import { requiresPresentPros, seatsNeededForSlot } from '../services/crew.presence';
 
 export const availabilityQuerySchema = z.object({
   serviceId: z.string().uuid(),
@@ -263,6 +263,13 @@ export const getAvailableSlots = async (req: Request, res: Response): Promise<vo
     console.log(
       `[slots] date=${date} hub=${tHub - t0}ms gen=${Date.now() - tHub}ms total=${Date.now() - t0}ms n=${slots.length} booked=${bookedWindows.length} eligible=${eligiblePros.length} required=${requiredProfessionals}`
     );
+    let leaveClosed = false;
+    if (slots.length === 0 && eligiblePros.length > 0) {
+      const { employeeIdsOnApprovedLeave } = await import('../services/leave.service');
+      const onLeave = await employeeIdsOnApprovedLeave(eligiblePros, date);
+      leaveClosed = onLeave.size > 0 &&
+        eligiblePros.length - onLeave.size < seatsNeededForSlot(requiredProfessionals, date);
+    }
     const absentWindows = eligiblePros.length > 0 && slots.length === 0
       ? await listAbsentDayWindows({
           vendorId: resolved.vendorId,
@@ -272,6 +279,7 @@ export const getAvailableSlots = async (req: Request, res: Response): Promise<vo
           durationMinutes: duration,
           available: slots,
           booked: bookedWindows,
+          leaveClosed,
         })
       : [];
     const shownBooked = [...bookedWindows, ...absentWindows].sort(
@@ -280,7 +288,7 @@ export const getAvailableSlots = async (req: Request, res: Response): Promise<vo
     let emptyReason: string | undefined;
     if (slots.length === 0) {
       if (eligiblePros.length === 0) emptyReason = 'NO_ELIGIBLE_PROS';
-      else if (shownBooked.length > 0 && requiresPresentPros(date)) emptyReason = 'DAY_BOOKED';
+      else if (shownBooked.length > 0 && (leaveClosed || requiresPresentPros(date))) emptyReason = 'DAY_BOOKED';
       else if (eligiblePros.length < requiredProfessionals) emptyReason = 'INSUFFICIENT_PROS';
       else emptyReason = 'NO_CAPACITY';
     }

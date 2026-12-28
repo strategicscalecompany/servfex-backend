@@ -33,6 +33,7 @@ import {
   resolveRequiredProfessionals,
 } from './tag.eligibility';
 import { isPresentToday, requiresPresentPros, resetCrewChoiceFields } from './crew.presence';
+import { employeeIdsOnApprovedLeave, findApprovedLeaveCoveringDate } from './leave.service';
 
 export { DispatchError };
 
@@ -385,6 +386,15 @@ export async function offerToExpertInTx(tx: Tx, p: OfferParams): Promise<void> {
 
   await lockEmployee(tx, employee.id);
 
+  const leave = await findApprovedLeaveCoveringDate(employee.id, booking.scheduledDate);
+  if (leave) {
+    throw new DispatchError(
+      'EXPERT_ON_LEAVE',
+      `${employee.userName} is on leave from ${leave.startDateYmd} to ${leave.endDateYmd}`,
+      409
+    );
+  }
+
   const clash = await countActiveJobsInSlot(tx, employee.id, {
     scheduledDate: booking.scheduledDate,
     scheduledTimeSlot: booking.scheduledTimeSlot,
@@ -560,7 +570,8 @@ async function loadExpertCandidates(
     },
   });
 
-  const assignableExperts = experts.filter((e) => !e.bomUnavailableAt);
+  const onLeave = await employeeIdsOnApprovedLeave(experts.map((e) => e.id), booking.scheduledDate);
+  const assignableExperts = experts.filter((e) => !e.bomUnavailableAt && !onLeave.has(e.id));
   const expertIds = assignableExperts.map((e) => e.id);
   const [busyByExpert, previous] = await Promise.all([
     loadBusyByExpert(tx, expertIds, booking),
@@ -635,6 +646,7 @@ async function loadNearbyScoredExperts(
     }),
   ]);
   const excluded = new Set(previous.map((a) => a.employeeId));
+  const onLeave = await employeeIdsOnApprovedLeave(expertIds, booking.scheduledDate);
   const nameById = new Map<string, string>();
   const scoredInput: Array<Omit<ScoredExpertCandidate, 'score' | 'etaMinutes'> & { etaMinutes?: number | null }> = [];
 
@@ -643,7 +655,7 @@ async function loadNearbyScoredExperts(
       vendor.vendorServices.length === 0 || vendor.vendorServices.some((vs) => vs.serviceId === booking.serviceId);
     if (!offersService) continue;
     for (const expert of vendor.employees) {
-      if (expert.bomUnavailableAt) continue;
+      if (expert.bomUnavailableAt || onLeave.has(expert.id)) continue;
       nameById.set(expert.id, expert.user.name);
       const originLat = expert.lastLatitude ?? vendor.latitude;
       const originLng = expert.lastLongitude ?? vendor.longitude;
@@ -725,7 +737,7 @@ async function offerAutoPick(
     });
     return true;
   } catch (err) {
-    if (err instanceof DispatchError && (err.code === 'EXPERT_BUSY' || err.code === 'ASSIGNMENT_CONFLICT')) {
+    if (err instanceof DispatchError && (err.code === 'EXPERT_BUSY' || err.code === 'EXPERT_ON_LEAVE' || err.code === 'ASSIGNMENT_CONFLICT')) {
       return false;
     }
     throw err;
@@ -1820,7 +1832,7 @@ export async function autoReassignAfterStaleHubReschedule(
         where: { id: previousEmployeeId },
         select: { bomUnavailableAt: true, userId: true },
       });
-      if (previous && !previous.bomUnavailableAt) {
+      if (previous && !previous.bomUnavailableAt && !(await findApprovedLeaveCoveringDate(previousEmployeeId, booking.scheduledDate))) {
         await tx.booking.update({
           where: { id: bookingId },
           data: {

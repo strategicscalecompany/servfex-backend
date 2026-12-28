@@ -517,6 +517,9 @@ export async function markCrewAbsentAndMaybeSubstitute(params: {
     if (!eligible.includes(params.substituteEmployeeId)) {
       throw new Error('Substitute is not catalog-eligible or not checked in');
     }
+    if ((await employeeIdsOnApprovedLeave([params.substituteEmployeeId], booking.scheduledDate)).size > 0) {
+      throw new Error('Substitute professional is on leave');
+    }
 
     await prisma.bookingCrewMember.create({
       data: {

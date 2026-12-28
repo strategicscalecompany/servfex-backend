@@ -702,9 +702,12 @@ export async function listAbsentDayWindows(params: {
   available: SlotCandidate[];
   booked: SlotCandidate[];
   now?: Date;
+  leaveClosed?: boolean;
 }): Promise<SlotCandidate[]> {
   const now = params.now ?? new Date();
-  if (!requiresPresentPros(params.dateYmd, now)) return [];
+  if (!params.leaveClosed && !requiresPresentPros(params.dateYmd, now)) return [];
+  const today = ymdInBookingTz(now);
+  if (params.dateYmd < today) return [];
   const { dayStart, finishBy } = await resolveDayBounds({
     vendorId: params.vendorId,
     categoryId: params.categoryId,
@@ -714,9 +717,12 @@ export async function listAbsentDayWindows(params: {
   const stepMs = SLOT_STEP_MINUTES * 60 * 1000;
   const durationMs = Math.max(1, params.durationMinutes) * 60 * 1000;
   const blockMs = Math.max(stepMs, Math.ceil(durationMs / stepMs) * stepMs);
-  let t = Math.ceil(now.getTime() / stepMs) * stepMs;
-  if (t <= now.getTime()) t += stepMs;
-  t = Math.max(dayStart.getTime(), t);
+  let t = dayStart.getTime();
+  if (params.dateYmd === today) {
+    let next = Math.ceil(now.getTime() / stepMs) * stepMs;
+    if (next <= now.getTime()) next += stepMs;
+    t = Math.max(t, next);
+  }
 
   const openStarts = params.available.map((s) => s.startAt.getTime());
   const out: SlotCandidate[] = [];

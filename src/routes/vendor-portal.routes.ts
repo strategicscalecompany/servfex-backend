@@ -148,6 +148,7 @@ import {
 } from '../controllers/sales-visit.controller';
 import { requireHubContext } from '../middleware/hubContext';
 import {
+  getEmployeeMonthAttendanceSummary,
   getHubLeaveRequests,
   getMyLeaveRequests,
   getMyMonthAttendanceSummary,
@@ -278,10 +279,15 @@ router.post('/me/hub-location', validate(locationPingSchema), postHubLocation);
 router.get('/me/month-attendance', getMyMonthAttendanceSummary);
 router.get('/me/leave-requests', getMyLeaveRequests);
 router.post('/me/leave-requests', validate(requestLeaveSchema), postLeaveRequest);
-router.get('/leave-requests', requireRole('OPERATIONS_MANAGER'), getHubLeaveRequests);
+router.get('/leave-requests', requireRole('OPERATIONS_MANAGER', 'VENDOR'), getHubLeaveRequests);
+router.get(
+  '/employees/:id/month-attendance',
+  requireRole('OPERATIONS_MANAGER', 'VENDOR'),
+  getEmployeeMonthAttendanceSummary
+);
 router.post(
   '/leave-requests/:id/review',
-  requireRole('OPERATIONS_MANAGER'),
+  requireRole('OPERATIONS_MANAGER', 'VENDOR'),
   validate(reviewLeaveSchema),
   postReviewLeaveRequest
 );

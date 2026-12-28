@@ -556,6 +556,173 @@ export async function sweepCrewPresence(now: Date = new Date()): Promise<number>
   return processed;
 }
 
+export async function bookingsAffectedByLeave(employeeId: string, startYmd: string, endYmd: string) {
+  const today = ymdInBookingTz();
+  const from = startYmd > today ? startYmd : today;
+  if (endYmd < from) return [];
+  return prisma.booking.findMany({
+    where: {
+      scheduledDate: { gte: from, lte: endYmd },
+      status: { in: [...OPEN_STATUSES] },
+      OR: [{ employeeId }, { helperEmployeeId: employeeId }, { extraCrewEmployeeIds: { has: employeeId } }],
+    },
+    select: TEAM_BOOKING_SELECT,
+    orderBy: { scheduledStartAt: 'asc' },
+  });
+}
+
+/** Moves a professional's upcoming jobs off their approved leave days. */
+export async function releaseJobsForLeave(params: {
+  employeeId: string;
+  employeeName: string;
+  startYmd: string;
+  endYmd: string;
+  actorUserId: string;
+  actorRole: 'VENDOR' | 'OPERATIONS_MANAGER';
+}): Promise<{ moved: number; unassigned: number }> {
+  const now = new Date();
+  const jobs = await bookingsAffectedByLeave(params.employeeId, params.startYmd, params.endYmd);
+  const handled = new Set<string>();
+  let moved = 0;
+  let unassigned = 0;
+
+  for (const job of jobs) {
+    if (handled.has(job.id) || !job.employeeId) continue;
+    try {
+      if (job.employeeId !== params.employeeId) {
+        const leadId = job.employeeId;
+        const visitIds = await visitIdsFor(job.id, leadId);
+        const crewJobs = await loadCrewJobs(prisma, visitIds, leadId);
+        await prisma.$transaction(async (tx) => {
+          if (crewJobs.length) {
+            for (const c of crewJobs) await resetCrewChoiceInTx(tx, c.id);
+          } else {
+            await tx.booking.update({ where: { id: job.id }, data: resetCrewChoiceFields(1) });
+            await tx.bookingCrewMember.deleteMany({ where: { bookingId: job.id, employeeId: params.employeeId } });
+          }
+        });
+        crewJobs.forEach((c) => handled.add(c.id));
+        handled.add(job.id);
+        const lead = await prisma.employeeProfile.findUnique({ where: { id: leadId }, select: { userId: true } });
+        if (lead) {
+          void notifyUsers([lead.userId], `Choose your team again #${job.bookingNumber}`,
+            `${params.employeeName} is on leave. Pick another teammate or go without a team.`,
+            { bookingId: job.id, type: 'booking:updated' });
+        }
+        void emitBookingRefresh(job.id, { reason: 'CREW_RESET' });
+        continue;
+      }
+
+      const visitIds = await visitIdsFor(job.id, params.employeeId);
+      visitIds.forEach((id) => handled.add(id));
+      const visit = await prisma.booking.findMany({
+        where: { id: { in: visitIds }, employeeId: params.employeeId, status: { in: [...OPEN_STATUSES] } },
+        select: TEAM_BOOKING_SELECT,
+      });
+      if (visit.length === 0) continue;
+
+      let replacement: string | undefined;
+      let startAt: Date | null = null;
+      let endAt: Date | null = null;
+      if (job.vendorId && job.scheduledStartAt && job.scheduledEndAt) {
+        startAt = new Date(Math.min(...visit.map((v) => v.scheduledStartAt?.getTime() || job.scheduledStartAt!.getTime())));
+        endAt = new Date(Math.max(...visit.map((v) => v.scheduledEndAt?.getTime() || job.scheduledEndAt!.getTime())));
+        const eligibleSets = await Promise.all(visit.map(async (v) => new Set(await eligibleFor(v))));
+        const ranked = await pickCrewForSlot({
+          vendorId: job.vendorId,
+          categoryId: job.service.categoryId,
+          subCategoryId: job.service.subCategoryId,
+          packageId: job.packageId,
+          startAt,
+          endAt,
+          required: 20,
+          excludeBookingId: job.id,
+        });
+        replacement = ranked.find((id) => id !== params.employeeId && eligibleSets.every((s) => s.has(id)));
+      }
+
+      const nextId = await prisma.$transaction(async (tx) => {
+        let target = replacement || null;
+        if (target && startAt && endAt) {
+          await tx.employeeProfile.update({ where: { id: target }, data: { lastAssignedAt: now } });
+          const busy = await busyEmployeeIdSet(tx, [target], startAt, endAt, visitIds);
+          if (busy.has(target)) target = null;
+        }
+        const nextStatus = target ? 'ASSIGNED' : 'PENDING';
+        for (const v of visit) {
+          const flipped = await tx.booking.updateMany({
+            where: { id: v.id, employeeId: params.employeeId, status: { in: [...OPEN_STATUSES] } },
+            data: {
+              employeeId: target,
+              status: nextStatus,
+              assignmentMethod: target ? 'AUTO' : null,
+              assignedAt: target ? now : null,
+              acceptedAt: null,
+              dispatchDueAt: null,
+              ...resetCrewChoiceFields(v.crewChoice ? v.requiredProfessionals : 1),
+            },
+          });
+          if (flipped.count !== 1) throw new DispatchError('ASSIGNMENT_CONFLICT', 'Booking changed', 409);
+          await tx.bookingCrewMember.deleteMany({ where: { bookingId: v.id } });
+          await tx.bookingAssignment.updateMany({
+            where: { bookingId: v.id, status: { in: ['OFFERED', 'ACCEPTED'] } },
+            data: { status: 'CANCELLED', respondedAt: now },
+          });
+          if (target) {
+            await tx.bookingCrewMember.create({
+              data: { bookingId: v.id, employeeId: target, role: CrewMemberRole.LEAD, status: CrewMemberStatus.ASSIGNED },
+            });
+            await tx.bookingAssignment.create({
+              data: {
+                bookingId: v.id, employeeId: target, method: 'AUTO', status: 'OFFERED',
+                assignedBy: 'SYSTEM', reason: 'Reassigned because the previous professional is on leave', offeredAt: now,
+              },
+            });
+          }
+          await tx.bookingStatusHistory.create({
+            data: {
+              bookingId: v.id, oldStatus: v.status, newStatus: nextStatus,
+              changedBy: params.actorUserId, changedByRole: params.actorRole,
+              reason: target
+                ? `Reassigned because ${params.employeeName} is on leave`
+                : `Unassigned because ${params.employeeName} is on leave and nobody else is free`,
+            },
+          });
+        }
+        return target;
+      }, { maxWait: 10000, timeout: 20000 });
+
+      if (nextId) {
+        moved += visit.length;
+        const next = await prisma.employeeProfile.findUnique({ where: { id: nextId }, select: { userId: true } });
+        if (next) {
+          emitUserEvent('booking:assignment', { bookingId: job.id, reason: 'EXPERT_AUTO_ASSIGNED' }, [next.userId]);
+          void notifyUsers([next.userId], `New job #${job.bookingNumber}`,
+            `${job.service.name} on ${job.scheduledDate} was assigned to you.`, { bookingId: job.id, type: 'booking:assignment' });
+        }
+      } else {
+        unassigned += visit.length;
+        if (job.vendorId) {
+          const vendor = await prisma.vendorProfile.findUnique({
+            where: { id: job.vendorId },
+            select: { userId: true, companyName: true, warehouseName: true },
+          });
+          const targets = await hubOpsUserIds(job.vendorId, vendor);
+          if (targets.length) {
+            void notifyUsers(targets, `Needs a professional #${job.bookingNumber}`,
+              `${params.employeeName} is on leave on ${job.scheduledDate} and nobody else is free. Reschedule or assign this booking.`,
+              { type: 'attendance:crew_shortfall', bookingId: job.id });
+          }
+        }
+      }
+      for (const v of visit) void emitBookingRefresh(v.id, { reason: 'EXPERT_AUTO_ASSIGNED' });
+    } catch (err) {
+      logger.warn({ err, bookingId: job.id }, 'Could not release booking for approved leave');
+    }
+  }
+  return { moved, unassigned };
+}
+
 async function hubOpsUserIds(
   vendorId: string,
   vendor: { userId: string | null; companyName: string; warehouseName: string | null } | null
