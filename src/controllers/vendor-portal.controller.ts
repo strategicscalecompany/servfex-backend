@@ -2084,7 +2084,13 @@ export const getManagerHubBoard = async (req: Request, res: Response): Promise<v
       completionOtpVerifiedAt: true,
       onTheWayAt: true,
       arrivedAt: true,
-      service: { select: { name: true } },
+      service: {
+        select: {
+          name: true,
+          category: { select: { name: true } },
+          subCategory: { select: { name: true } },
+        },
+      },
       package: { select: { name: true } },
       cartGroupId: true,
       visitChainPrimaryId: true,
@@ -2339,6 +2345,8 @@ export const getManagerHubBoard = async (req: Request, res: Response): Promise<v
         scheduledTimeSlot: b.scheduledTimeSlot,
         serviceName: b.package?.name || b.service?.name || 'Service',
         packageName: b.package?.name || '',
+        categoryName: b.service?.category?.name || '',
+        subCategoryName: b.service?.subCategory?.name || b.service?.name || '',
         customerName: b.customer?.user?.name || '',
         customerPhone: b.customer?.user?.phone || '',
         customerEmail: b.customer?.user?.email || '',
