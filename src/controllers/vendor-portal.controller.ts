@@ -2082,6 +2082,8 @@ export const getManagerHubBoard = async (req: Request, res: Response): Promise<v
       qrVerifiedAt: true,
       completionOtpToken: true,
       completionOtpVerifiedAt: true,
+      onTheWayAt: true,
+      arrivedAt: true,
       service: { select: { name: true } },
       package: { select: { name: true } },
       cartGroupId: true,
@@ -2351,6 +2353,9 @@ export const getManagerHubBoard = async (req: Request, res: Response): Promise<v
         totalAmount: b.totalAmount,
         employeeName: b.employee?.user?.name || '',
         ...managerOngoingPins(b),
+        onTheWayAt: b.onTheWayAt,
+        arrivedAt: b.arrivedAt,
+        workStartedAt: b.qrVerifiedAt,
         pastJobGrace: Boolean(pastGrace),
         scheduleDayExpired:
           settled || st === 'ON_HOLD' || !hasScheduleDay
