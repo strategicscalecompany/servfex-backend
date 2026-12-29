@@ -59,7 +59,11 @@ async function pruneInvalidTokens(tokens: string[]): Promise<void> {
   });
 }
 
-async function sendToTokenList(tokens: string[], payload: PushPayload): Promise<number> {
+async function sendToTokenList(
+  tokens: string[],
+  payload: PushPayload,
+  recipientByToken?: Map<string, string>
+): Promise<number> {
   if (tokens.length === 0) return 0;
   if (!isFirebaseConfigured()) {
     logger.warn('Skipping FCM send: Firebase Admin is not configured');
@@ -85,13 +89,20 @@ async function sendToTokenList(tokens: string[], payload: PushPayload): Promise<
       // Data-only so Android always delivers to the app, which records the inbox item
       // and shows the tray notification. A notification payload skips onMessageReceived
       // while the app is backgrounded, so the tray badge appears with an empty inbox.
-      const response = await messaging.sendEachForMulticast({
-        tokens: batch,
-        data,
-        android: {
-          priority: 'high',
-        },
-      });
+      const android = { priority: 'high' as const };
+      const response = recipientByToken
+        ? await messaging.sendEach(
+            batch.map((token) => ({
+              token,
+              data: { ...data, recipientUserId: recipientByToken.get(token) || '' },
+              android,
+            }))
+          )
+        : await messaging.sendEachForMulticast({
+            tokens: batch,
+            data,
+            android,
+          });
       delivered += response.successCount;
       response.responses.forEach((result, index) => {
         if (result.success) return;
@@ -121,12 +132,14 @@ export async function sendPushToUserIds(
 
   const rows = await prisma.devicePushToken.findMany({
     where: { userId: { in: uniqueUserIds } },
-    select: { token: true },
+    select: { token: true, userId: true },
   });
 
+  // Recipient id lets a device drop pushes queued for a previously signed-in account.
   return sendToTokenList(
     rows.map((row) => row.token),
-    payload
+    payload,
+    new Map(rows.map((row) => [row.token, row.userId]))
   );
 }
 
