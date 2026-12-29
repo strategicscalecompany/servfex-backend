@@ -154,6 +154,7 @@ import {
   getMyMonthAttendanceSummary,
   postLeaveRequest,
   postReviewLeaveRequest,
+  postRevokeLeaveRequest,
   requestLeaveSchema,
   reviewLeaveSchema,
 } from '../controllers/leave.controller';
@@ -290,6 +291,11 @@ router.post(
   requireRole('OPERATIONS_MANAGER', 'VENDOR'),
   validate(reviewLeaveSchema),
   postReviewLeaveRequest
+);
+router.post(
+  '/leave-requests/:id/revoke',
+  requireRole('OPERATIONS_MANAGER', 'VENDOR'),
+  postRevokeLeaveRequest
 );
 router.patch('/me/availability', validate(availabilitySchema), updateMyAvailability);
 router.patch('/me/upi', validate(upiSchema), updateMyUpi);

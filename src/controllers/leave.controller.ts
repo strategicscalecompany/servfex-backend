@@ -9,6 +9,7 @@ import {
   listMyLeaveRequests,
   requestLeave,
   reviewLeaveRequest,
+  revokeLeaveRequest,
 } from '../services/leave.service';
 
 function handleDispatchError(res: Response, err: unknown): boolean {
@@ -85,6 +86,19 @@ export const getHubLeaveRequests = async (req: Request, res: Response): Promise<
     const employeeId = typeof req.query.employeeId === 'string' ? req.query.employeeId : undefined;
     const leaves = await listHubLeaveRequests(req.user!.userId, status, employeeId);
     sendSuccess(res, { leaves });
+  } catch (err: any) {
+    if (handleDispatchError(res, err)) return;
+    sendError(res, 'INTERNAL_SERVER_ERROR', err.message, 500);
+  }
+};
+
+export const postRevokeLeaveRequest = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const leave = await revokeLeaveRequest({
+      managerUserId: req.user!.userId,
+      leaveRequestId: String(req.params.id),
+    });
+    sendSuccess(res, { leave });
   } catch (err: any) {
     if (handleDispatchError(res, err)) return;
     sendError(res, 'INTERNAL_SERVER_ERROR', err.message, 500);

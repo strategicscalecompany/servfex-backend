@@ -572,6 +572,88 @@ export async function reviewLeaveRequest(params: {
   return { ...serializeLeaveRequest(updated), movedBookings: released.moved, unassignedBookings: released.unassigned };
 }
 
+/**
+ * Cancels an approved leave that still covers today or a future day.
+ * Slot capacity reads APPROVED leave by date, so cancelling it puts the professional back in the pool.
+ * Bookings already moved during approval stay where they are.
+ */
+export async function revokeLeaveRequest(params: {
+  managerUserId: string;
+  leaveRequestId: string;
+}) {
+  const reviewer = await resolveLeaveReviewer(params.managerUserId);
+  const leave = await prisma.leaveRequest.findUnique({
+    where: { id: params.leaveRequestId },
+    include: {
+      employee: {
+        select: {
+          id: true,
+          userId: true,
+          user: { select: { name: true } },
+        },
+      },
+    },
+  });
+  if (!leave || !reviewer.hubIds.includes(leave.vendorId)) {
+    throw new DispatchError('NOT_FOUND', 'Leave request not found', 404);
+  }
+  if (leave.status !== LeaveRequestStatus.APPROVED) {
+    throw new DispatchError('INVALID_STATE', 'Only approved leave can be revoked', 409);
+  }
+
+  const now = new Date();
+  const today = ymdInBookingTz(now);
+  if (leave.endDateYmd < today) {
+    throw new DispatchError('LEAVE_ENDED', 'This leave has already ended', 409);
+  }
+
+  const updated = await prisma.$transaction(async (tx) => {
+    const claimed = await tx.leaveRequest.updateMany({
+      where: { id: leave.id, status: LeaveRequestStatus.APPROVED },
+      data: { status: LeaveRequestStatus.CANCELLED },
+    });
+    if (claimed.count !== 1) {
+      throw new DispatchError('INVALID_STATE', 'This leave was just updated by someone else', 409);
+    }
+
+    const fromYmd = leave.startDateYmd > today ? leave.startDateYmd : today;
+    const days = await tx.attendanceDay.findMany({
+      where: {
+        employeeId: leave.employeeId,
+        dateYmd: { gte: fromYmd, lte: leave.endDateYmd },
+        status: AttendanceDayStatus.LEAVE,
+      },
+      select: { id: true, checkInAt: true },
+    });
+    for (const day of days) {
+      if (day.checkInAt) {
+        await tx.attendanceDay.update({
+          where: { id: day.id },
+          data: { status: AttendanceDayStatus.PRESENT },
+        });
+      } else {
+        await tx.attendanceDay.delete({ where: { id: day.id } });
+      }
+    }
+
+    return tx.leaveRequest.findUniqueOrThrow({
+      where: { id: leave.id },
+      include: {
+        employee: { select: { phone: true, user: { select: { name: true, phone: true } } } },
+      },
+    });
+  }, { maxWait: 10000, timeout: 30000 });
+
+  void notifyUsers(
+    [leave.employee.userId],
+    'Leave revoked',
+    `${reviewer.label} revoked your leave ${leave.startDateYmd} → ${leave.endDateYmd}. You can check in, and slots for those dates are open again.`,
+    { type: 'attendance:leave_review', leaveRequestId: leave.id, status: 'CANCELLED' }
+  );
+
+  return serializeLeaveRequest(updated);
+}
+
 export async function getMyMonthAttendance(userId: string, monthYmd?: string) {
   const profile = await loadEmployeeForLeave(userId);
   return buildMonthAttendance(profile, monthYmd, true);
