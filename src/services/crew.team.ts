@@ -723,6 +723,227 @@ export async function releaseJobsForLeave(params: {
   return { moved, unassigned };
 }
 
+const LEAD_CHANGE_STATUSES = ['ASSIGNED', 'ACCEPTED'] as const;
+
+async function leadChangeActor(userId: string) {
+  const user = await prisma.user.findUnique({
+    where: { id: userId },
+    select: {
+      role: true,
+      vendorProfile: { select: { id: true } },
+      managerProfile: { select: { vendorId: true, kind: true, zone: true } },
+    },
+  });
+  if (user?.role === 'VENDOR' && user.vendorProfile) {
+    return { hubIds: [user.vendorProfile.id], role: 'VENDOR' as const };
+  }
+  const manager = user?.managerProfile;
+  if (user?.role !== 'OPERATIONS_MANAGER' || manager?.kind !== 'OPERATIONS') {
+    throw new DispatchError('FORBIDDEN', 'Only the hub partner or BOM can change the lead', 403);
+  }
+  const hubIds = new Set<string>();
+  if (manager.vendorId) hubIds.add(manager.vendorId);
+  const parts = String(manager.zone || '').split(',').map((p) => p.trim().toLowerCase()).filter(Boolean);
+  if (parts.length) {
+    const vendors = await prisma.vendorProfile.findMany({ select: { id: true, companyName: true, warehouseName: true } });
+    for (const v of vendors) {
+      const keys = [v.id, v.companyName, v.warehouseName].filter(Boolean).map((k) => String(k).trim().toLowerCase());
+      if (keys.some((k) => parts.includes(k))) hubIds.add(v.id);
+    }
+  }
+  if (hubIds.size === 0) throw new DispatchError('FORBIDDEN', 'No hub assigned to you', 403);
+  return { hubIds: [...hubIds], role: 'OPERATIONS_MANAGER' as const };
+}
+
+async function loadLeadChangeBooking(userId: string, bookingId: string) {
+  const actor = await leadChangeActor(userId);
+  const booking = await prisma.booking.findUnique({
+    where: { id: bookingId },
+    select: {
+      ...TEAM_BOOKING_SELECT,
+      employee: { select: { userId: true, user: { select: { name: true } } } },
+    },
+  });
+  if (!booking || !booking.vendorId || !actor.hubIds.includes(booking.vendorId)) {
+    throw new DispatchError('NOT_FOUND', 'Order not found', 404);
+  }
+  if (!(LEAD_CHANGE_STATUSES as readonly string[]).includes(booking.status)) {
+    throw new DispatchError('CANNOT_CHANGE_LEAD', 'The lead can be changed only before the journey starts', 409);
+  }
+  if (!booking.employeeId) {
+    throw new DispatchError('NO_LEAD', 'Assign a lead before changing them', 409);
+  }
+  if (!booking.crewChoice && booking.requiredProfessionals <= 1) {
+    throw new DispatchError('CREW_NOT_REQUIRED', 'This booking does not use a team lead', 409);
+  }
+  return { actor, booking };
+}
+
+async function leadChangeJobs(bookingId: string, leadId: string) {
+  const visitIds = await visitIdsFor(bookingId, leadId);
+  const jobs = await prisma.booking.findMany({
+    where: { id: { in: visitIds }, employeeId: leadId, status: { in: [...LEAD_CHANGE_STATUSES] } },
+    select: TEAM_BOOKING_SELECT,
+  });
+  return jobs.length ? jobs : [];
+}
+
+export async function listLeadOptions(userId: string, bookingId: string) {
+  const { booking } = await loadLeadChangeBooking(userId, bookingId);
+  const jobs = await leadChangeJobs(booking.id, booking.employeeId!);
+  const scope = jobs.length ? jobs : [booking];
+  let eligible: string[] | null = null;
+  for (const job of scope) {
+    const ids = await eligibleFor(job);
+    eligible = eligible == null ? ids : eligible.filter((id) => ids.includes(id));
+  }
+  const ids = [...new Set(eligible || [])];
+  const onLeave = await employeeIdsOnApprovedLeave(ids, booking.scheduledDate);
+  const rows = ids.length
+    ? await prisma.employeeProfile.findMany({
+        where: { id: { in: ids }, vendorId: booking.vendorId!, expertKind: 'SERVICE_PROFESSIONAL' },
+        select: {
+          id: true,
+          hubCheckedInAt: true,
+          bomUnavailableAt: true,
+          user: { select: { name: true, phone: true, status: true, deletedAt: true } },
+        },
+      })
+    : [];
+  const excludeIds = scope.map((j) => j.id);
+  const busy = new Set<string>();
+  for (const job of scope) {
+    if (!job.scheduledStartAt || !job.scheduledEndAt) continue;
+    const taken = await busyEmployeeIdSet(
+      prisma,
+      rows.map((r) => r.id),
+      job.scheduledStartAt,
+      job.scheduledEndAt,
+      excludeIds
+    );
+    taken.forEach((id) => busy.add(id));
+  }
+  const options = rows
+    .filter((r) => !r.bomUnavailableAt && !onLeave.has(r.id) && r.user.status === 'ACTIVE' && !r.user.deletedAt)
+    .map((r) => ({
+      id: r.id,
+      name: r.user.name || 'Professional',
+      phone: r.user.phone || '',
+      isCurrent: r.id === booking.employeeId,
+      isBusy: busy.has(r.id) && r.id !== booking.employeeId,
+      checkedIn: isPresentToday(r.hubCheckedInAt),
+    }))
+    .sort((a, b) => Number(b.isCurrent) - Number(a.isCurrent) || a.name.localeCompare(b.name));
+  return {
+    currentEmployeeId: booking.employeeId,
+    currentName: booking.employee?.user?.name || 'Lead',
+    options,
+  };
+}
+
+export async function changeBookingLead(userId: string, bookingId: string, employeeId: string) {
+  const { actor, booking } = await loadLeadChangeBooking(userId, bookingId);
+  if (employeeId === booking.employeeId) {
+    return { changed: false };
+  }
+  const jobs = await leadChangeJobs(booking.id, booking.employeeId!);
+  if (jobs.length === 0) {
+    throw new DispatchError('CANNOT_CHANGE_LEAD', 'The lead can be changed only before the journey starts', 409);
+  }
+  const next = await prisma.employeeProfile.findFirst({
+    where: { id: employeeId, vendorId: booking.vendorId! },
+    select: {
+      id: true,
+      userId: true,
+      expertKind: true,
+      bomUnavailableAt: true,
+      user: { select: { name: true, status: true, deletedAt: true } },
+    },
+  });
+  if (!next || next.user.status !== 'ACTIVE' || next.user.deletedAt) {
+    throw new DispatchError('EXPERT_NOT_IN_WAREHOUSE', 'That professional is not on this hub', 400);
+  }
+  if (next.expertKind === 'SALES_MANAGER' || next.bomUnavailableAt) {
+    throw new DispatchError('EXPERT_NOT_ELIGIBLE', `${next.user.name} cannot lead this job`, 409);
+  }
+  const onLeave = await employeeIdsOnApprovedLeave([next.id], booking.scheduledDate);
+  if (onLeave.has(next.id)) {
+    throw new DispatchError('EXPERT_ON_LEAVE', `${next.user.name} is on leave on this date`, 409);
+  }
+  for (const job of jobs) {
+    const eligible = await eligibleFor(job);
+    if (!eligible.includes(next.id)) {
+      throw new DispatchError('EXPERT_NOT_ELIGIBLE', `${next.user.name} is not assigned to this service`, 400);
+    }
+  }
+
+  const previousLeadId = booking.employeeId!;
+  const previousTeammates = [...new Set(jobs.flatMap(teammatesOf))];
+  const excludeIds = jobs.map((j) => j.id);
+  const now = new Date();
+
+  await prisma.$transaction(async (tx) => {
+    for (const job of jobs) {
+      if (job.scheduledStartAt && job.scheduledEndAt) {
+        const busy = await busyEmployeeIdSet(tx, [next.id], job.scheduledStartAt, job.scheduledEndAt, excludeIds);
+        if (busy.has(next.id)) {
+          throw new DispatchError('EXPERT_BUSY', `${next.user.name} already has a job overlapping this time`, 409);
+        }
+      }
+      const moved = await tx.booking.updateMany({
+        where: { id: job.id, employeeId: previousLeadId, status: { in: [...LEAD_CHANGE_STATUSES] } },
+        data: {
+          employeeId: next.id,
+          assignedAt: now,
+          ...resetCrewChoiceFields(job.requiredProfessionals),
+        },
+      });
+      if (moved.count !== 1) {
+        throw new DispatchError('ASSIGNMENT_CONFLICT', 'This booking changed. Please refresh.', 409);
+      }
+      await tx.bookingCrewMember.deleteMany({ where: { bookingId: job.id } });
+      await tx.bookingCrewMember.create({
+        data: { bookingId: job.id, employeeId: next.id, role: CrewMemberRole.LEAD, status: CrewMemberStatus.ASSIGNED },
+      });
+      await tx.bookingStatusHistory.create({
+        data: {
+          bookingId: job.id,
+          oldStatus: job.status,
+          newStatus: job.status,
+          changedBy: userId,
+          changedByRole: actor.role,
+          reason: `Lead changed to ${next.user.name}. The new lead will choose a partner or go alone.`,
+        },
+      });
+    }
+  }, { maxWait: 10000, timeout: 20000 });
+
+  const previousRows = await prisma.employeeProfile.findMany({
+    where: { id: { in: [previousLeadId, ...previousTeammates] } },
+    select: { userId: true },
+  });
+  const previousUserIds = previousRows.map((r) => r.userId).filter((id) => id !== next.userId);
+  if (previousUserIds.length) {
+    void notifyUsers(
+      previousUserIds,
+      `Lead changed #${booking.bookingNumber}`,
+      `${next.user.name} is now the lead for ${booking.service.name}.`,
+      { bookingId: booking.id, type: 'booking:updated' }
+    );
+  }
+  void notifyUsers(
+    [next.userId],
+    `You are the lead #${booking.bookingNumber}`,
+    `Choose a partner for ${booking.service.name}, or go alone.`,
+    { bookingId: booking.id, type: 'booking:assignment' }
+  );
+  emitUserEvent('booking:assignment', { bookingId: booking.id, reason: 'LEAD_CHANGED' }, [next.userId]);
+  for (const job of jobs) {
+    void emitBookingRefresh(job.id, { reason: 'LEAD_CHANGED', extraUserIds: previousUserIds });
+  }
+  return { changed: true };
+}
+
 async function hubOpsUserIds(
   vendorId: string,
   vendor: { userId: string | null; companyName: string; warehouseName: string | null } | null

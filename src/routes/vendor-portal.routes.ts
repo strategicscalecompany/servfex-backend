@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { chooseCrewSchema, getOrderCrew, postOrderCrew } from '../controllers/crew-team.controller';
+import { changeLeadSchema, chooseCrewSchema, getLeadOptions, getOrderCrew, postChangeLead, postOrderCrew } from '../controllers/crew-team.controller';
 import { authenticate, requireRole } from '../middleware/auth';
 import { validate } from '../middleware/validate';
 import { generateCallToken } from '../controllers/call.controller';
@@ -250,6 +250,8 @@ router.post('/orders/:id/hold', requireRole('OPERATIONS_MANAGER'), holdHubOrder)
 router.post('/orders/:id/edit-packages', validate(hubEditOrderPackagesSchema), editHubOrderPackages);
 router.get('/orders/:id/crew', getOrderCrew);
 router.post('/orders/:id/crew', validate(chooseCrewSchema), postOrderCrew);
+router.get('/orders/:id/lead-options', requireRole('OPERATIONS_MANAGER', 'VENDOR'), getLeadOptions);
+router.post('/orders/:id/change-lead', requireRole('OPERATIONS_MANAGER', 'VENDOR'), validate(changeLeadSchema), postChangeLead);
 router.patch('/orders/:id/status', validate(updateOrderStatusSchema), updateOrderStatus);
 router.post('/orders/:id/status', validate(updateOrderStatusSchema), updateOrderStatus);
 router.post('/orders/:id/verify-otp', validate(verifyOrderQrSchema), verifyOrderOtp);
