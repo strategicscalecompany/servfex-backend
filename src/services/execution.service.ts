@@ -1385,8 +1385,18 @@ export async function hubCheckIn(
   }
   const statusRow = await prisma.employeeProfile.findUnique({
     where: { userId },
-    select: { user: { select: { status: true } } },
+    select: {
+      partnerSuspendedAt: true,
+      terminationDueAt: true,
+      user: { select: { status: true } },
+    },
   });
+  if (statusRow?.terminationDueAt) {
+    throw new DispatchError('ACCOUNT_TERMINATING', 'Your account is in a 90-day termination period. Contact your hub partner.', 403);
+  }
+  if (statusRow?.partnerSuspendedAt) {
+    throw new DispatchError('ACCOUNT_SUSPENDED', 'Your account is suspended by the hub. Contact your hub partner.', 403);
+  }
   if (statusRow?.user.status === 'SUSPENDED') {
     return requestLateHubCheckIn(userId, latitude, longitude, selfieImage, equipmentImages);
   }
@@ -1574,6 +1584,8 @@ export async function requestLateHubCheckIn(
       workRadiusMeters: true,
       hubCheckedInAt: true,
       lateCheckInRequestedAt: true,
+      partnerSuspendedAt: true,
+      terminationDueAt: true,
       user: { select: { name: true, status: true } },
       vendor: {
         select: {
@@ -1591,6 +1603,12 @@ export async function requestLateHubCheckIn(
     },
   });
   if (!profile) throw new DispatchError('FORBIDDEN', 'Only Working Professionals and Sales Managers can request late check-in', 403);
+  if (profile.terminationDueAt) {
+    throw new DispatchError('ACCOUNT_TERMINATING', 'Your account is in a 90-day termination period. Contact your hub partner.', 403);
+  }
+  if (profile.partnerSuspendedAt) {
+    throw new DispatchError('ACCOUNT_SUSPENDED', 'Your account is suspended by the hub. Contact your hub partner.', 403);
+  }
   const suspended = profile.user.status === 'SUSPENDED';
   if (profile.hubCheckedInAt) {
     return getHubAttendanceStatus(userId);
@@ -1934,6 +1952,8 @@ export async function homForceHubCheckIn(actorUserId: string, employeeProfileId:
       lastLocationAt: true,
       lastHubCheckInSelfieUrl: true,
       lastHubCheckInEquipmentUrls: true,
+      partnerSuspendedAt: true,
+      terminationDueAt: true,
       user: { select: { name: true, status: true } },
       vendor: {
         select: {
@@ -1944,6 +1964,12 @@ export async function homForceHubCheckIn(actorUserId: string, employeeProfileId:
     },
   });
   if (!profile) throw new DispatchError('NOT_FOUND', 'Professional not found', 404);
+  if (profile.terminationDueAt) {
+    throw new DispatchError('ACCOUNT_TERMINATING', 'This professional is in the 90-day termination period and cannot be checked in.', 409);
+  }
+  if (profile.partnerSuspendedAt) {
+    throw new DispatchError('ACCOUNT_SUSPENDED', 'This professional is suspended by the hub and cannot be checked in.', 409);
+  }
 
   if (profile.hubCheckedInAt) {
     return getHubAttendanceStatus(profile.userId);
@@ -2000,7 +2026,7 @@ export async function homForceHubCheckIn(actorUserId: string, employeeProfileId:
     }),
     prisma.user.update({
       where: { id: profile.userId },
-      data: { status: 'ACTIVE' },
+      data: { status: profile.partnerSuspendedAt || profile.terminationDueAt ? 'SUSPENDED' : 'ACTIVE' },
     }),
   ]);
   await recordAttendanceCheckIn({
@@ -2060,6 +2086,8 @@ export async function setBomEmployeeAvailability(
       vendorId: true,
       expertKind: true,
       hubCheckedInAt: true,
+      partnerSuspendedAt: true,
+      terminationDueAt: true,
       user: { select: { name: true, status: true } },
     },
   });
@@ -2094,7 +2122,7 @@ export async function setBomEmployeeAvailability(
           }),
           prisma.user.update({
             where: { id: profile.userId },
-            data: { status: 'ACTIVE' },
+            data: { status: profile.partnerSuspendedAt || profile.terminationDueAt ? 'SUSPENDED' : 'ACTIVE' },
           }),
         ])
       )[0]

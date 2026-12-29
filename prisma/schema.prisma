@@ -431,6 +431,10 @@ model EmployeeProfile {
   lastLatitude   Float?
   lastLongitude  Float?
   lastLocationAt DateTime?
+  /// Set when the hub partner or BOM suspends this professional. Cleared on unsuspend.
+  partnerSuspendedAt DateTime?
+  /// When set, the account is terminated after this time (90-day notice).
+  terminationDueAt DateTime?
   upiId          String?
   createdAt      DateTime        @default(now())
   updatedAt      DateTime        @updatedAt

@@ -4617,6 +4617,11 @@ export const getVendorEmployees = async (req: Request, res: Response): Promise<v
             lateCheckInRequested: Boolean(emp.lateCheckInRequestedAt) && !checkedIn,
             earlyCheckoutRequested: Boolean(emp.earlyCheckoutRequestedAt) && checkedIn && !emp.bomCheckoutUnlockedAt,
             isSuspended: suspended,
+            partnerSuspended: Boolean((emp as { partnerSuspendedAt?: Date | null }).partnerSuspendedAt),
+            terminationDueAt: (emp as { terminationDueAt?: Date | null }).terminationDueAt || null,
+            terminationDaysLeft: (emp as { terminationDueAt?: Date | null }).terminationDueAt
+              ? Math.max(0, Math.ceil((((emp as { terminationDueAt?: Date | null }).terminationDueAt as Date).getTime() - Date.now()) / 86400000))
+              : null,
             isAbsent: isAbsentAfterNoon(checkedIn),
             hasAttendanceRedFlag: hasAttendanceRedFlag({
               lateWorkerFlaggedAt: emp.lateWorkerFlaggedAt,
@@ -5154,6 +5159,47 @@ export const updateVendorEmployee = async (req: Request, res: Response): Promise
     sendError(res, 'INTERNAL_SERVER_ERROR', err.message, 500);
   }
 };
+
+async function employeeAccountAction(
+  req: Request,
+  res: Response,
+  action: (actorUserId: string, employeeId: string) => Promise<unknown>
+) {
+  try {
+    const account = await action(req.user!.userId, String(req.params.id));
+    sendSuccess(res, { account });
+  } catch (err: any) {
+    if (err?.code && err?.httpStatus) {
+      sendError(res, err.code, err.message, err.httpStatus);
+      return;
+    }
+    sendError(res, 'INTERNAL_SERVER_ERROR', err.message, 500);
+  }
+}
+
+export const postSuspendEmployee = (req: Request, res: Response) =>
+  employeeAccountAction(req, res, async (actor, id) => {
+    const { suspendEmployee } = await import('../services/employee-account.service');
+    return suspendEmployee(actor, id);
+  });
+
+export const postUnsuspendEmployee = (req: Request, res: Response) =>
+  employeeAccountAction(req, res, async (actor, id) => {
+    const { unsuspendEmployee } = await import('../services/employee-account.service');
+    return unsuspendEmployee(actor, id);
+  });
+
+export const postTerminateEmployee = (req: Request, res: Response) =>
+  employeeAccountAction(req, res, async (actor, id) => {
+    const { startEmployeeTermination } = await import('../services/employee-account.service');
+    return startEmployeeTermination(actor, id);
+  });
+
+export const postCancelEmployeeTermination = (req: Request, res: Response) =>
+  employeeAccountAction(req, res, async (actor, id) => {
+    const { cancelEmployeeTermination } = await import('../services/employee-account.service');
+    return cancelEmployeeTermination(actor, id);
+  });
 
 export const deleteVendorEmployee = async (req: Request, res: Response): Promise<void> => {
   try {

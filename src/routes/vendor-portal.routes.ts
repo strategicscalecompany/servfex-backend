@@ -50,6 +50,10 @@ import {
   createVendorEmployee,
   updateVendorEmployee,
   deleteVendorEmployee,
+  postSuspendEmployee,
+  postUnsuspendEmployee,
+  postTerminateEmployee,
+  postCancelEmployeeTermination,
   getVendorReviews,
   submitVendorFeedback,
   getVendorFeedback,
@@ -309,6 +313,10 @@ router.get('/employees', getVendorEmployees);
 router.post('/employees', validate(createEmployeeSchema), createVendorEmployee);
 router.patch('/employees/:id', validate(updateEmployeeSchema), updateVendorEmployee);
 router.delete('/employees/:id', deleteVendorEmployee);
+router.post('/employees/:id/suspend', requireRole('OPERATIONS_MANAGER', 'VENDOR'), postSuspendEmployee);
+router.post('/employees/:id/unsuspend', requireRole('OPERATIONS_MANAGER', 'VENDOR'), postUnsuspendEmployee);
+router.post('/employees/:id/terminate', requireRole('OPERATIONS_MANAGER', 'VENDOR'), postTerminateEmployee);
+router.post('/employees/:id/cancel-termination', requireRole('OPERATIONS_MANAGER', 'VENDOR'), postCancelEmployeeTermination);
 router.get('/employees/:id/day-board', getEmployeeDayBoard);
 router.get('/employees/:id/ledger', getEmployeeLedger);
 

@@ -10,6 +10,7 @@ import {
 } from './execution.service';
 import { migrateLegacyCrewBookings, sweepCrewPresence } from './crew.team';
 import { releaseExpiredLeaveBlocks } from './leave.service';
+import { finishDueTerminations } from './employee-account.service';
 
 const ATTENDANCE_SWEEP_INTERVAL_MS = 60_000;
 
@@ -112,6 +113,7 @@ export async function sweepHubAttendance(clock: () => Date = () => new Date()): 
     }
     processed += await sweepCrewPresence(now);
     processed += await releaseExpiredLeaveBlocks(now);
+    processed += await finishDueTerminations(now);
 
     return processed;
   } catch (err) {
