@@ -957,6 +957,94 @@ export const getCatalogServiceReviews = async (req: Request, res: Response): Pro
   }
 };
 
+type MostBookedRanking = {
+  /** AREA = bookings at the customer's hub, PLATFORM = fallback across all hubs. */
+  scope: 'AREA' | 'PLATFORM' | 'NONE';
+  serviceIds: string[];
+  packages: Array<{ serviceId: string; packageId: string }>;
+};
+
+const MOST_BOOKED_WINDOW_MS = 90 * 24 * 60 * 60 * 1000;
+const MOST_BOOKED_TTL_MS = 10 * 60 * 1000;
+const MOST_BOOKED_LIMIT = 30;
+const EMPTY_MOST_BOOKED: MostBookedRanking = { scope: 'NONE', serviceIds: [], packages: [] };
+
+/**
+ * Ranks the hub's reachable services and packages by recent non-cancelled bookings.
+ * Only the order is exposed; raw booking volumes stay private.
+ */
+const loadMostBookedRanking = async (reachability: CatalogReachability): Promise<MostBookedRanking> => {
+  const hubId = reachability.matchedHubId;
+  if (!hubId || reachability.packageIds.size === 0) return EMPTY_MOST_BOOKED;
+
+  const cacheKey = `most-booked:${hubId}`;
+  const cached = catalogMemoryCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) return cached.data as MostBookedRanking;
+
+  try {
+    const packageIds = [...reachability.packageIds];
+    const since = new Date(Date.now() - MOST_BOOKED_WINDOW_MS);
+    const countBookings = (vendorId?: string) =>
+      prisma.booking.groupBy({
+        by: ['serviceId', 'packageId'],
+        where: {
+          ...(vendorId ? { vendorId } : {}),
+          packageId: { in: packageIds },
+          status: { notIn: ['CANCELLED', 'DECLINED'] },
+          createdAt: { gte: since },
+        },
+        _count: { _all: true },
+      });
+
+    let scope: MostBookedRanking['scope'] = 'AREA';
+    let rows = await countBookings(hubId);
+    if (rows.length === 0) {
+      scope = 'PLATFORM';
+      rows = await countBookings();
+    }
+
+    let ranking = EMPTY_MOST_BOOKED;
+    if (rows.length > 0) {
+      // Sub-package bookings count toward the group card shown on Home.
+      const children = await prisma.servicePackage.findMany({
+        where: { id: { in: rows.map((r) => r.packageId as string) }, parentPackageId: { not: null } },
+        select: { id: true, parentPackageId: true },
+      });
+      const parentOf = new Map(children.map((c) => [c.id, c.parentPackageId as string]));
+
+      const byService = new Map<string, number>();
+      const byPackage = new Map<string, { serviceId: string; packageId: string; count: number }>();
+      for (const row of rows) {
+        const count = row._count._all;
+        const packageId = parentOf.get(row.packageId as string) ?? (row.packageId as string);
+        byService.set(row.serviceId, (byService.get(row.serviceId) ?? 0) + count);
+        const entry = byPackage.get(packageId) ?? { serviceId: row.serviceId, packageId, count: 0 };
+        entry.count += count;
+        byPackage.set(packageId, entry);
+      }
+
+      ranking = {
+        scope,
+        serviceIds: [...byService.entries()]
+          .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+          .slice(0, MOST_BOOKED_LIMIT)
+          .map(([id]) => id),
+        packages: [...byPackage.values()]
+          .sort((a, b) => b.count - a.count || a.packageId.localeCompare(b.packageId))
+          .slice(0, MOST_BOOKED_LIMIT)
+          .map(({ serviceId, packageId }) => ({ serviceId, packageId })),
+      };
+    }
+
+    catalogMemoryCache.set(cacheKey, { data: ranking, expiresAt: Date.now() + MOST_BOOKED_TTL_MS });
+    return ranking;
+  } catch (err: any) {
+    // Ranking is optional decoration; never let it break the home layout.
+    console.error('[catalog] most-booked ranking failed:', err?.message);
+    return EMPTY_MOST_BOOKED;
+  }
+};
+
 /**
  * Get Customer App Home Screen Layout (slides, section visibility, search hints)
  * Public - no authentication required.
@@ -995,11 +1083,15 @@ export const getCatalogHomeLayout = async (req: Request, res: Response): Promise
         ? section.serviceIds.filter((id: string) => reachability.serviceIds.has(id))
         : [],
     }));
-    const serviceSections = await attachHomeSectionServices(rawSections, reachability);
+    const [serviceSections, mostBooked] = await Promise.all([
+      attachHomeSectionServices(rawSections, reachability),
+      loadMostBookedRanking(reachability),
+    ]);
     const updatedAt = config?.updatedAt ? config.updatedAt.getTime() : Date.now();
     const payload = {
       ...data,
       serviceSections,
+      mostBooked,
       updatedAt,
       coverage: coveragePayload(reachability),
       nearestHubContact: nearestContact,
