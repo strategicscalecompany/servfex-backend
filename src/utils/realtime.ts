@@ -185,6 +185,49 @@ export interface CallRealtimeEvent {
   endReason?: string | null;
 }
 
+export interface LiveLocationEvent {
+  bookingId?: string;
+  employeeProfileId: string;
+  vendorId: string;
+  latitude: number;
+  longitude: number;
+  updatedAt: string;
+}
+
+/** GPS for live maps. Sent only to the hub partner and that hub's operations managers. */
+export async function emitLiveLocation(
+  event: 'hub:location' | 'booking:location',
+  payload: LiveLocationEvent,
+  extraUserIds: Array<string | null | undefined> = []
+): Promise<void> {
+  if (!ioInstance || !payload.vendorId) return;
+  try {
+    const hub = await prisma.vendorProfile.findUnique({
+      where: { id: payload.vendorId },
+      select: { userId: true, companyName: true, warehouseName: true },
+    });
+    const keys = new Set(
+      [payload.vendorId, hub?.companyName, hub?.warehouseName]
+        .filter(Boolean)
+        .map((v) => String(v).trim().toLowerCase())
+    );
+    const managers = await prisma.managerProfile.findMany({
+      where: { kind: 'OPERATIONS', user: { deletedAt: null, status: 'ACTIVE' } },
+      select: { userId: true, vendorId: true, zone: true },
+    });
+    const userIds = new Set<string>();
+    if (hub?.userId) userIds.add(hub.userId);
+    for (const m of managers) {
+      const zoneHit = String(m.zone || '').split(',').some((p) => keys.has(p.trim().toLowerCase()));
+      if (m.vendorId === payload.vendorId || zoneHit) userIds.add(m.userId);
+    }
+    for (const id of extraUserIds) if (id) userIds.add(id);
+    for (const id of userIds) ioInstance.to(`user:${id}`).emit(event, payload);
+  } catch (err) {
+    logger.warn({ err, event }, 'Failed to emit live location');
+  }
+}
+
 /** True when the user currently has at least one authenticated socket in their private room. */
 export async function isUserSocketOnline(userId: string | null | undefined): Promise<boolean> {
   if (!ioInstance || !userId) return false;

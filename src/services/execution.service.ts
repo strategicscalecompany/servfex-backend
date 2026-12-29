@@ -24,7 +24,7 @@ import {
 import { buildUpiPaymentUri, formatRupeeAmount, isValidUpiId, isValidUtr, normalizeUpiId, normalizeUtr } from '../utils/upi';
 import { asDecimal } from '../utils/money';
 import { getDrivingDirections } from './directions.service';
-import { emitBookingRefresh, emitToBookingRoom, emitUserEvent } from '../utils/realtime';
+import { emitBookingRefresh, emitLiveLocation, emitToBookingRoom, emitUserEvent } from '../utils/realtime';
 import { notifyUsers } from './notify.service';
 import { ensureCustomerReviewNotification } from './review-notification.service';
 import {
@@ -494,6 +494,7 @@ export async function pingProfessionalLocation(
       status: true,
       locationSharingEnabled: true,
       professionalLastLocationAt: true,
+      vendorId: true,
       employee: { select: { id: true, userId: true } },
       customer: { select: { userId: true } },
     },
@@ -538,9 +539,20 @@ export async function pingProfessionalLocation(
     };
   }
 
-  const locationPayload = { bookingId, reason: 'LOCATION_UPDATED' };
-  emitUserEvent('booking:location', locationPayload, [booking.customer.userId, userId]);
+  const locationPayload = {
+    bookingId,
+    employeeProfileId: employeeId,
+    vendorId: booking.vendorId || '',
+    latitude,
+    longitude,
+    updatedAt: now.toISOString(),
+    reason: 'LOCATION_UPDATED',
+  };
+  emitUserEvent('booking:location', { bookingId, reason: 'LOCATION_UPDATED' }, [booking.customer.userId, userId]);
   emitToBookingRoom(bookingId, 'booking:location', locationPayload);
+  if (booking.vendorId) {
+    void emitLiveLocation('booking:location', locationPayload);
+  }
 
   return { throttled: false as const, latitude, longitude, updatedAt: now };
 }
@@ -1856,7 +1868,7 @@ export async function pingHubLocation(userId: string, latitude: number, longitud
   }
   const profile = await prisma.employeeProfile.findUnique({
     where: { userId },
-    select: { id: true, hubCheckedInAt: true },
+    select: { id: true, vendorId: true, hubCheckedInAt: true },
   });
   if (!profile) {
     throw new DispatchError('FORBIDDEN', 'Only Working Professionals and Sales Managers can ping hub location', 403);
@@ -1870,6 +1882,15 @@ export async function pingHubLocation(userId: string, latitude: number, longitud
       lastLocationAt: now,
     },
   });
+  if (profile.vendorId) {
+    void emitLiveLocation('hub:location', {
+      employeeProfileId: profile.id,
+      vendorId: profile.vendorId,
+      latitude,
+      longitude,
+      updatedAt: now.toISOString(),
+    });
+  }
   return {
     ok: true,
     checkedIn: Boolean(profile.hubCheckedInAt),
