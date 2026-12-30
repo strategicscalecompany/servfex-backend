@@ -943,10 +943,7 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
 
     // Zero GST / taxes and zero extra commission markup on bookings
     const taxes = new Prisma.Decimal(0);
-    const effectiveQuantity =
-      selectedPackage && (selectedPackage as { allowQuantity?: boolean }).allowQuantity && rawQuantity >= 1 && rawQuantity <= 9
-        ? rawQuantity
-        : 1;
+    const effectiveQuantity = Math.min(9, Math.max(1, Number(rawQuantity) || 1));
     basePrice = basePrice.mul(effectiveQuantity);
     const totalAmount = basePrice;
     const preparedShare = (req as Request & { servfexCoinShare?: { coins: number; discount: string } }).servfexCoinShare;

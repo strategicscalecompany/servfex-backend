@@ -115,9 +115,7 @@ export async function priceQuoteItems(userId: string, addressId: string | null |
       const custom = matched?.vendorServices.find((vs) => vs.serviceId === service.id)?.customPrice;
       if (custom != null && String(custom).trim() !== '') base = asDecimal(custom);
     }
-    const qty = selected && (selected as { allowQuantity?: boolean }).allowQuantity && (item.quantity || 1) >= 1
-      ? Math.min(9, item.quantity || 1)
-      : 1;
+    const qty = Math.min(9, Math.max(1, item.quantity || 1));
     lines.push({ serviceId: service.id, packageId: selected?.id || null, subtotal: toMoney(base.mul(qty)) });
   }
   const subtotal = lines.reduce((sum, line) => sum.plus(asDecimal(line.subtotal)), asDecimal(0));
