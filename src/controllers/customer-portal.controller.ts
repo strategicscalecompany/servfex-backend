@@ -54,6 +54,17 @@ import {
   sumChainAmount,
   visitChainDto,
 } from '../services/booking-visit-chain';
+import {
+  attachReservationBooking,
+  bookingPayableAmount,
+  quoteRedemption,
+  markBookingCoinsReleased,
+  releaseBookingCoins,
+  releaseReservation,
+  reserveCoins,
+  splitCoins,
+} from '../services/coins.service';
+import { priceQuoteItems } from './coins.controller';
 
 // -------------------------------------------------------------
 // Validation Schemas
@@ -162,6 +173,7 @@ export const createBookingSchema = z.object({
   /** Multi-package checkout: same UUID on every createBooking in one cart submit. */
   cartGroupId: z.string().uuid().optional().nullable(),
   cartGroupIndex: z.number().int().min(0).optional().nullable(),
+  redeemCoins: z.boolean().optional(),
   vendorId: z
     .string()
     .optional()
@@ -175,6 +187,7 @@ export const createBookingSchema = z.object({
 
 export const createCartBookingsSchema = z.object({
   cartGroupId: z.string().uuid().optional().nullable(),
+  redeemCoins: z.boolean().optional(),
   items: z.array(createBookingSchema).min(1).max(10),
 });
 
@@ -936,6 +949,18 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
         : 1;
     basePrice = basePrice.mul(effectiveQuantity);
     const totalAmount = basePrice;
+    const preparedShare = (req as Request & { servfexCoinShare?: { coins: number; discount: string } }).servfexCoinShare;
+    let coinShare = preparedShare || { coins: 0, discount: '0.00' };
+    let coinReserveKey: string | null = null;
+    if (!preparedShare && req.body?.redeemCoins) {
+      const quote = await quoteRedemption(userId, toMoney(totalAmount), true);
+      if (quote.coinsToUse > 0) {
+        coinReserveKey = `redeem-booking:${randomUUID()}`;
+        await reserveCoins({ userId, coins: quote.coinsToUse, idempotencyKey: coinReserveKey });
+        coinShare = { coins: quote.coinsToUse, discount: quote.discountAmount };
+        (req as Request & { servfexCoinReserveKey?: string }).servfexCoinReserveKey = coinReserveKey;
+      }
+    }
     // BOM Account expert-share % (PACKAGE > SUBCATEGORY > CATEGORY) — required for CUSTOMER_APP.
     const { resolveExpertPayoutMoney } = await import('../services/vendor-expert-share.service');
     const [hubPkg, resolvedPayout, requiredProfessionals] = await Promise.all([
@@ -1084,6 +1109,9 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
           basePrice: toMoney(basePrice),
           taxes: toMoney(taxes),
           totalAmount: toMoney(totalAmount),
+          coinDiscountAmount: coinShare.discount,
+          coinsRedeemed: coinShare.coins,
+          coinRedemptionStatus: coinShare.coins > 0 ? 'RESERVED' : 'NONE',
           expertPayout: expertPayoutMoney,
           ...(claimedCrewIds.length >= 2 && expertPayoutMoney
             ? (() => {
@@ -1156,7 +1184,7 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
         where: { id: customerProfile.id },
         data: {
           totalBookings: { increment: 1 },
-          totalSpent: toMoney(asDecimal(customerProfile.totalSpent).plus(totalAmount)),
+          totalSpent: toMoney(asDecimal(customerProfile.totalSpent).plus(asDecimal(bookingPayableAmount({ totalAmount: toMoney(totalAmount), coinDiscountAmount: coinShare.discount })))),
         },
       });
 
@@ -1214,7 +1242,8 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
       };
     }
 
-    sendSuccess(res, { booking: bookingPayload }, 201);
+    if (coinReserveKey) await attachReservationBooking(coinReserveKey, createdBookingId);
+    sendSuccess(res, { booking: { ...bookingPayload, payableAmount: bookingPayableAmount(bookingResult) } }, 201);
     if (!deferNotify) {
       void publishCreatedCustomerBooking({
         userId,
@@ -1229,6 +1258,8 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
       }).catch((err) => console.error('Failed to publish created booking:', err));
     }
   } catch (err: any) {
+    const reserveKey = (req as Request & { servfexCoinReserveKey?: string }).servfexCoinReserveKey;
+    if (reserveKey) await releaseReservation(reserveKey).catch(() => undefined);
     if (err?.code === 'SLOT_TAKEN') {
       sendError(res, 'SLOT_TAKEN', err.message || SLOT_TAKEN_MESSAGE, 409);
       return;
@@ -1438,6 +1469,7 @@ export const createCartBookings = async (req: Request, res: Response): Promise<v
   const userId = req.user!.userId;
   const createdIds: string[] = [];
   const createdBookings: any[] = [];
+  let cartGroupForCoins: string | null = null;
   try {
     const items = Array.isArray(req.body?.items) ? req.body.items : [];
     if (items.length === 0) {
@@ -1447,9 +1479,28 @@ export const createCartBookings = async (req: Request, res: Response): Promise<v
     const cartGroupId =
       typeof req.body?.cartGroupId === 'string' && req.body.cartGroupId.trim()
         ? req.body.cartGroupId.trim()
-        : items.length > 1
+        : items.length > 1 || req.body?.redeemCoins
           ? randomUUID()
           : null;
+
+    cartGroupForCoins = cartGroupId;
+    const cartReserveKey = cartGroupId ? `redeem-cart:${cartGroupId}` : null;
+    const coinShares: Array<{ coins: number; discount: string }> = items.map(() => ({ coins: 0, discount: '0.00' }));
+    if (req.body?.redeemCoins && cartReserveKey) {
+      const priced = await priceQuoteItems(
+        userId,
+        items[0]?.addressId,
+        items.map((item: any) => ({ serviceId: item.serviceId, packageId: item.packageId, quantity: item.quantity }))
+      );
+      const quote = await quoteRedemption(userId, priced.subtotal, true);
+      if (quote.coinsToUse > 0) {
+        await reserveCoins({ userId, coins: quote.coinsToUse, idempotencyKey: cartReserveKey });
+        const shares = splitCoins(quote.coinsToUse, priced.lines.map((line) => line.subtotal));
+        shares.forEach((coins, index) => {
+          coinShares[index] = { coins, discount: coins.toFixed(2) };
+        });
+      }
+    }
 
     const originalBody = req.body;
     const cartReq = req as Request & {
@@ -1466,10 +1517,13 @@ export const createCartBookings = async (req: Request, res: Response): Promise<v
           cartGroupIndex: cartGroupId ? index : items[index]?.cartGroupIndex ?? null,
         };
         const { res: captureRes, captured } = createCaptureResponse();
+        (req as Request & { servfexCoinShare?: { coins: number; discount: string } }).servfexCoinShare = coinShares[index];
         await createBooking(req, captureRes);
 
         const booking = captured.body?.data?.booking;
         if (captured.statusCode >= 400 || !captured.body?.success || !booking?.id) {
+          if (cartReserveKey) await releaseReservation(cartReserveKey).catch(() => undefined);
+          for (const id of createdIds) await markBookingCoinsReleased(id).catch(() => undefined);
           await rollbackCartCheckoutBookings(
             userId,
             createdIds,
@@ -1541,6 +1595,8 @@ export const createCartBookings = async (req: Request, res: Response): Promise<v
       }
     })().catch((err) => console.error('Failed to publish cart bookings:', err));
   } catch (err: any) {
+    if (cartGroupForCoins) await releaseReservation(`redeem-cart:${cartGroupForCoins}`).catch(() => undefined);
+    for (const id of createdIds) await markBookingCoinsReleased(id).catch(() => undefined);
     await rollbackCartCheckoutBookings(
       userId,
       createdIds,
@@ -1649,7 +1705,8 @@ export const getCustomerBookings = async (req: Request, res: Response): Promise<
           qrChallengeToken: startOtp || completionOtp,
           pinType: startOtp ? ('START' as const) : completionOtp ? ('COMPLETION' as const) : null,
           ...visitChainDto(chain),
-          visitChainTotalAmount: chain.length >= 2 ? sumChainAmount(chain) : b.totalAmount,
+          visitChainTotalAmount: chain.length >= 2 ? sumChainAmount(chain) : bookingPayableAmount(b),
+          payableAmount: bookingPayableAmount(b),
           hasReview,
           canReview: visitCompleted && paymentDone && !hasReview,
         };
@@ -1748,7 +1805,8 @@ export const getCustomerBookingById = async (req: Request, res: Response): Promi
       qrChallengeToken: startOtp || completionOtp,
       pinType: startOtp ? 'START' : completionOtp ? 'COMPLETION' : null,
       ...visitChainDto(chain),
-      visitChainTotalAmount: chain.length >= 2 ? sumChainAmount(chain) : booking.totalAmount,
+      visitChainTotalAmount: chain.length >= 2 ? sumChainAmount(chain) : bookingPayableAmount(booking),
+      payableAmount: bookingPayableAmount(booking),
       review: chainReview,
       hasReview: Boolean(chainReview),
       canReview: visitCompleted && paymentDone && !chainReview,
@@ -1863,6 +1921,7 @@ export const cancelBooking = async (req: Request, res: Response): Promise<void> 
       },
     });
 
+    await releaseBookingCoins(id).catch(() => undefined);
     await releaseDispatchOnCancel(id);
     await setLocationSharing(id, false);
 
@@ -2201,6 +2260,8 @@ export const confirmBookingCompletion = async (req: Request, res: Response): Pro
 
     await setLocationSharing(id, false);
     if (nextStatus === 'COMPLETED') {
+      const { finalizeBookingCoins } = await import('../services/coins.service');
+      await finalizeBookingCoins(id).catch(() => undefined);
       try {
         const { ensureExpertIncentivePersisted } = await import('../services/expert-incentive.service');
         await ensureExpertIncentivePersisted(updated, { forceSync: true });

@@ -69,6 +69,7 @@ import { normalizeIndianMobile } from '../utils/otp.util';
 import { phonePlaceholderEmail } from '../services/customer-onboarding.service';
 import { estimatePayloadBytes, MAX_DOCUMENT_BYTES, resolveHostedUrl } from '../utils/cloudinary';
 import { contiguousVisitSegmentAround } from '../services/booking-visit-chain';
+import { bookingPayableAmount, finalizeBookingCoins, releaseBookingCoins } from '../services/coins.service';
 import { invalidateCatalogCache } from './catalog.controller';
 import {
   BEFORE_PHOTO_ELIGIBLE_STATUSES,
@@ -1174,7 +1175,7 @@ const hubSelect = {
 const HUB_UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
-async function resolvePortalActor(userId: string) {
+export async function resolvePortalActor(userId: string) {
   const user = await prisma.user.findUnique({
     where: { id: userId },
     select: {
@@ -2978,6 +2979,7 @@ export const getVendorOrders = async (req: Request, res: Response): Promise<void
                 : [];
         return {
           ...base,
+          payableAmount: bookingPayableAmount(base),
           ...(isManager ? managerOngoingPins(o) : {}),
           customerId: o.customerId,
           addressId: o.addressId,
@@ -3210,7 +3212,8 @@ export const getVendorOrderById = async (req: Request, res: Response): Promise<v
     const orderWithPackages = await attachPackageChangeFields(order.id, {
       ...sanitizedOrder,
       ...visitChainDto(chain),
-      visitChainTotalAmount: chain.length >= 2 ? sumChainAmount(chain) : sanitizedOrder.totalAmount,
+      visitChainTotalAmount: chain.length >= 2 ? sumChainAmount(chain) : bookingPayableAmount(sanitizedOrder),
+      payableAmount: bookingPayableAmount(sanitizedOrder),
       visitChainExpertPayout,
       visitChainExpertIncentive,
       visitCrewChoice,
@@ -4053,6 +4056,13 @@ export const completeOrder = async (req: Request, res: Response): Promise<void> 
     void onEmployeeLeftActiveFieldJob(updated?.employeeId);
     void onEmployeeLeftActiveFieldJob(updated?.helperEmployeeId);
     for (const extraId of updated?.extraCrewEmployeeIds || []) void onEmployeeLeftActiveFieldJob(extraId);
+    const paidMembers = await prisma.booking.findMany({
+      where: { id: { in: chainIds }, OR: [{ paymentStatus: 'PAID' }, { cashCollectedAt: { not: null } }] },
+      select: { id: true },
+    });
+    for (const member of paidMembers) {
+      await finalizeBookingCoins(member.id).catch(() => undefined);
+    }
     for (const memberId of chainIds) {
       void emitBookingRefresh(memberId, { reason: 'SERVICE_COMPLETED' });
     }
@@ -4126,7 +4136,7 @@ export const recordCashCollection = async (req: Request, res: Response): Promise
     const { loadVisitChain, sumChainAmount } = await import('../services/booking-visit-chain');
     const visitChain = await loadVisitChain(id);
     const chainIds = visitChain.length >= 2 ? visitChain.map((c) => c.id) : [id];
-    const expectedAmount = visitChain.length >= 2 ? sumChainAmount(visitChain) : booking.totalAmount;
+    const expectedAmount = visitChain.length >= 2 ? sumChainAmount(visitChain) : bookingPayableAmount(booking);
     const positiveAmount = typeof amount === 'number' && Number.isFinite(amount) && amount > 0 ? amount : undefined;
     const collectedAmount = toMoney(positiveAmount ?? expectedAmount);
     const isConfirmedByCustomer = booking.customerConfirmedAt != null;
@@ -4183,6 +4193,7 @@ export const recordCashCollection = async (req: Request, res: Response): Promise
     });
 
     for (const memberId of chainIds) {
+      await finalizeBookingCoins(memberId).catch(() => undefined);
       void emitBookingRefresh(memberId, { reason: 'CASH_PAID' });
     }
     void ensureCustomerReviewNotification(id);
@@ -6653,6 +6664,7 @@ export const cancelHubOrder = async (req: Request, res: Response): Promise<void>
     });
 
     for (const row of targets) {
+      await releaseBookingCoins(row.id).catch(() => undefined);
       await releaseDispatchOnCancel(row.id);
       void emitBookingRefresh(row.id, { reason: 'CANCELLED' });
     }

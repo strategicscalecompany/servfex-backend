@@ -45,6 +45,7 @@ import {
   getOrderTracking,
   postOrderMessage,
 } from '../controllers/execution.controller';
+import { coinQuoteSchema, getCustomerWallet, quoteCustomerCoins } from '../controllers/coins.controller';
 
 const router = Router();
 
@@ -67,6 +68,8 @@ router.use(requireRole('CUSTOMER', 'EMPLOYEE', 'VENDOR'));
 
 // Profile
 router.get('/profile', getCustomerProfile);
+router.get('/coins/wallet', getCustomerWallet);
+router.post('/coins/quote', validate(coinQuoteSchema), quoteCustomerCoins);
 router.patch('/profile', validate(updateCustomerProfileSchema), updateCustomerProfile);
 
 // Address Management

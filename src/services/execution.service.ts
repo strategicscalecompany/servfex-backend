@@ -23,6 +23,7 @@ import {
 } from '../utils/start-otp';
 import { buildUpiPaymentUri, formatRupeeAmount, isValidUpiId, isValidUtr, normalizeUpiId, normalizeUtr } from '../utils/upi';
 import { asDecimal } from '../utils/money';
+import { bookingPayableAmount, finalizeBookingCoins } from './coins.service';
 import { getDrivingDirections } from './directions.service';
 import { emitBookingRefresh, emitLiveLocation, emitToBookingRoom, emitUserEvent } from '../utils/realtime';
 import { notifyUsers } from './notify.service';
@@ -1001,7 +1002,7 @@ export async function buildPaymentQr(userId: string, bookingId: string) {
   }
   const payeeName = hub?.warehouseName || hub?.companyName || 'ServFex Partner';
   const chain = await loadVisitChain(bookingId);
-  const amount = chain.length >= 2 ? sumChainAmount(chain) : booking.totalAmount;
+  const amount = chain.length >= 2 ? sumChainAmount(chain) : bookingPayableAmount(booking);
   const uri = buildUpiPaymentUri({
     upiId,
     payeeName,
@@ -1129,11 +1130,13 @@ export async function confirmUpiCollection(userId: string, bookingId: string, ut
   }
 
   const chain = await loadVisitChain(bookingId);
-  const amount = formatRupeeAmount(chain.length >= 2 ? sumChainAmount(chain) : booking.totalAmount);
+  const amount = formatRupeeAmount(chain.length >= 2 ? sumChainAmount(chain) : bookingPayableAmount(booking));
   const existing = booking.payments.find(
     (p) => p.status === 'PAID' && (p.transactionRef === utr || p.method === 'UPI' || p.method === 'CASH')
   );
   if (booking.paymentStatus === 'PAID' || existing) {
+    const paidIds = chain.length >= 2 ? chain.map((row) => row.id) : [bookingId];
+    for (const id of paidIds) await finalizeBookingCoins(id).catch(() => undefined);
     return {
       bookingId,
       paymentStatus: 'PAID',
@@ -1202,6 +1205,7 @@ export async function confirmUpiCollection(userId: string, bookingId: string, ut
   }
 
   for (const id of chainIds) {
+    await finalizeBookingCoins(id).catch(() => undefined);
     void emitBookingRefresh(id, { reason: 'UPI_PAID' });
   }
   void ensureCustomerReviewNotification(bookingId);

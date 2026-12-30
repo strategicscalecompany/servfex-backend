@@ -191,6 +191,7 @@ export const processRefund = async (req: Request, res: Response, next: NextFunct
         },
       });
 
+      // Coin restore runs after the refund commits so a retry cannot double-credit.
       // 4. Audit Log
       await logAuditEvent({
         superAdminId: req.user!.userId,
@@ -212,6 +213,10 @@ export const processRefund = async (req: Request, res: Response, next: NextFunct
       return refund;
     });
 
+    if (isFullRefund) {
+      const { restoreBookingCoins } = await import('../services/coins.service');
+      await restoreBookingCoins(payment.bookingId, result.id).catch(() => undefined);
+    }
     sendSuccess(res, result, 201);
   } catch (error) {
     next(error);

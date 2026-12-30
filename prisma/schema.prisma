@@ -142,6 +142,35 @@ enum PaymentMethod {
   WALLET
 }
 
+enum CoinTxnType {
+  WELCOME_BONUS
+  PURCHASE_REWARD
+  REFERRAL_REWARD
+  BONUS_REWARD
+  COIN_REDEMPTION
+  REFUND_REVERSAL
+  ADMIN_ADJUSTMENT
+  COIN_EXPIRY
+}
+
+enum CoinTxnDirection {
+  CREDIT
+  DEBIT
+}
+
+enum CoinTxnStatus {
+  PENDING
+  COMPLETED
+  REVERSED
+}
+
+enum CoinRedemptionStatus {
+  NONE
+  RESERVED
+  FINALIZED
+  RELEASED
+}
+
 enum RefundStatus {
   PENDING
   COMPLETED
@@ -283,6 +312,7 @@ model User {
   auditLogs       AuditLog[]        @relation("AdminAuditLogs")
   reviewsWritten  Review[]          @relation("CustomerReviews")
   feedbackGiven   EmployeeFeedback[] @relation("FeedbackGiven")
+  coinWallet      CoinWallet?
 
   @@index([role])
   @@index([status])
@@ -787,6 +817,10 @@ model Booking {
   expertIncentive    String?
   /// Signed net of partner Add/Deduct payout adjustments (canonical 2-decimal). Already included in expertPayout.
   expertPayoutAdjustment String?
+  /// Rupee value of coins reserved or used on this booking. 1 coin = 1 rupee unless settings change.
+  coinDiscountAmount String               @default("0.00")
+  coinsRedeemed      Int                  @default(0)
+  coinRedemptionStatus CoinRedemptionStatus @default(NONE)
   paymentStatus      PaymentStatus        @default(PENDING)
   paymentMethod      PaymentMethod        @default(ONLINE)
   bookingSource      BookingSource        @default(CUSTOMER_APP)
@@ -1507,6 +1541,39 @@ model ProPayoutSettlement {
 // ==========================================
 // OTP AUTHENTICATION & VERIFICATION
 // ==========================================
+
+model CoinWallet {
+  id             String   @id @default(uuid()) @map("_id")
+  userId         String   @unique
+  user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  availableCoins Int      @default(0)
+  reservedCoins  Int      @default(0)
+  earnedCoins    Int      @default(0)
+  redeemedCoins  Int      @default(0)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+  transactions   CoinTransaction[]
+}
+
+model CoinTransaction {
+  id              String           @id @default(uuid()) @map("_id")
+  walletId        String
+  wallet          CoinWallet       @relation(fields: [walletId], references: [id], onDelete: Cascade)
+  userId          String
+  type            CoinTxnType
+  coins           Int
+  direction       CoinTxnDirection
+  bookingId       String?
+  status          CoinTxnStatus    @default(COMPLETED)
+  idempotencyKey  String           @unique
+  reason          String?
+  createdByUserId String?
+  createdAt       DateTime         @default(now())
+
+  @@index([userId, createdAt])
+  @@index([bookingId])
+  @@index([type, createdAt])
+}
 
 model OtpChallenge {
   id             String    @id @default(uuid()) @map("_id")

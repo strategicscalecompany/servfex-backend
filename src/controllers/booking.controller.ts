@@ -1047,6 +1047,8 @@ export const cancelBooking = async (req: Request, res: Response, next: NextFunct
       return b;
     });
 
+    const { releaseBookingCoins } = await import('../services/coins.service');
+    await releaseBookingCoins(id).catch(() => undefined);
     await releaseDispatchOnCancel(id);
     void emitBookingRefresh(id);
     sendSuccess(res, updated);

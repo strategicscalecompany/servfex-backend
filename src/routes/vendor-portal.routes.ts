@@ -3,6 +3,7 @@ import { changeLeadSchema, chooseCrewSchema, getLeadOptions, getOrderCrew, postC
 import { authenticate, requireRole } from '../middleware/auth';
 import { validate } from '../middleware/validate';
 import { generateCallToken } from '../controllers/call.controller';
+import { getHubCoinUsage } from '../controllers/coins.controller';
 import {
   createCustomerLead,
   createCustomerLeadSchema,
@@ -239,6 +240,7 @@ router.patch('/services/:id', validate(updateVendorServiceSchema), updateVendorS
 router.delete('/services/:id', deleteVendorService);
 
 // Order Dispatch & Management
+router.get('/coins/usage', getHubCoinUsage);
 router.get('/orders', getVendorOrders);
 router.post('/orders', validate(vendorInquirySchema), createVendorInquiry);
 router.post('/hub-bookings', validate(createHubBookingSchema), createHubBooking);

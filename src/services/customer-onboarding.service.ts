@@ -32,6 +32,7 @@ export type AuthSuccess = {
     user: ReturnType<typeof toCustomerPayload>;
     token: string;
     refreshToken: string;
+    welcomeBonus?: { credited: boolean; coins: number; rupeeValue: string };
   };
 };
 
@@ -988,7 +989,13 @@ export async function completeCustomerProfile(params: {
       { userId: created.id, mobileMasked: maskMobile(claims.normalizedMobile || claims.phone || '') },
       'Created customer account after mandatory mobile verification'
     );
-    return issueSession(created);
+    const session = await issueSession(created);
+    const { creditWelcomeBonus } = await import('./coins.service');
+    const welcomeBonus = await creditWelcomeBonus(created.id, created.phone);
+    return {
+      ...session,
+      payload: { ...session.payload, welcomeBonus },
+    };
   } catch (err: any) {
     if (err?.code === 'P2002') {
       logger.warn(

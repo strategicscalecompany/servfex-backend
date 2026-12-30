@@ -9,6 +9,7 @@ import {
   MIN_COMPLETION_PHOTOS,
 } from '../config/testing-workflow';
 import { DispatchError } from './dispatch.errors';
+import { asDecimal, toMoney } from '../utils/money';
 
 export type VisitChainBooking = {
   id: string;
@@ -24,6 +25,8 @@ export type VisitChainBooking = {
   scheduledEndAt: Date | null;
   status: string;
   totalAmount: string;
+  coinDiscountAmount?: string | null;
+  coinsRedeemed?: number | null;
   packageId: string | null;
   vendorId: string | null;
   expertPayout: string | null;
@@ -62,6 +65,8 @@ const CHAIN_SELECT = {
   scheduledEndAt: true,
   status: true,
   totalAmount: true,
+  coinDiscountAmount: true,
+  coinsRedeemed: true,
   packageId: true,
   vendorId: true,
   expertPayout: true,
@@ -469,12 +474,12 @@ export async function syncSharedCompletionOtpToChain(
 }
 
 export function sumChainAmount(chain: VisitChainBooking[]): string {
-  let total = 0;
+  let total = asDecimal(0);
   for (const row of chain) {
-    const n = Number.parseFloat(String(row.totalAmount || '0'));
-    if (Number.isFinite(n)) total += n;
+    const payable = asDecimal(row.totalAmount).minus(asDecimal(row.coinDiscountAmount || '0'));
+    total = total.plus(payable.lessThan(0) ? 0 : payable);
   }
-  return total.toFixed(2);
+  return toMoney(total);
 }
 
 export function assertChainBeforePhotosReady(chain: VisitChainBooking[]): void {

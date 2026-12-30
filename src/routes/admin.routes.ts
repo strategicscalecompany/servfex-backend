@@ -1,6 +1,16 @@
 import { Router } from 'express';
 import { prisma } from '../config/prisma';
 import { authenticate, requireSuperAdmin } from '../middleware/auth';
+import {
+  adjustAdminCoins,
+  coinAdjustSchema,
+  coinSettingsSchema,
+  getAdminCoinSettings,
+  getAdminCoinSummary,
+  listAdminCoinTransactions,
+  searchAdminCoinCustomers,
+  updateAdminCoinSettings,
+} from '../controllers/coins.controller';
 import { validate } from '../middleware/validate';
 
 // Controllers
@@ -372,5 +382,12 @@ router.get('/notifications/history', getNotificationHistory);
 
 router.get('/audit-logs', validate(listAuditLogsQuerySchema), getAuditLogs);
 router.get('/audit-logs/:id', getAuditLogById);
+
+router.get('/coins/summary', getAdminCoinSummary);
+router.get('/coins/settings', getAdminCoinSettings);
+router.put('/coins/settings', validate(coinSettingsSchema), updateAdminCoinSettings);
+router.get('/coins/customers', searchAdminCoinCustomers);
+router.get('/coins/transactions', listAdminCoinTransactions);
+router.post('/coins/adjust', validate(coinAdjustSchema), adjustAdminCoins);
 
 export default router;
