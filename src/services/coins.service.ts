@@ -116,7 +116,7 @@ export function quoteCoins(params: {
   const settings = params.settings;
   const subtotal = asDecimal(params.subtotal);
   const maxDiscount = subtotal.mul(settings.maxRedemptionPercent).div(100);
-  const maxCoinsByBill = Math.max(0, Math.floor(Number(maxDiscount.mul(settings.coinsPerRupee).toString())));
+  const maxCoinsByBill = Math.max(0, maxDiscount.mul(settings.coinsPerRupee).floor().toNumber());
   const maxCoins = Math.min(Math.max(0, params.availableCoins), maxCoinsByBill);
   const canRedeem = settings.redemptionEnabled && params.redeem && maxCoins >= settings.minRedemptionCoins;
   const coinsToUse = canRedeem ? maxCoins : 0;
@@ -281,39 +281,44 @@ export async function reserveCoins(params: {
   const existing = await prisma.coinTransaction.findUnique({ where: { idempotencyKey: params.idempotencyKey } });
   if (existing) return existing;
 
-  try {
-    return await prisma.$transaction(async (tx) => {
-      const wallet = await ensureWallet(tx, params.userId);
-      const updated = await tx.coinWallet.updateMany({
-        where: { id: wallet.id, availableCoins: { gte: params.coins } },
-        data: {
-          availableCoins: { decrement: params.coins },
-          reservedCoins: { increment: params.coins },
-        },
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      return await prisma.$transaction(async (tx) => {
+        const wallet = await ensureWallet(tx, params.userId);
+        const updated = await tx.coinWallet.updateMany({
+          where: { id: wallet.id, availableCoins: { gte: params.coins } },
+          data: {
+            availableCoins: { decrement: params.coins },
+            reservedCoins: { increment: params.coins },
+          },
+        });
+        if (updated.count !== 1) {
+          throw new CoinError('INSUFFICIENT_COINS', 'Not enough coins to redeem on this booking.', 409);
+        }
+        return tx.coinTransaction.create({
+          data: {
+            walletId: wallet.id,
+            userId: params.userId,
+            type: 'COIN_REDEMPTION',
+            coins: params.coins,
+            direction: 'DEBIT',
+            bookingId: params.bookingId || null,
+            status: 'PENDING',
+            idempotencyKey: params.idempotencyKey,
+            reason: 'Coins reserved at checkout',
+          },
+        });
       });
-      if (updated.count !== 1) {
-        throw new CoinError('INSUFFICIENT_COINS', 'Not enough coins to redeem on this booking.', 409);
+    } catch (err: any) {
+      if (err?.code === 'P2002') {
+        return prisma.coinTransaction.findUnique({ where: { idempotencyKey: params.idempotencyKey } });
       }
-      return tx.coinTransaction.create({
-        data: {
-          walletId: wallet.id,
-          userId: params.userId,
-          type: 'COIN_REDEMPTION',
-          coins: params.coins,
-          direction: 'DEBIT',
-          bookingId: params.bookingId || null,
-          status: 'PENDING',
-          idempotencyKey: params.idempotencyKey,
-          reason: 'Coins reserved at checkout',
-        },
-      });
-    });
-  } catch (err: any) {
-    if (err?.code === 'P2002') {
-      return prisma.coinTransaction.findUnique({ where: { idempotencyKey: params.idempotencyKey } });
+      const conflict = err?.code === 'P2034' || /write conflict|deadlock|transaction.*aborted/i.test(String(err?.message || ''));
+      if (conflict && attempt < 2) continue;
+      throw err;
     }
-    throw err;
   }
+  throw new CoinError('INSUFFICIENT_COINS', 'Not enough coins to redeem on this booking.', 409);
 }
 
 export async function attachReservationBooking(idempotencyKey: string, bookingId: string) {

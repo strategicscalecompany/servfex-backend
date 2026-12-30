@@ -59,6 +59,31 @@ test('1 coin equals 1 rupee', () => {
   assert.equal(quote.discountAmount, String(quote.coinsToUse) + '.00');
 });
 
+test('499 rupee bill with 5000 coins redeems 49 and leaves 450 payable', () => {
+  const quote = quoteCoins({
+    subtotal: '499.00',
+    availableCoins: 5000,
+    redeem: true,
+    settings: DEFAULT_COIN_SETTINGS,
+  });
+  assert.equal(quote.maxCoins, 49);
+  assert.equal(quote.coinsToUse, 49);
+  assert.equal(quote.payableAmount, '450.00');
+  assert.equal(quote.availableCoins - quote.coinsToUse, 4951);
+});
+
+test('zero coins leave the full bill', () => {
+  const quote = quoteCoins({
+    subtotal: '499.00',
+    availableCoins: 0,
+    redeem: true,
+    settings: DEFAULT_COIN_SETTINGS,
+  });
+  assert.equal(quote.maxCoins, 0);
+  assert.equal(quote.coinsToUse, 0);
+  assert.equal(quote.payableAmount, '499.00');
+});
+
 test('10 percent cap rounds down to a whole coin', () => {
   const quote = quoteCoins({
     subtotal: '999.00',

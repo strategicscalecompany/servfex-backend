@@ -990,6 +990,7 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
     ]);
     // Hub-radius package gate: BOM must explicitly enable the package for this hub.
     if (assignedVendorId && selectedPackage && !hubPkg?.isActive) {
+      if (coinReserveKey) await releaseReservation(coinReserveKey).catch(() => undefined);
       sendError(res, 'SERVICE_UNAVAILABLE', 'Currently not available', 409);
       return;
     }
@@ -1022,6 +1023,7 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
         });
       } catch (capErr: any) {
         if (capErr?.code === 'SLOT_TAKEN') {
+          if (coinReserveKey) await releaseReservation(coinReserveKey).catch(() => undefined);
           sendError(res, 'SLOT_TAKEN', capErr.message || SLOT_TAKEN_MESSAGE, 409);
           return;
         }
@@ -1548,6 +1550,10 @@ export const createCartBookings = async (req: Request, res: Response): Promise<v
       req.body = originalBody;
       cartReq.servfexDeferBookingNotify = false;
       cartReq.servfexDeferVisitChainRelink = false;
+    }
+
+    if (cartReserveKey && createdBookings[0]?.id) {
+      await attachReservationBooking(cartReserveKey, createdBookings[0].id).catch(() => undefined);
     }
 
     if (cartGroupId && createdBookings.length > 0) {
