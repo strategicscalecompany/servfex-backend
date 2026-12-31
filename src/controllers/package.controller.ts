@@ -688,6 +688,8 @@ export const deletePackage = async (req: Request, res: Response, next: NextFunct
 
     await prisma.$transaction(async (tx) => {
       await tx.packageAddOn.deleteMany({ where: { packageId: { in: idsToCheck } } });
+      await tx.packageAddOnLink.deleteMany({ where: { packageId: { in: idsToCheck } } });
+      await tx.packageBlockLink.deleteMany({ where: { packageId: { in: idsToCheck } } });
       if (subIds.length > 0) {
         await tx.servicePackage.deleteMany({ where: { id: { in: subIds } } });
       }

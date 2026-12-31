@@ -200,6 +200,28 @@ import {
   addOnIdSchema,
   packageAddOnsSchema,
 } from '../controllers/addon.controller';
+import {
+  listCatalogAddOns,
+  createCatalogAddOn,
+  updateCatalogAddOn,
+  deleteCatalogAddOn,
+  listCatalogBlocks,
+  createCatalogBlock,
+  updateCatalogBlock,
+  deleteCatalogBlock,
+  getPackageLinks,
+  linkPackageContent,
+  unlinkPackageContent,
+  createCatalogAddOnSchema,
+  updateCatalogAddOnSchema,
+  createCatalogBlockSchema,
+  updateCatalogBlockSchema,
+  listCatalogBlocksSchema,
+  libraryIdSchema,
+  packageLinksSchema,
+  linkPackageContentSchema,
+  unlinkPackageContentSchema,
+} from '../controllers/library.controller';
 
 const router = Router();
 
@@ -311,6 +333,17 @@ router.get('/packages/:packageId/add-ons', validate(packageAddOnsSchema), listPa
 router.post('/packages/:packageId/add-ons', validate(createAddOnSchema), createPackageAddOn);
 router.patch('/add-ons/:id', validate(updateAddOnSchema), updatePackageAddOn);
 router.delete('/add-ons/:id', validate(addOnIdSchema), deletePackageAddOn);
+router.get('/catalog-addons', listCatalogAddOns);
+router.post('/catalog-addons', validate(createCatalogAddOnSchema), createCatalogAddOn);
+router.patch('/catalog-addons/:id', validate(updateCatalogAddOnSchema), updateCatalogAddOn);
+router.delete('/catalog-addons/:id', validate(libraryIdSchema), deleteCatalogAddOn);
+router.get('/catalog-blocks', validate(listCatalogBlocksSchema), listCatalogBlocks);
+router.post('/catalog-blocks', validate(createCatalogBlockSchema), createCatalogBlock);
+router.patch('/catalog-blocks/:id', validate(updateCatalogBlockSchema), updateCatalogBlock);
+router.delete('/catalog-blocks/:id', validate(libraryIdSchema), deleteCatalogBlock);
+router.get('/packages/:packageId/links', validate(packageLinksSchema), getPackageLinks);
+router.post('/packages/:packageId/links', validate(linkPackageContentSchema), linkPackageContent);
+router.delete('/packages/:packageId/links/:linkId', validate(unlinkPackageContentSchema), unlinkPackageContent);
 router.delete('/packages/:id', deletePackage);
 
 // ==========================================

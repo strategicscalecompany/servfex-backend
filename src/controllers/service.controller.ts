@@ -115,7 +115,13 @@ export const getServices = async (req: Request, res: Response, next: NextFunctio
           subCategory: { select: { id: true, name: true } },
           packages: {
             orderBy: [{ displayOrder: 'asc' }, { createdAt: 'asc' }],
-            include: { addOns: { orderBy: [{ displayOrder: 'asc' }, { createdAt: 'asc' }] } },
+            include: {
+              addOns: { orderBy: [{ displayOrder: 'asc' }, { createdAt: 'asc' }] },
+              addOnLinks: {
+                orderBy: [{ displayOrder: 'asc' }, { createdAt: 'asc' }],
+                include: { addOn: true },
+              },
+            },
           },
           _count: {
             select: { vendorServices: true, bookings: true },

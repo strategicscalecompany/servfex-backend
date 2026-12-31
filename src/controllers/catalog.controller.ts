@@ -317,6 +317,10 @@ const CATALOG_SERVICE_INCLUDE = {
         where: { isActive: true },
         orderBy: [{ displayOrder: 'asc' as const }, { createdAt: 'asc' as const }],
       },
+      addOnLinks: {
+        orderBy: [{ displayOrder: 'asc' as const }, { createdAt: 'asc' as const }],
+        include: { addOn: true },
+      },
     },
   },
 } satisfies Prisma.ServiceInclude;
@@ -364,6 +368,20 @@ const applyHubSellPrice = (service: any, sellPrice: string | null | undefined) =
  * it is only listed when at least one sub-package is enabled at the customer's hub, and its price
  * shows the cheapest sub-package ("Starts at"). Packages without sub-packages are unchanged.
  */
+const packageAddOns = (pkg: any) => {
+  const legacy = Array.isArray(pkg?.addOns) ? pkg.addOns : [];
+  const linked = Array.isArray(pkg?.addOnLinks)
+    ? pkg.addOnLinks
+        .filter((link: any) => link?.addOn && link.addOn.isActive !== false)
+        .map((link: any) => ({
+          ...link.addOn,
+          optionPackageIds: Array.isArray(link.optionPackageIds) ? link.optionPackageIds : [],
+          linkId: link.id,
+        }))
+    : [];
+  return [...legacy, ...linked];
+};
+
 const nestSubPackages = (packages: any[], isReachable: (pkg: any) => boolean): any[] => {
   const childrenByParent = new Map<string, any[]>();
   for (const pkg of packages) {
@@ -382,7 +400,7 @@ const nestSubPackages = (packages: any[], isReachable: (pkg: any) => boolean): a
       if (kids.length === 0) continue; // nothing in this group is available at the hub
       const price = (k: any) => Number(k.discountedPrice ?? k.originalPrice ?? Number.POSITIVE_INFINITY);
       const cheapest = kids.reduce((a, b) => (price(b) < price(a) ? b : a));
-      const addOns = Array.isArray(pkg.addOns) ? pkg.addOns : [];
+      const addOns = packageAddOns(pkg);
       result.push({
         ...pkg,
         discountedPrice: cheapest.discountedPrice ?? pkg.discountedPrice,
@@ -397,7 +415,7 @@ const nestSubPackages = (packages: any[], isReachable: (pkg: any) => boolean): a
         })),
       });
     } else if (isReachable(pkg)) {
-      result.push({ ...pkg, subPackages: [] });
+      result.push({ ...pkg, addOns: packageAddOns(pkg), subPackages: [] });
     }
   }
   return result;
@@ -779,6 +797,10 @@ export const getCatalogServiceById = async (req: Request, res: Response): Promis
               where: { isActive: true },
               orderBy: [{ displayOrder: 'asc' }, { createdAt: 'asc' }],
             },
+            addOnLinks: {
+              orderBy: [{ displayOrder: 'asc' }, { createdAt: 'asc' }],
+              include: { addOn: true },
+            },
           },
         },
         reviews: {
@@ -885,6 +907,10 @@ export const getPopularServices = async (req: Request, res: Response): Promise<v
           addOns: {
             where: { isActive: true },
             orderBy: [{ displayOrder: 'asc' as const }, { createdAt: 'asc' as const }],
+          },
+          addOnLinks: {
+            orderBy: [{ displayOrder: 'asc' as const }, { createdAt: 'asc' as const }],
+            include: { addOn: true },
           },
         },
       },

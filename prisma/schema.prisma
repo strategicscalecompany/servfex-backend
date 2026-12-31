@@ -741,6 +741,8 @@ model ServicePackage {
   hubPackageConfigs  HubPackageConfig[]
   employeePackages   EmployeePackage[]
   addOns             PackageAddOn[]
+  addOnLinks         PackageAddOnLink[]
+  blockLinks         PackageBlockLink[]
 
   @@index([serviceId])
   @@index([isActive])
@@ -768,6 +770,75 @@ model PackageAddOn {
 
   @@index([packageId])
   @@index([packageId, isActive, displayOrder])
+}
+
+/// Reusable add-on created on the Add-ons page, then linked to packages.
+model CatalogAddOn {
+  id               String             @id @default(uuid()) @map("_id")
+  name             String
+  shortDescription String?
+  originalPrice    String
+  discountedPrice  String
+  durationMinutes  Int                @default(0)
+  imageUrl         String?
+  displayOrder     Int                @default(0)
+  isActive         Boolean            @default(true)
+  createdAt        DateTime           @default(now())
+  updatedAt        DateTime           @updatedAt
+  links            PackageAddOnLink[]
+
+  @@index([isActive, displayOrder])
+}
+
+model PackageAddOnLink {
+  id               String         @id @default(uuid()) @map("_id")
+  packageId        String
+  package          ServicePackage @relation(fields: [packageId], references: [id], onDelete: Cascade)
+  addOnId          String
+  addOn            CatalogAddOn   @relation(fields: [addOnId], references: [id], onDelete: Cascade)
+  /// Empty = available for every option under packageId.
+  optionPackageIds String[]       @default([])
+  displayOrder     Int            @default(0)
+  createdAt        DateTime       @default(now())
+
+  @@unique([packageId, addOnId])
+  @@index([packageId])
+  @@index([addOnId])
+}
+
+enum CatalogBlockKind {
+  PROCESS
+  INCLUDED
+  EQUIPMENT
+}
+
+/// Reusable process, included, or equipment block created on its own page, then linked to packages.
+model CatalogBlock {
+  id        String             @id @default(uuid()) @map("_id")
+  kind      CatalogBlockKind
+  name      String
+  title     String
+  items     Json               @default("[]")
+  isActive  Boolean            @default(true)
+  createdAt DateTime           @default(now())
+  updatedAt DateTime           @updatedAt
+  links     PackageBlockLink[]
+
+  @@index([kind, isActive])
+}
+
+model PackageBlockLink {
+  id           String         @id @default(uuid()) @map("_id")
+  packageId    String
+  package      ServicePackage @relation(fields: [packageId], references: [id], onDelete: Cascade)
+  blockId      String
+  block        CatalogBlock   @relation(fields: [blockId], references: [id], onDelete: Cascade)
+  displayOrder Int            @default(0)
+  createdAt    DateTime       @default(now())
+
+  @@unique([packageId, blockId])
+  @@index([packageId])
+  @@index([blockId])
 }
 
 model VendorService {
