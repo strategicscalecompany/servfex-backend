@@ -22,6 +22,7 @@ import {
 } from '../services/review-notification.service';
 import { scheduleDispatch } from '../services/dispatch.scheduler';
 import { asDecimal, toMoney } from '../utils/money';
+import { priceSelectedAddOns } from '../utils/booking-addons';
 import { normalizeIndianMobile } from '../utils/otp.util';
 import {
   confirmMobileOtp,
@@ -165,6 +166,7 @@ export const createBookingSchema = z.object({
   scheduledStartAt: z.string().min(10).optional().nullable(),
   scheduledEndAt: z.string().min(10).optional().nullable(),
   quantity: z.coerce.number().int().min(1).max(9).optional().default(1),
+  addOnIds: z.array(z.string().uuid()).max(20).optional().default([]),
   slotHoldId: z.string().uuid().optional().nullable(),
   slotType: z.enum(['NORMAL', 'EXPRESS']).optional(),
   paymentMethod: z.enum(['ONLINE', 'CASH', 'UPI', 'CARD', 'WALLET']).default('ONLINE'),
@@ -810,6 +812,14 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
         ? Math.max(0, Math.floor(cartGroupIndexRaw))
         : null;
 
+    if (Array.isArray(req.body?.addOnIds) && req.body.addOnIds.length > 0) {
+      const earlyAddOns = await priceSelectedAddOns(packageId, req.body.addOnIds);
+      if (earlyAddOns.error) {
+        sendError(res, 'ADDON_NOT_AVAILABLE', earlyAddOns.error, 400);
+        return;
+      }
+    }
+
     let consumedHold: Awaited<ReturnType<typeof consumeSlotHold>> | null = null;
     if (slotHoldId) {
       try {
@@ -945,6 +955,12 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
     const taxes = new Prisma.Decimal(0);
     const effectiveQuantity = Math.min(9, Math.max(1, Number(rawQuantity) || 1));
     basePrice = basePrice.mul(effectiveQuantity);
+    const pricedAddOns = await priceSelectedAddOns(actualPackageId, req.body?.addOnIds);
+    if (pricedAddOns.error) {
+      sendError(res, 'ADDON_NOT_AVAILABLE', pricedAddOns.error, 400);
+      return;
+    }
+    basePrice = basePrice.plus(pricedAddOns.total);
     const totalAmount = basePrice;
     const preparedShare = (req as Request & { servfexCoinShare?: { coins: number; discount: string } }).servfexCoinShare;
     let coinShare = preparedShare || { coins: 0, discount: '0.00' };
@@ -1085,6 +1101,7 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
           scheduledStartAt: timedStart,
           scheduledEndAt: timedEnd,
           quantity: effectiveQuantity,
+          selectedAddOns: pricedAddOns.items,
           slotType: effectiveSlotType,
           requiredProfessionals,
           slotHoldId: consumedHold?.id || null,
@@ -1489,7 +1506,7 @@ export const createCartBookings = async (req: Request, res: Response): Promise<v
       const priced = await priceQuoteItems(
         userId,
         items[0]?.addressId,
-        items.map((item: any) => ({ serviceId: item.serviceId, packageId: item.packageId, quantity: item.quantity }))
+        items.map((item: any) => ({ serviceId: item.serviceId, packageId: item.packageId, quantity: item.quantity, addOnIds: item.addOnIds }))
       );
       const quote = await quoteRedemption(userId, priced.subtotal, true);
       if (quote.coinsToUse > 0) {

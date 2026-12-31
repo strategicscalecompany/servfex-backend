@@ -14,6 +14,7 @@ import {
   saveCoinSettings,
 } from '../services/coins.service';
 import { asDecimal, toMoney } from '../utils/money';
+import { priceSelectedAddOns } from '../utils/booking-addons';
 import { isValidCoordinate, resolveWarehouse, type WarehouseCandidate } from '../services/dispatch.rules';
 
 export const coinQuoteSchema = z.object({
@@ -23,6 +24,7 @@ export const coinQuoteSchema = z.object({
     serviceId: z.string().min(1),
     packageId: z.string().optional().nullable(),
     quantity: z.number().int().min(1).max(9).optional(),
+    addOnIds: z.array(z.string().uuid()).max(20).optional(),
   })).min(1).max(10),
 });
 
@@ -66,7 +68,7 @@ export const getCustomerWallet = async (req: Request, res: Response): Promise<vo
   }
 };
 
-export async function priceQuoteItems(userId: string, addressId: string | null | undefined, items: Array<{ serviceId: string; packageId?: string | null; quantity?: number }>) {
+export async function priceQuoteItems(userId: string, addressId: string | null | undefined, items: Array<{ serviceId: string; packageId?: string | null; quantity?: number; addOnIds?: string[] }>) {
   const address = addressId
     ? await prisma.userAddress.findFirst({ where: { id: addressId, userId } })
     : await prisma.userAddress.findFirst({ where: { userId }, orderBy: [{ isDefault: 'desc' }, { createdAt: 'desc' }] });
@@ -116,7 +118,9 @@ export async function priceQuoteItems(userId: string, addressId: string | null |
       if (custom != null && String(custom).trim() !== '') base = asDecimal(custom);
     }
     const qty = Math.min(9, Math.max(1, item.quantity || 1));
-    lines.push({ serviceId: service.id, packageId: selected?.id || null, subtotal: toMoney(base.mul(qty)) });
+    const pricedAddOns = await priceSelectedAddOns(selected?.id, item.addOnIds);
+    if (pricedAddOns.error) throw new CoinError('ADDON_NOT_AVAILABLE', pricedAddOns.error);
+    lines.push({ serviceId: service.id, packageId: selected?.id || null, subtotal: toMoney(base.mul(qty).plus(pricedAddOns.total)) });
   }
   const subtotal = lines.reduce((sum, line) => sum.plus(asDecimal(line.subtotal)), asDecimal(0));
   return { lines, subtotal: toMoney(subtotal) };

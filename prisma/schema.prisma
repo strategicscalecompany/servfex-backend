@@ -898,6 +898,8 @@ model Booking {
   /// Teammates beyond helperEmployeeId; each earns helperPayoutAmount.
   extraCrewEmployeeIds String[]           @default([])
   quantity           Int                  @default(1)
+  /// Add-ons chosen on the package page. Prices are copied from the catalog at booking time.
+  selectedAddOns     Json                 @default("[]")
   slotHoldId         String?
 
   status             BookingStatus        @default(PENDING)
