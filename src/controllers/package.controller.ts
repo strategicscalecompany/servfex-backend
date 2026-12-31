@@ -8,6 +8,13 @@ import { Prisma } from '@prisma/client';
 import { toMoney } from '../utils/money';
 import { invalidateCatalogCache } from './catalog.controller';
 import { durationMinutesFromLabel } from '../config/scheduling';
+import {
+  includedLabels,
+  mergeIncludedImages,
+  mergeRequirementImages,
+  normalizeIncludedItems,
+  normalizeRequirements,
+} from '../utils/package-content';
 
 /** Keep Service.startingPrice = cheapest active package so tiles + hub fallbacks stay current. */
 async function syncServiceStartingPriceFromPackages(
@@ -60,15 +67,29 @@ async function syncServiceStartingPriceFromPackages(
 
 const processStepSchema = z.object({
   stepNumber: z.number().int().optional(),
-  title: z.string().min(1),
-  description: z.string(),
+  title: z.string().optional().default(''),
+  description: z.string().optional().default(''),
   imageUrl: z.string().optional().nullable(),
+}).refine((step) => Boolean(step.title?.trim() || step.description?.trim() || step.imageUrl), {
+  message: 'Each process step needs text or an image',
 });
 
 const requirementSchema = z.object({
-  iconUrl: z.string(),
-  label: z.string().min(1),
+  iconUrl: z.string().optional().default(''),
+  label: z.string().optional().default(''),
+}).refine((item) => Boolean(item.label?.trim() || item.iconUrl?.trim()), {
+  message: 'Each equipment item needs text or an image',
 });
+
+const includedItemSchema = z.union([
+  z.string(),
+  z.object({
+    label: z.string().optional().default(''),
+    imageUrl: z.string().optional().nullable(),
+  }).refine((item) => Boolean(item.label?.trim() || item.imageUrl), {
+    message: 'Each included item needs text or an image',
+  }),
+]);
 
 const faqSchema = z.object({
   question: z.string().min(1),
@@ -103,7 +124,8 @@ export const createPackageSchema = z.object({
     processTitle: z.string().optional().default('Our Process'),
     processSteps: z.array(processStepSchema).optional().default([]),
     whatsIncludedTitle: z.string().optional().default("What's Included"),
-    whatsIncluded: z.array(z.string()).optional().default([]),
+    whatsIncluded: z.array(includedItemSchema).optional().default([]),
+    includedItems: z.array(includedItemSchema).optional(),
     requirementsTitle: z.string().optional().default('What We Need From You'),
     requirements: z.array(requirementSchema).optional().default([]),
     pleaseNoteTitle: z.string().optional().default('Please Note'),
@@ -141,7 +163,8 @@ export const updatePackageSchema = z.object({
     processTitle: z.string().optional(),
     processSteps: z.array(processStepSchema).optional(),
     whatsIncludedTitle: z.string().optional(),
-    whatsIncluded: z.array(z.string()).optional(),
+    whatsIncluded: z.array(includedItemSchema).optional(),
+    includedItems: z.array(includedItemSchema).optional(),
     requirementsTitle: z.string().optional(),
     requirements: z.array(requirementSchema).optional(),
     pleaseNoteTitle: z.string().optional(),
@@ -198,6 +221,48 @@ async function uploadRequirementIcons(requirements: Array<{ iconUrl: string; lab
       }
     })
   );
+}
+
+async function uploadIncludedImages(items: Array<{ label: string; imageUrl: string }>): Promise<typeof items> {
+  return Promise.all(
+    items.map(async (item) => {
+      if (!item.imageUrl) return item;
+      try {
+        const uploaded = await uploadToCloudinary(item.imageUrl, 'servfex/packages/included');
+        return { ...item, imageUrl: uploaded };
+      } catch {
+        return item;
+      }
+    })
+  );
+}
+
+async function inheritHubEnablement(parentId: string, childId: string): Promise<void> {
+  const siblings = await prisma.servicePackage.findMany({
+    where: { parentPackageId: parentId },
+    select: { id: true },
+  });
+  const sourceIds = [parentId, ...siblings.map((row) => row.id).filter((id) => id !== childId)];
+  const enabled = await prisma.hubPackageConfig.findMany({
+    where: { packageId: { in: sourceIds }, isActive: true },
+  });
+  const byVendor = new Map<string, (typeof enabled)[number]>();
+  for (const row of enabled) {
+    if (!byVendor.has(row.vendorId)) byVendor.set(row.vendorId, row);
+  }
+  for (const row of byVendor.values()) {
+    await prisma.hubPackageConfig.upsert({
+      where: { vendorId_packageId: { vendorId: row.vendorId, packageId: childId } },
+      create: {
+        vendorId: row.vendorId,
+        packageId: childId,
+        requiredProfessionals: row.requiredProfessionals || 1,
+        isActive: true,
+        updatedBy: row.updatedBy,
+      },
+      update: {},
+    });
+  }
 }
 
 /**
@@ -288,7 +353,7 @@ export const createPackage = async (req: Request, res: Response, next: NextFunct
       originalPrice, discountedPrice, savingsLabel, pricePerUnitLabel, duration,
       cardImage, detailBannerImages, detailBannerVideo, offersBanner,
       highlightsTitle, highlights, processTitle, processSteps,
-      whatsIncludedTitle, whatsIncluded, requirementsTitle, requirements,
+      whatsIncludedTitle, whatsIncluded, includedItems, requirementsTitle, requirements,
       pleaseNoteTitle, pleaseNote, faqsTitle, faqs, reviews,
       displayOrder, isPopular, isActive,
     } = req.body;
@@ -313,8 +378,9 @@ export const createPackage = async (req: Request, res: Response, next: NextFunct
       detailBannerVideo ? uploadToCloudinary(detailBannerVideo, 'servfex/packages/videos').catch(() => detailBannerVideo) : Promise.resolve(null),
       offersBanner ? uploadToCloudinary(offersBanner, 'servfex/packages/offers').catch(() => offersBanner) : Promise.resolve(null),
       uploadProcessStepImages(processSteps || []),
-      uploadRequirementIcons(requirements || []),
+      uploadRequirementIcons(normalizeRequirements(requirements || [])),
     ]);
+    const uploadedIncluded = await uploadIncludedImages(normalizeIncludedItems(includedItems ?? whatsIncluded ?? []));
 
     // Set only by createSubPackage — never write parentPackageId otherwise (Mongo: missing, not null).
     const parentPackageId = res.locals.parentPackageId as string | undefined;
@@ -342,7 +408,8 @@ export const createPackage = async (req: Request, res: Response, next: NextFunct
           processTitle: processTitle || 'Our Process',
           processSteps: uploadedSteps as any,
           whatsIncludedTitle: whatsIncludedTitle || "What's Included",
-          whatsIncluded: whatsIncluded || [],
+          whatsIncluded: includedLabels(uploadedIncluded),
+          includedItems: uploadedIncluded as any,
           requirementsTitle: requirementsTitle || 'What We Need From You',
           requirements: uploadedRequirements as any,
           pleaseNoteTitle: pleaseNoteTitle || 'Please Note',
@@ -379,6 +446,10 @@ export const createPackage = async (req: Request, res: Response, next: NextFunct
       return created;
     });
 
+    if (parentPackageId) {
+      await inheritHubEnablement(parentPackageId, pkg.id);
+    }
+
     invalidateCatalogCache();
     sendSuccess(res, pkg, 201);
   } catch (error) {
@@ -398,7 +469,7 @@ export const updatePackage = async (req: Request, res: Response, next: NextFunct
       originalPrice, discountedPrice, savingsLabel, pricePerUnitLabel, duration,
       cardImage, detailBannerImages, detailBannerVideo, offersBanner,
       highlightsTitle, highlights, processTitle, processSteps,
-      whatsIncludedTitle, whatsIncluded, requirementsTitle, requirements,
+      whatsIncludedTitle, whatsIncluded, includedItems, requirementsTitle, requirements,
       pleaseNoteTitle, pleaseNote, faqsTitle, faqs, detailSectionOrder, reviews,
       displayOrder, isPopular, isActive, reason,
     } = req.body;
@@ -429,8 +500,12 @@ export const updatePackage = async (req: Request, res: Response, next: NextFunct
         ? (offersBanner ? uploadToCloudinary(offersBanner, 'servfex/packages/offers').catch(() => offersBanner) : Promise.resolve(null))
         : Promise.resolve(undefined),
       processSteps ? uploadProcessStepImages(processSteps) : Promise.resolve(undefined),
-      requirements ? uploadRequirementIcons(requirements) : Promise.resolve(undefined),
+      requirements ? uploadRequirementIcons(mergeRequirementImages(requirements, existing.requirements)) : Promise.resolve(undefined),
     ]);
+    const includedIncoming = includedItems ?? whatsIncluded;
+    const uploadedIncluded = includedIncoming !== undefined
+      ? await uploadIncludedImages(mergeIncludedImages(includedIncoming, existing))
+      : undefined;
 
     const updated = await prisma.$transaction(async (tx) => {
       const pkg = await tx.servicePackage.update({
@@ -465,7 +540,7 @@ export const updatePackage = async (req: Request, res: Response, next: NextFunct
           ...(processTitle !== undefined ? { processTitle } : {}),
           ...(uploadedSteps !== undefined ? { processSteps: uploadedSteps as any } : {}),
           ...(whatsIncludedTitle !== undefined ? { whatsIncludedTitle } : {}),
-          ...(whatsIncluded !== undefined ? { whatsIncluded } : {}),
+          ...(uploadedIncluded !== undefined ? { whatsIncluded: includedLabels(uploadedIncluded), includedItems: uploadedIncluded as any } : {}),
           ...(requirementsTitle !== undefined ? { requirementsTitle } : {}),
           ...(uploadedRequirements !== undefined ? { requirements: uploadedRequirements as any } : {}),
           ...(pleaseNoteTitle !== undefined ? { pleaseNoteTitle } : {}),

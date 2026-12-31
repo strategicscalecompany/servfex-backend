@@ -711,6 +711,8 @@ model ServicePackage {
   processSteps       Json     @default("[]")
   whatsIncludedTitle String?  @default("What's Included")
   whatsIncluded      String[]
+  /// Included rows with optional image. whatsIncluded stays the text labels for older apps.
+  includedItems      Json     @default("[]")
   requirementsTitle  String?  @default("What We Need From You")
   requirements       Json     @default("[]")
   pleaseNoteTitle    String?  @default("Please Note")

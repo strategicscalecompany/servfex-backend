@@ -7,16 +7,7 @@ import { logAuditEvent } from '../utils/audit';
 import { uploadToCloudinary } from '../utils/cloudinary';
 import { toMoney } from '../utils/money';
 import { invalidateCatalogCache } from './catalog.controller';
-
-const processItemSchema = z.object({
-  title: z.string().min(1),
-  description: z.string().optional().default(''),
-  imageUrl: z.string().optional().nullable(),
-});
-
-const labelItemSchema = z.object({
-  label: z.string().min(1),
-});
+import { includedLabels, normalizeIncludedItems, normalizeRequirements } from '../utils/package-content';
 
 export const catalogAddOnBodySchema = z.object({
   name: z.string().min(2),
@@ -39,7 +30,15 @@ export const catalogBlockBodySchema = z.object({
   kind: z.nativeEnum(CatalogBlockKind),
   name: z.string().min(2),
   title: z.string().min(1),
-  items: z.array(z.union([processItemSchema, labelItemSchema])).optional().default([]),
+  items: z.array(z.object({
+    title: z.string().optional().default(''),
+    description: z.string().optional().default(''),
+    label: z.string().optional().default(''),
+    imageUrl: z.string().optional().nullable(),
+    iconUrl: z.string().optional().nullable(),
+  }).refine((item) => Boolean(item.title?.trim() || item.label?.trim() || item.description?.trim() || item.imageUrl || item.iconUrl), {
+    message: 'Each item needs text or an image',
+  })).optional().default([]),
   isActive: z.boolean().optional().default(true),
 });
 
@@ -81,6 +80,21 @@ async function hostImage(imageUrl: string | null | undefined) {
   return uploadToCloudinary(imageUrl, 'servfex/catalog/library').catch(() => imageUrl);
 }
 
+async function hostBlockItems(items: any[]) {
+  return Promise.all(
+    (items || []).map(async (item) => {
+      if (!item || typeof item !== 'object') return item;
+      const imageUrl = item.imageUrl || item.iconUrl || null;
+      const hosted = imageUrl ? await hostImage(imageUrl) : null;
+      return {
+        ...item,
+        ...(item.imageUrl !== undefined || hosted ? { imageUrl: hosted } : {}),
+        ...(item.iconUrl !== undefined ? { iconUrl: hosted || '' } : {}),
+      };
+    })
+  );
+}
+
 async function loadHostPackage(packageId: string) {
   return prisma.servicePackage.findUnique({
     where: { id: packageId },
@@ -115,11 +129,15 @@ async function applyBlockToPackage(packageId: string, block: { kind: CatalogBloc
     return;
   }
 
-  const labels = items.map((item) => String(item?.label || item || '').trim()).filter(Boolean);
   if (block.kind === 'INCLUDED') {
+    const includedItems = normalizeIncludedItems(items);
     await prisma.servicePackage.update({
       where: { id: packageId },
-      data: { whatsIncludedTitle: block.title, whatsIncluded: labels },
+      data: {
+        whatsIncludedTitle: block.title,
+        whatsIncluded: includedLabels(includedItems),
+        includedItems: includedItems as any,
+      },
     });
     return;
   }
@@ -128,7 +146,7 @@ async function applyBlockToPackage(packageId: string, block: { kind: CatalogBloc
     where: { id: packageId },
     data: {
       requirementsTitle: block.title,
-      requirements: labels.map((label) => ({ iconUrl: '', label })),
+      requirements: normalizeRequirements(items) as any,
     },
   });
 }
@@ -242,7 +260,7 @@ export const createCatalogBlock = async (req: Request, res: Response, next: Next
         kind: body.kind,
         name: body.name.trim(),
         title: body.title.trim(),
-        items: body.items ?? [],
+        items: await hostBlockItems(body.items ?? []),
         isActive: body.isActive ?? true,
       },
     });
@@ -269,7 +287,7 @@ export const updateCatalogBlock = async (req: Request, res: Response, next: Next
       data: {
         ...(body.name !== undefined ? { name: body.name.trim() } : {}),
         ...(body.title !== undefined ? { title: body.title.trim() } : {}),
-        ...(body.items !== undefined ? { items: body.items } : {}),
+        ...(body.items !== undefined ? { items: await hostBlockItems(body.items) } : {}),
         ...(body.isActive !== undefined ? { isActive: body.isActive } : {}),
       },
     });

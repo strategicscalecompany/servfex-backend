@@ -5,6 +5,7 @@ import { prisma } from '../config/prisma';
 import { sendSuccess, sendError } from '../utils/response';
 import { haversineKm, isValidCoordinate } from '../services/dispatch.rules';
 import { toMoney } from '../utils/money';
+import { withCatalogContent } from '../utils/package-content';
 
 interface CacheEntry<T> {
   data: T;
@@ -337,6 +338,7 @@ const sanitizeCatalogService = (s: any) => ({
             : s.category.icon,
       }
     : null,
+  packages: Array.isArray(s.packages) ? s.packages.map((pkg: any) => withCatalogContent(pkg)) : s.packages,
 });
 
 /**
