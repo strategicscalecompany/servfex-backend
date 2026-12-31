@@ -100,7 +100,7 @@ const faqSchema = z.object({
 
 const detailBlockSchema = z.object({
   id: z.string().min(1).max(80),
-  kind: z.enum(['TEXT', 'COLLAGE', 'COVERED', 'EXCLUDED']).optional().default('TEXT'),
+  kind: z.enum(['TEXT', 'COLLAGE', 'COVERED', 'EXCLUDED', 'REQUIREMENTS', 'ADDONS', 'MEDIA', 'HIGHLIGHTS', 'PROCESS', 'INCLUDED', 'EQUIPMENT', 'NOTE', 'FAQ']).optional().default('TEXT'),
   title: z.string().max(160).optional().default(''),
   text: z.string().max(2000).optional().default(''),
   imageUrl: z.string().optional().nullable(),
@@ -112,8 +112,18 @@ const detailBlockSchema = z.object({
   rows: z.array(z.object({
     text: z.string().max(240).optional().default(''),
   })).max(20).optional().default([]),
+  optionIds: z.array(z.string()).max(40).optional().default([]),
+  highlights: z.array(z.string()).max(40).optional().default([]),
+  processSteps: z.array(processStepSchema).max(20).optional().default([]),
+  includedItems: z.array(includedItemSchema).max(40).optional().default([]),
+  requirements: z.array(requirementSchema).max(40).optional().default([]),
+  pleaseNote: z.array(z.string()).max(40).optional().default([]),
+  faqs: z.array(faqSchema).max(20).optional().default([]),
 }).refine((block) => {
   const kind = block.kind || 'TEXT';
+  if (['REQUIREMENTS', 'ADDONS', 'MEDIA', 'HIGHLIGHTS', 'PROCESS', 'INCLUDED', 'EQUIPMENT', 'NOTE', 'FAQ'].includes(kind)) {
+    return true;
+  }
   if (kind === 'COLLAGE') {
     return Boolean(block.title?.trim() || block.text?.trim() || block.items?.some((item) => item.label?.trim() || item.imageUrl));
   }
@@ -200,8 +210,8 @@ export const updatePackageSchema = z.object({
     pleaseNote: z.array(z.string()).optional(),
     faqsTitle: z.string().optional(),
     faqs: z.array(faqSchema).optional(),
-    detailSectionOrder: z.array(z.string()).max(40).optional(),
-    detailBlocks: z.array(detailBlockSchema).max(20).optional(),
+    detailSectionOrder: z.array(z.string()).max(80).optional(),
+    detailBlocks: z.array(detailBlockSchema).max(40).optional(),
     reviews: z.array(z.any()).optional(),
     displayOrder: z.number().int().optional(),
     isPopular: z.boolean().optional(),
@@ -298,7 +308,13 @@ async function inheritHubEnablement(parentId: string, childId: string): Promise<
 /**
  * Upload process step images to Cloudinary in parallel
  */
-async function uploadDetailBlockImages<T extends { imageUrl: string; items: Array<{ label: string; imageUrl: string }> }>(blocks: T[]): Promise<T[]> {
+async function uploadDetailBlockImages<T extends {
+  imageUrl: string;
+  items: Array<{ label: string; imageUrl: string }>;
+  processSteps?: Array<{ title: string; description: string; imageUrl?: string | null; stepNumber?: number }>;
+  includedItems?: Array<{ label: string; imageUrl: string }>;
+  requirements?: Array<{ label: string; iconUrl: string }>;
+}>(blocks: T[]): Promise<T[]> {
   return Promise.all(
     blocks.map(async (block) => {
       let imageUrl = block.imageUrl;
@@ -319,7 +335,16 @@ async function uploadDetailBlockImages<T extends { imageUrl: string; items: Arra
           }
         })
       );
-      return { ...block, imageUrl, items };
+      const processSteps = block.processSteps
+        ? await uploadProcessStepImages(block.processSteps)
+        : block.processSteps;
+      const includedItems = block.includedItems
+        ? await uploadIncludedImages(block.includedItems)
+        : block.includedItems;
+      const requirements = block.requirements
+        ? await uploadRequirementIcons(block.requirements)
+        : block.requirements;
+      return { ...block, imageUrl, items, processSteps, includedItems, requirements };
     })
   );
 }
