@@ -183,6 +183,12 @@ import {
   getPackageQuantityTree,
   togglePackageAllowQuantity,
   togglePackageAllowQuantitySchema,
+  createPackageGroup,
+  createPackageGroupSchema,
+  attachPackagesToGroup,
+  attachPackagesSchema,
+  detachPackageFromGroup,
+  detachPackageSchema,
 } from '../controllers/package.controller';
 
 const router = Router();
@@ -278,7 +284,10 @@ router.get('/services/:serviceId/packages', getPackages);
 router.post('/services/:serviceId/packages', validate(createPackageSchema), createPackage);
 router.get('/sub-categories/:subCategoryId/packages', getSubCategoryPackages);
 router.post('/sub-categories/:subCategoryId/packages', validate(createPackageSchema), createSubCategoryPackage);
+router.post('/sub-categories/:subCategoryId/package-groups', validate(createPackageGroupSchema), createPackageGroup);
 router.post('/packages/:parentId/sub-packages', validate(createPackageSchema), createSubPackage);
+router.post('/packages/:parentId/attach', validate(attachPackagesSchema), attachPackagesToGroup);
+router.post('/packages/:id/detach', validate(detachPackageSchema), detachPackageFromGroup);
 router.patch('/packages/reorder', validate(reorderPackagesSchema), reorderPackages);
 router.get('/packages/:id', getPackageById);
 router.patch('/packages/:id', validate(updatePackageSchema), updatePackage);

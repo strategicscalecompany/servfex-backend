@@ -805,6 +805,297 @@ export const getPackageQuantityTree = async (
   }
 };
 
+export const attachPackagesSchema = z.object({
+  params: z.object({ parentId: z.string().uuid() }),
+  body: z.object({
+    packageIds: z.array(z.string().uuid()).min(1),
+  }),
+});
+
+export const detachPackageSchema = z.object({
+  params: z.object({ id: z.string().uuid() }),
+});
+
+export const createPackageGroupSchema = z.object({
+  params: z.object({ subCategoryId: z.string().uuid() }),
+  body: z.object({
+    name: z.string().min(2),
+    packageIds: z.array(z.string().uuid()).min(1),
+    cardImage: z.string().optional().nullable(),
+    sectionTitle: z.string().optional().nullable(),
+  }),
+});
+
+const packagePrice = (pkg: { discountedPrice?: string | null; price?: string | null; originalPrice?: string | null }) =>
+  Number(pkg.discountedPrice || pkg.price || pkg.originalPrice || 0);
+
+async function loadGroupParent(parentId: string) {
+  return prisma.servicePackage.findUnique({
+    where: { id: parentId },
+    select: { id: true, serviceId: true, parentPackageId: true, name: true },
+  });
+}
+
+async function assertAttachablePackages(parent: { id: string; serviceId: string }, packageIds: string[]) {
+  const uniqueIds = [...new Set(packageIds)];
+  if (uniqueIds.includes(parent.id)) {
+    return { error: { code: 'INVALID_PACKAGE_GROUP', message: 'A package cannot be grouped under itself.' } };
+  }
+
+  const packages = await prisma.servicePackage.findMany({
+    where: { id: { in: uniqueIds } },
+    select: {
+      id: true,
+      name: true,
+      serviceId: true,
+      parentPackageId: true,
+      subPackages: { select: { id: true }, take: 1 },
+    },
+  });
+
+  if (packages.length !== uniqueIds.length) {
+    return { error: { code: 'PACKAGE_NOT_FOUND', message: 'One or more selected packages were not found.' } };
+  }
+
+  for (const pkg of packages) {
+    if (pkg.serviceId !== parent.serviceId) {
+      return { error: { code: 'PACKAGE_SERVICE_MISMATCH', message: `"${pkg.name}" belongs to a different service.` } };
+    }
+    if (pkg.parentPackageId && pkg.parentPackageId !== parent.id) {
+      return { error: { code: 'PACKAGE_ALREADY_GROUPED', message: `"${pkg.name}" is already an option under another package.` } };
+    }
+    if (pkg.subPackages.length > 0) {
+      return { error: { code: 'PACKAGE_IS_GROUP', message: `"${pkg.name}" already has options. Move those options first.` } };
+    }
+  }
+
+  return { packages: packages.filter((pkg) => pkg.parentPackageId !== parent.id) };
+}
+
+async function unsetParentPackageId(packageId: string) {
+  await prisma.$runCommandRaw({
+    update: 'ServicePackage',
+    updates: [{ q: { _id: packageId }, u: { $unset: { parentPackageId: '' } } }],
+  });
+}
+
+/**
+ * POST /admin/sub-categories/:subCategoryId/package-groups
+ * Create a parent card and attach existing live packages under it.
+ * Selected package ids, prices, hub settings, and bookings stay unchanged.
+ */
+export const createPackageGroup = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  try {
+    const subCategoryId = req.params.subCategoryId as string;
+    const { name, packageIds, cardImage, sectionTitle } = req.body as z.infer<typeof createPackageGroupSchema>['body'];
+
+    const subCategory = await prisma.serviceSubCategory.findUnique({ where: { id: subCategoryId } });
+    if (!subCategory) {
+      sendError(res, 'SUBCATEGORY_NOT_FOUND', 'Sub-category not found', 404);
+      return;
+    }
+
+    const service = await prisma.service.findFirst({
+      where: { subCategoryId, deletedAt: null },
+      select: { id: true },
+    });
+    if (!service) {
+      sendError(res, 'SERVICE_NOT_FOUND', 'No service found for this sub-category.', 404);
+      return;
+    }
+
+    const selected = await prisma.servicePackage.findMany({
+      where: { id: { in: [...new Set(packageIds)] } },
+      select: {
+        id: true,
+        name: true,
+        serviceId: true,
+        parentPackageId: true,
+        originalPrice: true,
+        discountedPrice: true,
+        price: true,
+        duration: true,
+        cardImage: true,
+        subPackages: { select: { id: true }, take: 1 },
+      },
+    });
+
+    if (selected.length !== new Set(packageIds).size) {
+      sendError(res, 'PACKAGE_NOT_FOUND', 'One or more selected packages were not found.', 404);
+      return;
+    }
+
+    for (const pkg of selected) {
+      if (pkg.serviceId !== service.id) {
+        sendError(res, 'PACKAGE_SERVICE_MISMATCH', `"${pkg.name}" belongs to a different service.`, 400);
+        return;
+      }
+      if (pkg.parentPackageId) {
+        sendError(res, 'PACKAGE_ALREADY_GROUPED', `"${pkg.name}" is already an option under another package.`, 400);
+        return;
+      }
+      if (pkg.subPackages.length > 0) {
+        sendError(res, 'PACKAGE_IS_GROUP', `"${pkg.name}" already has options. Move those options first.`, 400);
+        return;
+      }
+    }
+
+    const cheapest = selected.reduce((best, pkg) => (packagePrice(pkg) < packagePrice(best) ? pkg : best));
+    const hostedCardImage = cardImage
+      ? await uploadToCloudinary(cardImage, 'servfex/packages/cards').catch(() => cardImage)
+      : cheapest.cardImage || null;
+    const sellPrice = toMoney(cheapest.discountedPrice || cheapest.price || 0);
+    const originalPrice = toMoney(cheapest.originalPrice || sellPrice);
+    const duration = cheapest.duration || '60 mins';
+
+    const group = await prisma.$transaction(async (tx) => {
+      const created = await tx.servicePackage.create({
+        data: {
+          serviceId: service.id,
+          name: name.trim(),
+          title: name.trim(),
+          shortDescription: name.trim(),
+          description: name.trim(),
+          sectionTitle: sectionTitle?.trim() || null,
+          originalPrice,
+          discountedPrice: sellPrice,
+          price: sellPrice,
+          duration,
+          durationMinutes: durationMinutesFromLabel(duration),
+          cardImage: hostedCardImage,
+          detailBannerImages: [],
+          highlights: [],
+          processSteps: [],
+          whatsIncluded: [],
+          requirements: [],
+          pleaseNote: [],
+          faqs: [],
+          reviews: [],
+        },
+      });
+
+      await tx.servicePackage.updateMany({
+        where: { id: { in: selected.map((pkg) => pkg.id) } },
+        data: { parentPackageId: created.id },
+      });
+
+      await logAuditEvent({
+        superAdminId: req.user!.userId,
+        action: 'PACKAGE_GROUP_CREATED',
+        entityType: 'ServicePackage',
+        entityId: created.id,
+        after: { name: created.name, packageIds: selected.map((pkg) => pkg.id) },
+        ipAddress: req.ip,
+        userAgent: req.headers['user-agent'],
+        tx,
+      });
+
+      await syncServiceStartingPriceFromPackages(tx, service.id);
+      return created;
+    });
+
+    invalidateCatalogCache();
+    sendSuccess(res, group, 201);
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * POST /admin/packages/:parentId/attach
+ * Move existing live packages under a parent. Ids, prices, and bookings stay the same.
+ */
+export const attachPackagesToGroup = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  try {
+    const parentId = req.params.parentId as string;
+    const { packageIds } = req.body as z.infer<typeof attachPackagesSchema>['body'];
+    const parent = await loadGroupParent(parentId);
+    if (!parent) {
+      sendError(res, 'PACKAGE_NOT_FOUND', 'Parent package not found', 404);
+      return;
+    }
+    if (parent.parentPackageId) {
+      sendError(res, 'SUB_PACKAGE_NESTING_NOT_ALLOWED', 'Options can only be added to a main package.', 400);
+      return;
+    }
+
+    const checked = await assertAttachablePackages(parent, packageIds);
+    if (checked.error) {
+      sendError(res, checked.error.code, checked.error.message, checked.error.code === 'PACKAGE_NOT_FOUND' ? 404 : 400);
+      return;
+    }
+
+    const toAttach = checked.packages ?? [];
+    if (toAttach.length > 0) {
+      await prisma.$transaction(async (tx) => {
+        await tx.servicePackage.updateMany({
+          where: { id: { in: toAttach.map((pkg) => pkg.id) } },
+          data: { parentPackageId: parent.id },
+        });
+        await logAuditEvent({
+          superAdminId: req.user!.userId,
+          action: 'PACKAGES_ATTACHED_TO_GROUP',
+          entityType: 'ServicePackage',
+          entityId: parent.id,
+          after: { packageIds: toAttach.map((pkg) => pkg.id) },
+          ipAddress: req.ip,
+          userAgent: req.headers['user-agent'],
+          tx,
+        });
+        await syncServiceStartingPriceFromPackages(tx, parent.serviceId);
+      });
+    }
+
+    invalidateCatalogCache();
+    sendSuccess(res, { parentId: parent.id, attachedIds: toAttach.map((pkg) => pkg.id) });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * POST /admin/packages/:id/detach
+ * Move a live option back to a standalone package. Id, price, and bookings stay the same.
+ */
+export const detachPackageFromGroup = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  try {
+    const id = req.params.id as string;
+    const existing = await prisma.servicePackage.findUnique({
+      where: { id },
+      select: { id: true, name: true, serviceId: true, parentPackageId: true },
+    });
+    if (!existing) {
+      sendError(res, 'PACKAGE_NOT_FOUND', 'Package not found', 404);
+      return;
+    }
+    if (!existing.parentPackageId) {
+      sendError(res, 'PACKAGE_NOT_GROUPED', 'This package is already a standalone package.', 400);
+      return;
+    }
+
+    await unsetParentPackageId(existing.id);
+    await prisma.$transaction(async (tx) => {
+      await logAuditEvent({
+        superAdminId: req.user!.userId,
+        action: 'PACKAGE_DETACHED_FROM_GROUP',
+        entityType: 'ServicePackage',
+        entityId: existing.id,
+        before: { parentPackageId: existing.parentPackageId },
+        after: { parentPackageId: null },
+        ipAddress: req.ip,
+        userAgent: req.headers['user-agent'],
+        tx,
+      });
+      await syncServiceStartingPriceFromPackages(tx, existing.serviceId);
+    });
+
+    invalidateCatalogCache();
+    sendSuccess(res, { id: existing.id, parentPackageId: null });
+  } catch (error) {
+    next(error);
+  }
+};
+
 export const togglePackageAllowQuantitySchema = z.object({
   allowQuantity: z.boolean(),
 });
