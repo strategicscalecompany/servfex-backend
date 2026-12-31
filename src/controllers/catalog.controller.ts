@@ -312,6 +312,12 @@ const CATALOG_SERVICE_INCLUDE = {
   packages: {
     where: { isActive: true },
     orderBy: [{ displayOrder: 'asc' as const }, { discountedPrice: 'asc' as const }],
+    include: {
+      addOns: {
+        where: { isActive: true },
+        orderBy: [{ displayOrder: 'asc' as const }, { createdAt: 'asc' as const }],
+      },
+    },
   },
 } satisfies Prisma.ServiceInclude;
 
@@ -376,11 +382,19 @@ const nestSubPackages = (packages: any[], isReachable: (pkg: any) => boolean): a
       if (kids.length === 0) continue; // nothing in this group is available at the hub
       const price = (k: any) => Number(k.discountedPrice ?? k.originalPrice ?? Number.POSITIVE_INFINITY);
       const cheapest = kids.reduce((a, b) => (price(b) < price(a) ? b : a));
+      const addOns = Array.isArray(pkg.addOns) ? pkg.addOns : [];
       result.push({
         ...pkg,
         discountedPrice: cheapest.discountedPrice ?? pkg.discountedPrice,
         originalPrice: cheapest.originalPrice ?? pkg.originalPrice,
-        subPackages: kids,
+        addOns,
+        subPackages: kids.map((kid) => ({
+          ...kid,
+          addOns: addOns.filter((addOn: any) => {
+            const optionIds = Array.isArray(addOn.optionPackageIds) ? addOn.optionPackageIds : [];
+            return optionIds.length === 0 || optionIds.includes(kid.id);
+          }),
+        })),
       });
     } else if (isReachable(pkg)) {
       result.push({ ...pkg, subPackages: [] });
@@ -760,6 +774,12 @@ export const getCatalogServiceById = async (req: Request, res: Response): Promis
         packages: {
           where: { isActive: true },
           orderBy: [{ displayOrder: 'asc' }, { discountedPrice: 'asc' }],
+          include: {
+            addOns: {
+              where: { isActive: true },
+              orderBy: [{ displayOrder: 'asc' }, { createdAt: 'asc' }],
+            },
+          },
         },
         reviews: {
           where: { isHidden: false },
@@ -861,6 +881,12 @@ export const getPopularServices = async (req: Request, res: Response): Promise<v
       packages: {
         where: { isActive: true },
         orderBy: { discountedPrice: 'asc' as const },
+        include: {
+          addOns: {
+            where: { isActive: true },
+            orderBy: [{ displayOrder: 'asc' as const }, { createdAt: 'asc' as const }],
+          },
+        },
       },
     } satisfies Prisma.ServiceInclude;
 

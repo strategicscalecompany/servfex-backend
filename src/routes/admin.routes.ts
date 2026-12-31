@@ -190,6 +190,16 @@ import {
   detachPackageFromGroup,
   detachPackageSchema,
 } from '../controllers/package.controller';
+import {
+  listPackageAddOns,
+  createPackageAddOn,
+  updatePackageAddOn,
+  deletePackageAddOn,
+  createAddOnSchema,
+  updateAddOnSchema,
+  addOnIdSchema,
+  packageAddOnsSchema,
+} from '../controllers/addon.controller';
 
 const router = Router();
 
@@ -297,6 +307,10 @@ router.patch(
   togglePackageAllowQuantity
 );
 router.get('/catalog/quantity-tree', getPackageQuantityTree);
+router.get('/packages/:packageId/add-ons', validate(packageAddOnsSchema), listPackageAddOns);
+router.post('/packages/:packageId/add-ons', validate(createAddOnSchema), createPackageAddOn);
+router.patch('/add-ons/:id', validate(updateAddOnSchema), updatePackageAddOn);
+router.delete('/add-ons/:id', validate(addOnIdSchema), deletePackageAddOn);
 router.delete('/packages/:id', deletePackage);
 
 // ==========================================
