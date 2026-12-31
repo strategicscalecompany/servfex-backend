@@ -104,11 +104,11 @@ const detailBlockSchema = z.object({
   title: z.string().max(160).optional().default(''),
   text: z.string().max(2000).optional().default(''),
   imageUrl: z.string().optional().nullable(),
-  layout: z.enum(['3x2', '4x1']).optional().nullable(),
+  layout: z.string().regex(/^[1-4]x[1-3]$/).optional().nullable(),
   items: z.array(z.object({
     label: z.string().max(80).optional().default(''),
     imageUrl: z.string().optional().nullable(),
-  })).max(6).optional().default([]),
+  })).max(12).optional().default([]),
   rows: z.array(z.object({
     text: z.string().max(240).optional().default(''),
   })).max(20).optional().default([]),

@@ -1,7 +1,7 @@
 export type IncludedItem = { label: string; imageUrl: string };
 export type RequirementItem = { label: string; iconUrl: string };
 export type DetailBlockKind = 'TEXT' | 'COLLAGE' | 'COVERED' | 'EXCLUDED';
-export type CollageLayout = '3x2' | '4x1';
+export type CollageLayout = `${1 | 2 | 3 | 4}x${1 | 2 | 3}`;
 export type DetailBlock = {
   id: string;
   kind: DetailBlockKind;
@@ -97,8 +97,9 @@ export function normalizeDetailBlocks(value: unknown): DetailBlock[] {
     const title = text(item?.title);
     const body = text(item?.text || item?.description);
     const imageUrl = text(item?.imageUrl);
-    const layout = text(item?.layout) === '4x1' ? '4x1' : kind === 'COLLAGE' ? '3x2' : '';
-    const limit = layout === '4x1' ? 4 : 6;
+    const layoutMatch = text(item?.layout).match(/^([1-4])x([1-3])$/);
+    const layout = (layoutMatch ? `${layoutMatch[1]}x${layoutMatch[2]}` : kind === 'COLLAGE' ? '3x2' : '') as DetailBlock['layout'];
+    const limit = layoutMatch ? Number(layoutMatch[1]) * Number(layoutMatch[2]) : 6;
     const items = (Array.isArray(item?.items) ? item.items : [])
       .map((cell: { label?: unknown; imageUrl?: unknown }) => ({
         label: text(cell?.label),
