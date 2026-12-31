@@ -148,6 +148,7 @@ export const updatePackageSchema = z.object({
     pleaseNote: z.array(z.string()).optional(),
     faqsTitle: z.string().optional(),
     faqs: z.array(faqSchema).optional(),
+    detailSectionOrder: z.array(z.string()).max(12).optional(),
     reviews: z.array(z.any()).optional(),
     displayOrder: z.number().int().optional(),
     isPopular: z.boolean().optional(),
@@ -398,7 +399,7 @@ export const updatePackage = async (req: Request, res: Response, next: NextFunct
       cardImage, detailBannerImages, detailBannerVideo, offersBanner,
       highlightsTitle, highlights, processTitle, processSteps,
       whatsIncludedTitle, whatsIncluded, requirementsTitle, requirements,
-      pleaseNoteTitle, pleaseNote, faqsTitle, faqs, reviews,
+      pleaseNoteTitle, pleaseNote, faqsTitle, faqs, detailSectionOrder, reviews,
       displayOrder, isPopular, isActive, reason,
     } = req.body;
 
@@ -471,6 +472,7 @@ export const updatePackage = async (req: Request, res: Response, next: NextFunct
           ...(pleaseNote !== undefined ? { pleaseNote } : {}),
           ...(faqsTitle !== undefined ? { faqsTitle } : {}),
           ...(faqs !== undefined ? { faqs } : {}),
+          ...(detailSectionOrder !== undefined ? { detailSectionOrder } : {}),
           ...(reviews !== undefined ? { reviews: reviews as any } : {}),
           ...(displayOrder !== undefined ? { displayOrder } : {}),
           ...(isPopular !== undefined ? { isPopular } : {}),

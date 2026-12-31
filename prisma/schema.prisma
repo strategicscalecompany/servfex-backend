@@ -717,6 +717,8 @@ model ServicePackage {
   pleaseNote         String[]
   faqsTitle          String?  @default("Frequently Asked Questions")
   faqs               Json     @default("[]")
+  /// Customer page section order. Empty uses the default order.
+  detailSectionOrder Json     @default("[]")
   reviews            Json     @default("[]")
 
   // Meta
