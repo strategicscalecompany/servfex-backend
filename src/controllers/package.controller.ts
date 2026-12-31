@@ -100,10 +100,28 @@ const faqSchema = z.object({
 
 const detailBlockSchema = z.object({
   id: z.string().min(1).max(80),
-  title: z.string().max(120).optional().default(''),
+  kind: z.enum(['TEXT', 'COLLAGE', 'COVERED', 'EXCLUDED']).optional().default('TEXT'),
+  title: z.string().max(160).optional().default(''),
   text: z.string().max(2000).optional().default(''),
   imageUrl: z.string().optional().nullable(),
-}).refine((block) => Boolean(block.title?.trim() || block.text?.trim() || block.imageUrl), {
+  layout: z.enum(['3x2', '4x1']).optional().nullable(),
+  items: z.array(z.object({
+    label: z.string().max(80).optional().default(''),
+    imageUrl: z.string().optional().nullable(),
+  })).max(6).optional().default([]),
+  rows: z.array(z.object({
+    text: z.string().max(240).optional().default(''),
+  })).max(20).optional().default([]),
+}).refine((block) => {
+  const kind = block.kind || 'TEXT';
+  if (kind === 'COLLAGE') {
+    return Boolean(block.title?.trim() || block.text?.trim() || block.items?.some((item) => item.label?.trim() || item.imageUrl));
+  }
+  if (kind === 'COVERED' || kind === 'EXCLUDED') {
+    return Boolean(block.title?.trim() || block.rows?.some((row) => row.text?.trim()));
+  }
+  return Boolean(block.title?.trim() || block.text?.trim() || block.imageUrl);
+}, {
   message: 'Each extra section needs text or an image',
 });
 
@@ -183,7 +201,7 @@ export const updatePackageSchema = z.object({
     faqsTitle: z.string().optional(),
     faqs: z.array(faqSchema).optional(),
     detailSectionOrder: z.array(z.string()).max(40).optional(),
-    detailBlocks: z.array(detailBlockSchema).max(12).optional(),
+    detailBlocks: z.array(detailBlockSchema).max(20).optional(),
     reviews: z.array(z.any()).optional(),
     displayOrder: z.number().int().optional(),
     isPopular: z.boolean().optional(),
@@ -280,16 +298,28 @@ async function inheritHubEnablement(parentId: string, childId: string): Promise<
 /**
  * Upload process step images to Cloudinary in parallel
  */
-async function uploadDetailBlockImages(blocks: Array<{ id: string; title: string; text: string; imageUrl: string }>): Promise<typeof blocks> {
+async function uploadDetailBlockImages<T extends { imageUrl: string; items: Array<{ label: string; imageUrl: string }> }>(blocks: T[]): Promise<T[]> {
   return Promise.all(
     blocks.map(async (block) => {
-      if (!block.imageUrl) return block;
-      try {
-        const uploaded = await uploadToCloudinary(block.imageUrl, 'servfex/packages/blocks');
-        return { ...block, imageUrl: uploaded };
-      } catch {
-        return block;
+      let imageUrl = block.imageUrl;
+      if (imageUrl) {
+        try {
+          imageUrl = await uploadToCloudinary(imageUrl, 'servfex/packages/blocks');
+        } catch {
+          imageUrl = block.imageUrl;
+        }
       }
+      const items = await Promise.all(
+        (block.items || []).map(async (item) => {
+          if (!item.imageUrl) return item;
+          try {
+            return { ...item, imageUrl: await uploadToCloudinary(item.imageUrl, 'servfex/packages/blocks') };
+          } catch {
+            return item;
+          }
+        })
+      );
+      return { ...block, imageUrl, items };
     })
   );
 }

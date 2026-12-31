@@ -1,6 +1,17 @@
 export type IncludedItem = { label: string; imageUrl: string };
 export type RequirementItem = { label: string; iconUrl: string };
-export type DetailBlock = { id: string; title: string; text: string; imageUrl: string };
+export type DetailBlockKind = 'TEXT' | 'COLLAGE' | 'COVERED' | 'EXCLUDED';
+export type CollageLayout = '3x2' | '4x1';
+export type DetailBlock = {
+  id: string;
+  kind: DetailBlockKind;
+  title: string;
+  text: string;
+  imageUrl: string;
+  layout: CollageLayout | '';
+  items: Array<{ label: string; imageUrl: string }>;
+  rows: Array<{ text: string }>;
+};
 
 export const DEFAULT_DETAIL_SECTIONS = [
   'REQUIREMENTS',
@@ -70,19 +81,44 @@ export function mergeRequirementImages(incoming: unknown, existing: unknown): Re
   });
 }
 
+function detailKind(value: unknown): DetailBlockKind {
+  const kind = text(value).toUpperCase();
+  if (kind === 'COLLAGE' || kind === 'COVERED' || kind === 'EXCLUDED') return kind;
+  return 'TEXT';
+}
+
 export function normalizeDetailBlocks(value: unknown): DetailBlock[] {
   if (!Array.isArray(value)) return [];
   const seen = new Set<string>();
   const blocks: DetailBlock[] = [];
   for (const item of value) {
     const id = text(item?.id);
+    const kind = detailKind(item?.kind);
     const title = text(item?.title);
     const body = text(item?.text || item?.description);
     const imageUrl = text(item?.imageUrl);
-    if (!id || seen.has(id) || (!title && !body && !imageUrl)) continue;
+    const layout = text(item?.layout) === '4x1' ? '4x1' : kind === 'COLLAGE' ? '3x2' : '';
+    const limit = layout === '4x1' ? 4 : 6;
+    const items = (Array.isArray(item?.items) ? item.items : [])
+      .map((cell: { label?: unknown; imageUrl?: unknown }) => ({
+        label: text(cell?.label),
+        imageUrl: text(cell?.imageUrl),
+      }))
+      .filter((cell: { label: string; imageUrl: string }) => cell.label || cell.imageUrl)
+      .slice(0, limit);
+    const rows = (Array.isArray(item?.rows) ? item.rows : [])
+      .map((row: { text?: unknown } | string) => ({ text: text(typeof row === 'string' ? row : row?.text) }))
+      .filter((row: { text: string }) => row.text)
+      .slice(0, 20);
+    const hasContent = kind === 'COLLAGE'
+      ? Boolean(title || body || items.length)
+      : kind === 'COVERED' || kind === 'EXCLUDED'
+        ? Boolean(title || rows.length)
+        : Boolean(title || body || imageUrl);
+    if (!id || seen.has(id) || !hasContent) continue;
     seen.add(id);
-    blocks.push({ id, title, text: body, imageUrl });
-    if (blocks.length >= 12) break;
+    blocks.push({ id, kind, title, text: body, imageUrl, layout, items, rows });
+    if (blocks.length >= 20) break;
   }
   return blocks;
 }
