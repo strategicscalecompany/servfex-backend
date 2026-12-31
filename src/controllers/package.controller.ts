@@ -12,6 +12,8 @@ import {
   includedLabels,
   mergeIncludedImages,
   mergeRequirementImages,
+  normalizeDetailBlocks,
+  normalizeDetailSectionOrder,
   normalizeIncludedItems,
   normalizeRequirements,
 } from '../utils/package-content';
@@ -96,6 +98,15 @@ const faqSchema = z.object({
   answer: z.string().min(1),
 });
 
+const detailBlockSchema = z.object({
+  id: z.string().min(1).max(80),
+  title: z.string().max(120).optional().default(''),
+  text: z.string().max(2000).optional().default(''),
+  imageUrl: z.string().optional().nullable(),
+}).refine((block) => Boolean(block.title?.trim() || block.text?.trim() || block.imageUrl), {
+  message: 'Each extra section needs text or an image',
+});
+
 export const createPackageSchema = z.object({
   body: z.object({
     // Identity
@@ -171,7 +182,8 @@ export const updatePackageSchema = z.object({
     pleaseNote: z.array(z.string()).optional(),
     faqsTitle: z.string().optional(),
     faqs: z.array(faqSchema).optional(),
-    detailSectionOrder: z.array(z.string()).max(12).optional(),
+    detailSectionOrder: z.array(z.string()).max(40).optional(),
+    detailBlocks: z.array(detailBlockSchema).max(12).optional(),
     reviews: z.array(z.any()).optional(),
     displayOrder: z.number().int().optional(),
     isPopular: z.boolean().optional(),
@@ -268,6 +280,20 @@ async function inheritHubEnablement(parentId: string, childId: string): Promise<
 /**
  * Upload process step images to Cloudinary in parallel
  */
+async function uploadDetailBlockImages(blocks: Array<{ id: string; title: string; text: string; imageUrl: string }>): Promise<typeof blocks> {
+  return Promise.all(
+    blocks.map(async (block) => {
+      if (!block.imageUrl) return block;
+      try {
+        const uploaded = await uploadToCloudinary(block.imageUrl, 'servfex/packages/blocks');
+        return { ...block, imageUrl: uploaded };
+      } catch {
+        return block;
+      }
+    })
+  );
+}
+
 async function uploadProcessStepImages(steps: Array<{ title: string; description: string; imageUrl?: string | null; stepNumber?: number }>): Promise<typeof steps> {
   return Promise.all(
     steps.map(async (step, idx) => {
@@ -470,7 +496,7 @@ export const updatePackage = async (req: Request, res: Response, next: NextFunct
       cardImage, detailBannerImages, detailBannerVideo, offersBanner,
       highlightsTitle, highlights, processTitle, processSteps,
       whatsIncludedTitle, whatsIncluded, includedItems, requirementsTitle, requirements,
-      pleaseNoteTitle, pleaseNote, faqsTitle, faqs, detailSectionOrder, reviews,
+      pleaseNoteTitle, pleaseNote, faqsTitle, faqs, detailSectionOrder, detailBlocks, reviews,
       displayOrder, isPopular, isActive, reason,
     } = req.body;
 
@@ -506,6 +532,10 @@ export const updatePackage = async (req: Request, res: Response, next: NextFunct
     const uploadedIncluded = includedIncoming !== undefined
       ? await uploadIncludedImages(mergeIncludedImages(includedIncoming, existing))
       : undefined;
+    const uploadedBlocks = detailBlocks !== undefined
+      ? await uploadDetailBlockImages(normalizeDetailBlocks(detailBlocks))
+      : undefined;
+    const blocksForOrder = uploadedBlocks ?? normalizeDetailBlocks(existing.detailBlocks);
 
     const updated = await prisma.$transaction(async (tx) => {
       const pkg = await tx.servicePackage.update({
@@ -547,7 +577,10 @@ export const updatePackage = async (req: Request, res: Response, next: NextFunct
           ...(pleaseNote !== undefined ? { pleaseNote } : {}),
           ...(faqsTitle !== undefined ? { faqsTitle } : {}),
           ...(faqs !== undefined ? { faqs } : {}),
-          ...(detailSectionOrder !== undefined ? { detailSectionOrder } : {}),
+          ...(uploadedBlocks !== undefined ? { detailBlocks: uploadedBlocks as any } : {}),
+          ...(detailSectionOrder !== undefined || uploadedBlocks !== undefined
+            ? { detailSectionOrder: normalizeDetailSectionOrder(detailSectionOrder ?? existing.detailSectionOrder, blocksForOrder) }
+            : {}),
           ...(reviews !== undefined ? { reviews: reviews as any } : {}),
           ...(displayOrder !== undefined ? { displayOrder } : {}),
           ...(isPopular !== undefined ? { isPopular } : {}),

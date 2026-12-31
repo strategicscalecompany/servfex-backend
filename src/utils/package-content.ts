@@ -1,5 +1,18 @@
 export type IncludedItem = { label: string; imageUrl: string };
 export type RequirementItem = { label: string; iconUrl: string };
+export type DetailBlock = { id: string; title: string; text: string; imageUrl: string };
+
+export const DEFAULT_DETAIL_SECTIONS = [
+  'REQUIREMENTS',
+  'ADDONS',
+  'MEDIA',
+  'HIGHLIGHTS',
+  'PROCESS',
+  'INCLUDED',
+  'EQUIPMENT',
+  'NOTE',
+  'FAQ',
+] as const;
 
 const text = (value: unknown) => String(value ?? '').trim();
 
@@ -57,12 +70,56 @@ export function mergeRequirementImages(incoming: unknown, existing: unknown): Re
   });
 }
 
+export function normalizeDetailBlocks(value: unknown): DetailBlock[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const blocks: DetailBlock[] = [];
+  for (const item of value) {
+    const id = text(item?.id);
+    const title = text(item?.title);
+    const body = text(item?.text || item?.description);
+    const imageUrl = text(item?.imageUrl);
+    if (!id || seen.has(id) || (!title && !body && !imageUrl)) continue;
+    seen.add(id);
+    blocks.push({ id, title, text: body, imageUrl });
+    if (blocks.length >= 12) break;
+  }
+  return blocks;
+}
+
+export function detailBlockKey(id: string): string {
+  return `BLOCK:${id}`;
+}
+
+export function normalizeDetailSectionOrder(order: unknown, blocks: DetailBlock[]): string[] {
+  const blockKeys = blocks.map((block) => detailBlockKey(block.id));
+  const allowed = new Set<string>([...DEFAULT_DETAIL_SECTIONS, ...blockKeys]);
+  const picked: string[] = [];
+  if (Array.isArray(order)) {
+    for (const key of order) {
+      const value = text(key);
+      if (!allowed.has(value) || picked.includes(value)) continue;
+      picked.push(value);
+    }
+  }
+  for (const key of DEFAULT_DETAIL_SECTIONS) {
+    if (!picked.includes(key)) picked.push(key);
+  }
+  for (const key of blockKeys) {
+    if (!picked.includes(key)) picked.push(key);
+  }
+  return picked;
+}
+
 export function withCatalogContent<T extends Record<string, any>>(pkg: T): T {
   const includedItems = resolveIncludedItems(pkg);
+  const detailBlocks = normalizeDetailBlocks(pkg.detailBlocks);
   return {
     ...pkg,
     includedItems,
     whatsIncluded: includedLabels(includedItems).length ? includedLabels(includedItems) : pkg.whatsIncluded,
     requirements: normalizeRequirements(pkg.requirements),
+    detailBlocks,
+    detailSectionOrder: normalizeDetailSectionOrder(pkg.detailSectionOrder, detailBlocks),
   };
 }

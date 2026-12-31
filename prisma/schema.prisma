@@ -721,6 +721,8 @@ model ServicePackage {
   faqs               Json     @default("[]")
   /// Customer page section order. Empty uses the default order.
   detailSectionOrder Json     @default("[]")
+  /// Extra customer sections: { id, title, text, imageUrl }. Order keys use BLOCK:<id>.
+  detailBlocks       Json     @default("[]")
   reviews            Json     @default("[]")
 
   // Meta
