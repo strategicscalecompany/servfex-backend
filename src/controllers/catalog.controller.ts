@@ -419,15 +419,26 @@ const nestSubPackages = (packages: any[], isReachable: (pkg: any) => boolean): a
   for (const pkg of packages) {
     if (pkg.parentPackageId) continue; // listed inside its parent
     if (childrenByParent.has(pkg.id)) {
-      const kids = (childrenByParent.get(pkg.id) ?? []).filter(isReachable);
+      const kids = (childrenByParent.get(pkg.id) ?? []).filter(isReachable).sort((a, b) => {
+        const order = (Number(a.displayOrder) || 0) - (Number(b.displayOrder) || 0);
+        if (order) return order;
+        const count = (Number(a.unitCount) || 1) - (Number(b.unitCount) || 1);
+        if (count) return count;
+        return String(a.name || a.title || '').localeCompare(String(b.name || b.title || ''));
+      });
       if (kids.length === 0) continue; // nothing in this group is available at the hub
-      const price = (k: any) => Number(k.discountedPrice ?? k.originalPrice ?? Number.POSITIVE_INFINITY);
-      const cheapest = kids.reduce((a, b) => (price(b) < price(a) ? b : a));
+      const unitPrice = (k: any) => {
+        const count = Math.max(1, Number(k.unitCount) || 1);
+        const unit = Number(k.unitSellPrice);
+        if (unit > 0) return unit;
+        return Number(k.discountedPrice ?? k.originalPrice ?? Number.POSITIVE_INFINITY) / count;
+      };
+      const cheapest = kids.reduce((a, b) => (unitPrice(b) < unitPrice(a) ? b : a));
       const addOns = packageAddOns(pkg);
       result.push({
         ...pkg,
-        discountedPrice: cheapest.discountedPrice ?? pkg.discountedPrice,
-        originalPrice: cheapest.originalPrice ?? pkg.originalPrice,
+        discountedPrice: String(unitPrice(cheapest)),
+        originalPrice: cheapest.unitOriginalPrice ?? cheapest.originalPrice ?? pkg.originalPrice,
         addOns,
         subPackages: kids.map((kid) => ({
           ...kid,
@@ -447,18 +458,25 @@ const nestSubPackages = (packages: any[], isReachable: (pkg: any) => boolean): a
 const priceCatalogPackage = (pkg: any, reachability: CatalogReachability) => {
   const priced = applyPricedOption(pkg, priceOption(pkg, reachability.discountByPackageId.get(pkg.id)));
   if (!Array.isArray(pkg.subPackages) || pkg.subPackages.length === 0) return priced;
-  const subPackages = pkg.subPackages.map((kid: any) =>
-    applyPricedOption(kid, priceOption(kid, reachability.discountByPackageId.get(kid.id)))
-  );
+  const subPackages = pkg.subPackages
+    .map((kid: any) => applyPricedOption(kid, priceOption(kid, reachability.discountByPackageId.get(kid.id))))
+    .sort((a: any, b: any) => {
+      const order = (Number(a.displayOrder) || 0) - (Number(b.displayOrder) || 0);
+      if (order) return order;
+      const count = (Number(a.unitCount) || 1) - (Number(b.unitCount) || 1);
+      if (count) return count;
+      return String(a.name || a.title || '').localeCompare(String(b.name || b.title || ''));
+    });
   const cheapest = subPackages.reduce((best: any, kid: any) =>
-    Number(kid.discountedPrice) < Number(best.discountedPrice) ? kid : best
+    Number(kid.unitSellPrice) < Number(best.unitSellPrice) ? kid : best
   );
   return {
     ...priced,
     subPackages,
-    discountedPrice: cheapest.discountedPrice,
-    originalPrice: cheapest.originalPrice,
-    price: cheapest.discountedPrice,
+    discountedPrice: cheapest.unitSellPrice,
+    originalPrice: cheapest.unitOriginalPrice,
+    price: cheapest.unitSellPrice,
+    startingUnitPrice: cheapest.unitSellPrice,
   };
 };
 
