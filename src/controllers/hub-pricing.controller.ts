@@ -10,11 +10,22 @@ import {
   unitCountOf,
 } from '../services/hub-pricing.service';
 
-export const setHubPricingSchema = z.object({
-  parentPackageId: z.string().uuid(),
+const optionDiscountSchema = z.object({
+  packageId: z.string().uuid(),
   discountType: z.enum(['PERCENT', 'AMOUNT']),
   discountValue: z.coerce.number().positive(),
 });
+
+export const setHubPricingSchema = z.union([
+  z.object({
+    parentPackageId: z.string().uuid(),
+    discountType: z.enum(['PERCENT', 'AMOUNT']),
+    discountValue: z.coerce.number().positive(),
+  }),
+  z.object({
+    options: z.array(optionDiscountSchema).min(1),
+  }),
+]);
 
 const assertBomWriter = (req: Request) => {
   if (req.user?.role !== 'OPERATIONS_MANAGER') {
@@ -65,14 +76,8 @@ export const vendorListHubPricing = async (req: Request, res: Response): Promise
         packageName: pkg.parentPackage?.name || pkg.parentPackage?.title || 'Package',
         unitLabel: String(pkg.pricePerUnitLabel || '').replace(/^per\s+/i, '').trim() || '1',
         originalUnitPrice: priced.originalUnit,
-        discountType: rule?.discountType || null,
-        discountValue: rule?.discountValue || null,
         options: [],
       };
-      if (!group.discountType && rule) {
-        group.discountType = rule.discountType;
-        group.discountValue = rule.discountValue;
-      }
       group.options.push({
         packageId: pkg.id,
         name: pkg.name || pkg.title || 'Option',
@@ -82,6 +87,8 @@ export const vendorListHubPricing = async (req: Request, res: Response): Promise
         sellUnit: priced.sellUnit,
         percentOff: priced.percentOff,
         savedAmount: priced.savedAmount,
+        discountType: rule?.discountType || null,
+        discountValue: rule?.discountValue || null,
       });
       groups.set(pkg.parentPackageId, group);
     }
@@ -109,56 +116,74 @@ export const vendorSetHubPricing = async (req: Request, res: Response): Promise<
     assertBomWriter(req);
     const vendorId = (req as any).hubVendorId as string;
     const body = req.body as z.infer<typeof setHubPricingSchema>;
-    const rule = normalizeDiscountRule(body.discountType, body.discountValue);
-    if (!rule) {
-      sendError(res, 'BAD_REQUEST', 'Enter a percent from 1 to 90, or an amount below the price for 1', 400);
+
+    const requested = 'options' in body
+      ? body.options
+      : (await prisma.servicePackage.findMany({
+          where: { parentPackageId: body.parentPackageId, isActive: true },
+          select: { id: true },
+        })).map((child) => ({
+          packageId: child.id,
+          discountType: body.discountType,
+          discountValue: body.discountValue,
+        }));
+
+    if (requested.length === 0) {
+      sendError(res, 'BAD_REQUEST', 'This package has no requirement options to price', 400);
       return;
     }
 
-    const children = await prisma.servicePackage.findMany({
-      where: { parentPackageId: body.parentPackageId, isActive: true },
+    const packages = await prisma.servicePackage.findMany({
+      where: { id: { in: requested.map((row) => row.packageId) }, isActive: true },
       select: {
         id: true,
+        parentPackageId: true,
         originalPrice: true,
         discountedPrice: true,
         price: true,
         unitCount: true,
       },
     });
-    if (children.length === 0) {
-      sendError(res, 'BAD_REQUEST', 'This package has no requirement options to price', 400);
-      return;
-    }
-
-    if (rule.discountType === 'AMOUNT') {
-      const tooHigh = children.some((child) => {
-        const unit = asDecimal(child.originalPrice || child.discountedPrice || 0).div(unitCountOf(child.unitCount));
-        return asDecimal(rule.discountValue).gte(unit);
-      });
-      if (tooHigh) {
-        sendError(res, 'BAD_REQUEST', 'Amount off must be less than the original price for 1', 400);
-        return;
-      }
-    }
-
+    const byId = new Map(packages.map((pkg) => [pkg.id, pkg]));
     const enabled = await prisma.hubPackageConfig.findMany({
-      where: { vendorId, packageId: { in: children.map((child) => child.id) } },
+      where: { vendorId, packageId: { in: requested.map((row) => row.packageId) } },
       select: { packageId: true },
     });
     const enabledIds = new Set(enabled.map((row) => row.packageId));
-    const targets = children.filter((child) => enabledIds.has(child.id));
-    if (targets.length === 0) {
-      sendError(res, 'BAD_REQUEST', 'Turn on at least one option for this hub before saving pricing', 400);
-      return;
+
+    const updates: Array<{ packageId: string; rule: NonNullable<ReturnType<typeof normalizeDiscountRule>>; pkg: (typeof packages)[number] }> = [];
+    for (const row of requested) {
+      const pkg = byId.get(row.packageId);
+      if (!pkg?.parentPackageId) {
+        sendError(res, 'BAD_REQUEST', 'Only requirement options can be priced here', 400);
+        return;
+      }
+      if (!enabledIds.has(pkg.id)) {
+        sendError(res, 'BAD_REQUEST', 'Turn on this option for the hub before saving its price', 400);
+        return;
+      }
+      const rule = normalizeDiscountRule(row.discountType, row.discountValue);
+      if (!rule) {
+        sendError(res, 'BAD_REQUEST', 'Enter a percent from 1 to 90, or an amount below the price for 1', 400);
+        return;
+      }
+      if (rule.discountType === 'AMOUNT') {
+        const unit = asDecimal(pkg.originalPrice || pkg.discountedPrice || 0).div(unitCountOf(pkg.unitCount));
+        if (asDecimal(rule.discountValue).gte(unit)) {
+          sendError(res, 'BAD_REQUEST', 'Amount off must be less than the original price for 1', 400);
+          return;
+        }
+      }
+      updates.push({ packageId: pkg.id, rule, pkg });
     }
 
     await prisma.$transaction(
-      targets.map((child) =>
+      updates.map((row) =>
         prisma.hubPackageConfig.update({
-          where: { vendorId_packageId: { vendorId, packageId: child.id } },
+          where: { vendorId_packageId: { vendorId, packageId: row.packageId } },
           data: {
-            discountType: rule.discountType,
-            discountValue: toMoney(rule.discountValue),
+            discountType: row.rule.discountType,
+            discountValue: toMoney(row.rule.discountValue),
             updatedBy: req.user!.userId,
           },
         })
@@ -167,12 +192,11 @@ export const vendorSetHubPricing = async (req: Request, res: Response): Promise<
 
     invalidateCatalogCache();
     sendSuccess(res, {
-      parentPackageId: body.parentPackageId,
-      discountType: rule.discountType,
-      discountValue: rule.discountValue,
-      options: targets.map((child) => ({
-        packageId: child.id,
-        ...priceOption(child, rule),
+      options: updates.map((row) => ({
+        packageId: row.packageId,
+        discountType: row.rule.discountType,
+        discountValue: row.rule.discountValue,
+        ...priceOption(row.pkg, row.rule),
       })),
     });
   } catch (err: any) {
