@@ -692,6 +692,8 @@ model ServicePackage {
   discountedPrice    String?
   savingsLabel       String?
   pricePerUnitLabel  String?
+  /// How many units this option covers, e.g. 2 for "2 bathrooms". Original and sell totals are count × price for 1.
+  unitCount          Int      @default(1)
   duration           String   @default("60 mins")
 
   // Listing card media (top image)
@@ -1547,6 +1549,10 @@ model HubPackageConfig {
   package                ServicePackage @relation(fields: [packageId], references: [id], onDelete: Cascade)
   requiredProfessionals  Int            @default(1)
   isActive               Boolean        @default(true)
+  /// BOM hub discount for this option. PERCENT or AMOUNT. Null keeps the catalog sell price.
+  discountType           String?
+  /// PERCENT: 0-90. AMOUNT: rupees off the price for 1 unit.
+  discountValue          String?
   updatedBy              String?
   createdAt              DateTime       @default(now())
   updatedAt              DateTime       @updatedAt

@@ -5561,9 +5561,11 @@ export const createHubBooking = async (req: Request, res: Response): Promise<voi
         },
         select: {
           id: true,
+          parentPackageId: true,
           discountedPrice: true,
           originalPrice: true,
           price: true,
+          unitCount: true,
         },
       });
       if (!pkg) {
@@ -5576,7 +5578,17 @@ export const createHubBooking = async (req: Request, res: Response): Promise<voi
         return;
       }
       bookedPackageId = pkg.id;
-      bookedPrice = toMoney(pkg.discountedPrice || pkg.price || pkg.originalPrice || hubSellPrice);
+      const catalogPrice = toMoney(pkg.discountedPrice || pkg.price || pkg.originalPrice || hubSellPrice);
+      if (pkg.parentPackageId) {
+        const { resolveHubOptionSellPrice } = await import('../services/hub-pricing.service');
+        bookedPrice = toMoney(await resolveHubOptionSellPrice({
+          vendorId: targetVendorId,
+          pkg,
+          fallback: asDecimal(catalogPrice),
+        }));
+      } else {
+        bookedPrice = catalogPrice;
+      }
     }
 
     // Optional employeeId: must be a hub WP catalog-tagged for this package/category.
@@ -6981,9 +6993,11 @@ export const editHubOrderPackages = async (req: Request, res: Response): Promise
         select: {
           id: true,
           name: true,
+          parentPackageId: true,
           discountedPrice: true,
           originalPrice: true,
           price: true,
+          unitCount: true,
           duration: true,
           durationMinutes: true,
           serviceId: true,
@@ -7002,7 +7016,14 @@ export const editHubOrderPackages = async (req: Request, res: Response): Promise
         sendError(res, 'SERVICE_NOT_ASSIGNED', 'That package is not enabled for this hub', 400);
         return;
       }
-      const price = toMoney(pkg.discountedPrice || pkg.price || pkg.originalPrice || 0);
+      const catalogPrice = toMoney(pkg.discountedPrice || pkg.price || pkg.originalPrice || 0);
+      const price = pkg.parentPackageId
+        ? toMoney(await (await import('../services/hub-pricing.service')).resolveHubOptionSellPrice({
+            vendorId,
+            pkg,
+            fallback: asDecimal(catalogPrice),
+          }))
+        : catalogPrice;
       const durationMinutes = resolveBookingDurationMinutes({
         packageDurationMinutes: pkg.durationMinutes,
         packageDurationText: pkg.duration,
@@ -7110,9 +7131,11 @@ export const editHubOrderPackages = async (req: Request, res: Response): Promise
           select: {
             id: true,
             name: true,
+            parentPackageId: true,
             discountedPrice: true,
             originalPrice: true,
             price: true,
+            unitCount: true,
             duration: true,
             durationMinutes: true,
             serviceId: true,
@@ -7172,7 +7195,14 @@ export const editHubOrderPackages = async (req: Request, res: Response): Promise
           throw capErr;
         }
 
-        const price = toMoney(pkg.discountedPrice || pkg.price || pkg.originalPrice || 0);
+        const catalogPrice = toMoney(pkg.discountedPrice || pkg.price || pkg.originalPrice || 0);
+        const price = pkg.parentPackageId
+          ? toMoney(await (await import('../services/hub-pricing.service')).resolveHubOptionSellPrice({
+              vendorId,
+              pkg,
+              fallback: asDecimal(catalogPrice),
+            }))
+          : catalogPrice;
         const bookingNumber = `SFX-${Date.now().toString().slice(-6)}-${Math.floor(100 + Math.random() * 900)}`;
 
         // Visit-chain siblings must be assigned — never create unassigned PENDING.

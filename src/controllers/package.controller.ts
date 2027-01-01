@@ -148,6 +148,7 @@ export const createPackageSchema = z.object({
     discountedPrice: z.number().min(0),
     savingsLabel: z.string().optional(),
     pricePerUnitLabel: z.string().optional(),
+    unitCount: z.coerce.number().int().min(1).max(20).optional(),
     duration: z.string().optional().default('60 mins'),
     timeGapMinutes: z.coerce.number().int().min(0).max(480).optional().default(15),
 
@@ -191,6 +192,7 @@ export const updatePackageSchema = z.object({
     discountedPrice: z.number().min(0).optional(),
     savingsLabel: z.string().optional().nullable(),
     pricePerUnitLabel: z.string().optional().nullable(),
+    unitCount: z.coerce.number().int().min(1).max(20).optional(),
     duration: z.string().optional(),
     timeGapMinutes: z.coerce.number().int().min(0).max(480).optional(),
     cardImage: z.string().optional().nullable(),
@@ -479,6 +481,7 @@ export const createPackage = async (req: Request, res: Response, next: NextFunct
           discountedPrice: toMoney(discountedPrice),
           savingsLabel: savingsLabel || null,
           pricePerUnitLabel: pricePerUnitLabel || null,
+          unitCount: Math.min(20, Math.max(1, Math.trunc(Number(req.body.unitCount) || 1))),
           duration: duration || '60 mins',
           cardImage: uploadedCardImage || null,
           detailBannerImages: uploadedBanners,
@@ -607,6 +610,9 @@ export const updatePackage = async (req: Request, res: Response, next: NextFunct
           } : {}),
           ...(savingsLabel !== undefined ? { savingsLabel } : {}),
           ...(pricePerUnitLabel !== undefined ? { pricePerUnitLabel } : {}),
+          ...(req.body.unitCount !== undefined
+            ? { unitCount: Math.min(20, Math.max(1, Math.trunc(Number(req.body.unitCount) || 1))) }
+            : {}),
           ...(duration !== undefined
             ? {
                 duration,

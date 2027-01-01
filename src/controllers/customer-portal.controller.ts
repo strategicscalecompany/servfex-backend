@@ -945,9 +945,16 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
       );
     }
 
-    // Authoritative hub sell price: matched partner VendorService.customPrice wins over catalog.
+    // Requirement options use the BOM hub discount. A service custom price must not replace every option with one amount.
     const hubAssignment = matchedVendor?.vendorServices.find((vs) => vs.serviceId === serviceId);
-    if (hubAssignment?.customPrice != null && String(hubAssignment.customPrice).trim() !== '') {
+    if (selectedPackage?.parentPackageId) {
+      const { resolveHubOptionSellPrice } = await import('../services/hub-pricing.service');
+      basePrice = await resolveHubOptionSellPrice({
+        vendorId: matchedVendor?.id,
+        pkg: selectedPackage,
+        fallback: basePrice,
+      });
+    } else if (hubAssignment?.customPrice != null && String(hubAssignment.customPrice).trim() !== '') {
       basePrice = asDecimal(hubAssignment.customPrice);
     }
 

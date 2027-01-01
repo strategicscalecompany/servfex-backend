@@ -6,6 +6,11 @@ import { sendSuccess, sendError } from '../utils/response';
 import { haversineKm, isValidCoordinate } from '../services/dispatch.rules';
 import { toMoney } from '../utils/money';
 import { withCatalogContent } from '../utils/package-content';
+import {
+  applyPricedOption,
+  normalizeDiscountRule,
+  priceOption,
+} from '../services/hub-pricing.service';
 
 interface CacheEntry<T> {
   data: T;
@@ -101,6 +106,8 @@ type CatalogReachability = {
   distanceKm?: number | null;
   /** Nearest-hub VendorService.customPrice by serviceId (null = use catalog base). */
   priceByServiceId: Map<string, string | null>;
+  /** BOM discount for a bookable option on the matched hub. */
+  discountByPackageId: Map<string, { discountType: 'PERCENT' | 'AMOUNT'; discountValue: string }>;
 };
 
 const OUT_OF_AREA_MESSAGE =
@@ -128,6 +135,7 @@ const resolveReachableServiceIds = async (
     packageIds: new Set(),
     inServiceArea: false,
     priceByServiceId: new Map(),
+    discountByPackageId: new Map(),
   });
 
   const hasCustomerPoint = isValidCoordinate(latitude, longitude);
@@ -165,7 +173,7 @@ const resolveReachableServiceIds = async (
   covering.sort((a, b) => a.distanceKm - b.distanceKm);
   const nearest = covering[0];
 
-  const [assignments, enabledPackages] = await Promise.all([
+  const [assignments, enabledPackages, discountRows] = await Promise.all([
     prisma.vendorService.findMany({
       where: {
         vendorId: nearest.id,
@@ -188,6 +196,10 @@ const resolveReachableServiceIds = async (
           },
         },
       },
+    }),
+    prisma.hubPackageConfig.findMany({
+      where: { vendorId: nearest.id },
+      select: { packageId: true, discountType: true, discountValue: true },
     }),
   ]);
 
@@ -215,9 +227,16 @@ const resolveReachableServiceIds = async (
     }
   }
 
+  const discountByPackageId = new Map<string, { discountType: 'PERCENT' | 'AMOUNT'; discountValue: string }>();
+  for (const row of discountRows) {
+    const rule = normalizeDiscountRule(row.discountType, row.discountValue);
+    if (rule) discountByPackageId.set(row.packageId, rule);
+  }
+
   return {
     serviceIds,
     packageIds,
+    discountByPackageId,
     inServiceArea: true,
     matchedHubId: nearest.id,
     matchedHubName: nearest.name,
@@ -350,6 +369,8 @@ const applyHubSellPrice = (service: any, sellPrice: string | null | undefined) =
   if (!sellPrice) return base;
   const packages = Array.isArray(base.packages)
     ? base.packages.map((pkg: any) => {
+        // Requirement options keep their own price. A hub service price must not flatten every count to one amount.
+        if (pkg.parentPackageId) return pkg;
         const catalogSell = pkg.discountedPrice ?? pkg.originalPrice ?? base.startingPrice;
         return {
           ...pkg,
@@ -423,6 +444,24 @@ const nestSubPackages = (packages: any[], isReachable: (pkg: any) => boolean): a
   return result;
 };
 
+const priceCatalogPackage = (pkg: any, reachability: CatalogReachability) => {
+  const priced = applyPricedOption(pkg, priceOption(pkg, reachability.discountByPackageId.get(pkg.id)));
+  if (!Array.isArray(pkg.subPackages) || pkg.subPackages.length === 0) return priced;
+  const subPackages = pkg.subPackages.map((kid: any) =>
+    applyPricedOption(kid, priceOption(kid, reachability.discountByPackageId.get(kid.id)))
+  );
+  const cheapest = subPackages.reduce((best: any, kid: any) =>
+    Number(kid.discountedPrice) < Number(best.discountedPrice) ? kid : best
+  );
+  return {
+    ...priced,
+    subPackages,
+    discountedPrice: cheapest.discountedPrice,
+    originalPrice: cheapest.originalPrice,
+    price: cheapest.discountedPrice,
+  };
+};
+
 const withHubPricing = (service: any, reachability: CatalogReachability) => {
   const priced = applyHubSellPrice(service, reachability.priceByServiceId.get(service.id));
   if (!Array.isArray(priced.packages) || reachability.packageIds.size === 0) {
@@ -430,7 +469,9 @@ const withHubPricing = (service: any, reachability: CatalogReachability) => {
   }
   return {
     ...priced,
-    packages: nestSubPackages(priced.packages, (pkg: any) => reachability.packageIds.has(pkg.id)),
+    packages: nestSubPackages(priced.packages, (pkg: any) => reachability.packageIds.has(pkg.id)).map((pkg: any) =>
+      priceCatalogPackage(pkg, reachability)
+    ),
   };
 };
 

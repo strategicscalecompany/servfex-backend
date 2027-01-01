@@ -184,6 +184,11 @@ import {
   upsertHubSlotScheduleSchema,
 } from '../controllers/tag.controller';
 import {
+  setHubPricingSchema,
+  vendorListHubPricing,
+  vendorSetHubPricing,
+} from '../controllers/hub-pricing.controller';
+import {
   listBookingSubstituteOptions,
   markBookingCrewAbsent,
   crewAbsentSchema,
@@ -404,6 +409,14 @@ router.put(
   vendorSetCatalogAssignments
 );
 router.get('/hub-packages', requireHubContext, vendorListHubPackages);
+router.get('/hub-pricing', requireHubContext, vendorListHubPricing);
+router.put(
+  '/hub-pricing',
+  requireRole('OPERATIONS_MANAGER'),
+  requireHubContext,
+  validate(setHubPricingSchema),
+  vendorSetHubPricing
+);
 router.put(
   '/hub-packages/crew',
   requireRole('OPERATIONS_MANAGER'),

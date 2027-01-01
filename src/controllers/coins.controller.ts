@@ -115,7 +115,16 @@ export async function priceQuoteItems(userId: string, addressId: string | null |
       const resolution = resolveWarehouse(candidates, point, address.city, null);
       const matched = resolution ? vendors.find((vendor) => vendor.id === resolution.vendorId) : null;
       const custom = matched?.vendorServices.find((vs) => vs.serviceId === service.id)?.customPrice;
-      if (custom != null && String(custom).trim() !== '') base = asDecimal(custom);
+      if (selected?.parentPackageId) {
+        const { resolveHubOptionSellPrice } = await import('../services/hub-pricing.service');
+        base = await resolveHubOptionSellPrice({
+          vendorId: matched?.id,
+          pkg: selected,
+          fallback: base,
+        });
+      } else if (custom != null && String(custom).trim() !== '') {
+        base = asDecimal(custom);
+      }
     }
     const qty = Math.min(9, Math.max(1, item.quantity || 1));
     const pricedAddOns = await priceSelectedAddOns(selected?.id, item.addOnIds);
