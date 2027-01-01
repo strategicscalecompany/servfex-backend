@@ -662,7 +662,14 @@ export const updatePackage = async (req: Request, res: Response, next: NextFunct
         tx,
       });
 
-      await syncServiceStartingPriceFromPackages(tx, existing.serviceId);
+      const priceChanged =
+        originalPrice !== undefined ||
+        discountedPrice !== undefined ||
+        req.body.unitCount !== undefined ||
+        isActive !== undefined;
+      if (priceChanged) {
+        await syncServiceStartingPriceFromPackages(tx, existing.serviceId);
+      }
       return pkg;
     });
 
