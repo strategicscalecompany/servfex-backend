@@ -16,7 +16,7 @@ import {
   getCustomerBookings,
   getCustomerBookingById,
   cancelBooking,
-  rescheduleBooking,
+  rescheduleCustomerBooking,
   submitCustomerReview,
   getBookingQrToken,
   getBookingStartOtp,
@@ -33,7 +33,7 @@ import {
   createBookingSchema,
   createCartBookingsSchema,
   cancelBookingSchema,
-  rescheduleBookingSchema,
+  customerRescheduleBookingSchema,
   submitReviewSchema,
   reportIssueSchema,
   createSupportTicketSchema,
@@ -108,7 +108,7 @@ router.get('/bookings/:id/package-change', getBookingPackageChange);
 router.post('/bookings/:id/package-change/respond', validate(respondPackageChangeSchema), respondBookingPackageChange);
 router.post('/bookings/:id/report-issue', validate(reportIssueSchema), reportBookingIssue);
 router.post('/bookings/:id/cancel', validate(cancelBookingSchema), cancelBooking);
-router.post('/bookings/:id/reschedule', validate(rescheduleBookingSchema), rescheduleBooking);
+router.post('/bookings/:id/reschedule', validate(customerRescheduleBookingSchema), rescheduleCustomerBooking);
 
 // Support (call BOM / create ticket linked to hub Tickets inbox)
 router.get('/support', getCustomerSupport);

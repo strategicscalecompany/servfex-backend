@@ -36,6 +36,7 @@ export const availabilityQuerySchema = z.object({
   addressId: z.string().uuid(),
   date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
   fromDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  excludeBookingId: z.string().uuid().optional(),
 });
 
 export const holdSlotSchema = z.object({
@@ -204,7 +205,17 @@ export const getAvailableSlots = async (req: Request, res: Response): Promise<vo
       sendError(res, 'BAD_REQUEST', 'serviceId, addressId and date are required', 400);
       return;
     }
-    const { serviceId, packageId, addressId, date } = parsed.data;
+    const { serviceId, packageId, addressId, date, excludeBookingId } = parsed.data;
+    if (excludeBookingId) {
+      const owned = await prisma.booking.findFirst({
+        where: { id: excludeBookingId, customer: { userId } },
+        select: { id: true },
+      });
+      if (!owned) {
+        sendError(res, 'NOT_FOUND', 'Booking not found', 404);
+        return;
+      }
+    }
     const resolved = await resolveHubForAddress(serviceId, addressId, userId);
     const tHub = Date.now();
     if (!resolved?.vendorId) {
@@ -245,6 +256,7 @@ export const getAvailableSlots = async (req: Request, res: Response): Promise<vo
         dateYmd: date,
         eligibleIds: eligiblePros,
         requiredProfessionals,
+        excludeBookingId,
       }),
       listBookedSlotWindows({
         vendorId: resolved.vendorId,
@@ -253,6 +265,7 @@ export const getAvailableSlots = async (req: Request, res: Response): Promise<vo
         packageId: pkg?.id,
         dateYmd: date,
         eligibleIds: eligiblePros,
+        excludeBookingId,
       }),
       resolveSchedule({
         vendorId: resolved.vendorId,

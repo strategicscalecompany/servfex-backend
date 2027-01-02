@@ -217,7 +217,7 @@ export const endCallSchema = z.object({
 export const generateCallToken = async (req: Request, res: Response): Promise<void> => {
   try {
     const userId = req.user!.userId;
-    const bookingId = (req.body.bookingId || req.params.bookingId || req.query.bookingId) as string;
+    const bookingId = (req.body.bookingId || req.params.bookingId || req.params.id || req.query.bookingId) as string;
 
     if (!bookingId) {
       sendError(res, 'BAD_REQUEST', 'bookingId is required to generate a call token', 400);

@@ -37,7 +37,8 @@ import {
   claimFreeCrewOrThrow,
   writeCrewAssignmentInTx,
 } from '../services/crew.assign';
-import { resolveRequiredProfessionals } from '../services/tag.eligibility';
+import { findEligibleEmployeeIds, resolveRequiredProfessionals } from '../services/tag.eligibility';
+import { generateAvailableSlots, resolveBookingDurationMinutes } from '../services/slot.engine';
 import { assertTimedSlotCapacity, SLOT_TAKEN_MESSAGE } from '../services/slot.engine';
 import { formatTimeSlotLabel } from '../config/scheduling';
 import { DispatchError } from '../services/dispatch.errors';
@@ -201,6 +202,13 @@ export const rescheduleBookingSchema = z.object({
   scheduledDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Scheduled date must be YYYY-MM-DD'),
   scheduledTimeSlot: z.string().min(3, 'Scheduled time slot is required'),
 });
+
+export const customerRescheduleBookingSchema = rescheduleBookingSchema.extend({
+  scheduledStartAt: z.string().min(10, 'Scheduled start is required'),
+  scheduledEndAt: z.string().min(10, 'Scheduled end is required'),
+});
+
+const CUSTOMER_RESCHEDULE_STATUSES: BookingStatus[] = ['PENDING', 'ACCEPTED', 'ASSIGNED', 'ON_HOLD'];
 
 export const submitReviewSchema = z.object({
   rating: z.number().int().min(1).max(5),
@@ -1964,6 +1972,152 @@ export const cancelBooking = async (req: Request, res: Response): Promise<void> 
       [booking.vendor?.userId, booking.employee?.userId, userId]
     );
 
+    sendSuccess(res, { booking: updated }, 200);
+  } catch (err: any) {
+    sendError(res, 'INTERNAL_SERVER_ERROR', err.message, 500);
+  }
+};
+
+export const rescheduleCustomerBooking = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const userId = req.user!.userId;
+    const id = req.params.id as string;
+    const { scheduledDate, scheduledTimeSlot, scheduledStartAt, scheduledEndAt } = req.body as z.infer<
+      typeof customerRescheduleBookingSchema
+    >;
+
+    const customerProfile = await prisma.customerProfile.findUnique({
+      where: { userId },
+    });
+    if (!customerProfile) {
+      sendError(res, 'NOT_FOUND', 'Customer profile not found', 404);
+      return;
+    }
+
+    const booking = await prisma.booking.findFirst({
+      where: { id, customerId: customerProfile.id },
+      include: {
+        service: { select: { categoryId: true, subCategoryId: true, durationText: true } },
+        package: { select: { id: true, durationMinutes: true, duration: true } },
+      },
+    });
+    if (!booking) {
+      sendError(res, 'NOT_FOUND', 'Booking not found', 404);
+      return;
+    }
+    if (!CUSTOMER_RESCHEDULE_STATUSES.includes(booking.status)) {
+      sendError(res, 'CANNOT_RESCHEDULE', 'This booking can no longer be rescheduled', 400);
+      return;
+    }
+    if (!booking.vendorId) {
+      sendError(res, 'BAD_REQUEST', 'This booking is not linked to a hub yet', 400);
+      return;
+    }
+
+    const chainWhere = booking.visitChainPrimaryId || booking.cartGroupId
+      ? {
+          customerId: customerProfile.id,
+          id: { not: booking.id },
+          status: { notIn: ['CANCELLED', 'DECLINED', 'COMPLETED'] as BookingStatus[] },
+          OR: [
+            ...(booking.visitChainPrimaryId
+              ? [{ visitChainPrimaryId: booking.visitChainPrimaryId }, { id: booking.visitChainPrimaryId }]
+              : []),
+            ...(booking.cartGroupId ? [{ cartGroupId: booking.cartGroupId }] : []),
+          ],
+        }
+      : null;
+    if (chainWhere) {
+      const siblings = await prisma.booking.count({ where: chainWhere });
+      if (siblings > 0) {
+        sendError(res, 'CANNOT_RESCHEDULE', 'This visit has more than one service. Ask the hub to reschedule it.', 400);
+        return;
+      }
+    }
+
+    const startAt = new Date(scheduledStartAt);
+    const endAt = new Date(scheduledEndAt);
+    if (Number.isNaN(startAt.getTime()) || Number.isNaN(endAt.getTime()) || !(endAt > startAt)) {
+      sendError(res, 'BAD_REQUEST', 'Choose a valid start time', 400);
+      return;
+    }
+
+    const eligiblePros = await findEligibleEmployeeIds({
+      vendorId: booking.vendorId,
+      categoryId: booking.service.categoryId,
+      subCategoryId: booking.service.subCategoryId,
+      packageId: booking.packageId,
+      requireCheckedIn: false,
+    });
+    const requiredProfessionals = await resolveRequiredProfessionals({
+      vendorId: booking.vendorId,
+      packageId: booking.packageId,
+      assignedCount: eligiblePros.length,
+    });
+    const duration = resolveBookingDurationMinutes({
+      packageDurationMinutes: booking.package?.durationMinutes,
+      packageDurationText: booking.package?.duration,
+      serviceDurationText: booking.service.durationText,
+    }) * Math.max(1, booking.quantity || 1);
+    const slots = await generateAvailableSlots({
+      vendorId: booking.vendorId,
+      categoryId: booking.service.categoryId,
+      subCategoryId: booking.service.subCategoryId,
+      packageId: booking.packageId,
+      durationMinutes: duration,
+      dateYmd: scheduledDate,
+      eligibleIds: eligiblePros,
+      requiredProfessionals,
+      excludeBookingId: booking.id,
+    });
+    const match = slots.find((slot) => slot.startAt.getTime() === startAt.getTime());
+    if (!match) {
+      sendError(res, 'SLOT_UNAVAILABLE', 'That time is no longer available. Pick another slot.', 409);
+      return;
+    }
+
+    if (booking.employeeId) {
+      const clash = await prisma.booking.findFirst({
+        where: {
+          id: { not: booking.id },
+          status: { in: ['ASSIGNED', 'ACCEPTED', 'ON_THE_WAY', 'ARRIVED', 'IN_PROGRESS'] },
+          OR: [{ employeeId: booking.employeeId }, { helperEmployeeId: booking.employeeId }],
+          scheduledStartAt: { lt: match.endAt },
+          scheduledEndAt: { gt: match.startAt },
+        },
+        select: { id: true },
+      });
+      if (clash) {
+        sendError(res, 'SLOT_UNAVAILABLE', 'Your professional is busy at that time. Pick another slot.', 409);
+        return;
+      }
+    }
+
+    const nextStatus: BookingStatus = booking.status === 'ON_HOLD' ? 'PENDING' : booking.status;
+    const updated = await prisma.booking.update({
+      where: { id: booking.id },
+      data: {
+        scheduledDate: match.scheduledDate,
+        scheduledTimeSlot: match.label || scheduledTimeSlot,
+        scheduledStartAt: match.startAt,
+        scheduledEndAt: match.endAt,
+        slotType: match.slotType,
+        status: nextStatus,
+        missedStartNotifiedAt: null,
+        scheduleExpiredNotifiedAt: null,
+        statusHistory: {
+          create: {
+            oldStatus: booking.status,
+            newStatus: nextStatus,
+            changedBy: userId,
+            changedByRole: 'CUSTOMER',
+            reason: `Rescheduled to ${match.scheduledDate} (${match.label || scheduledTimeSlot})`,
+          },
+        },
+      },
+    });
+
+    void emitBookingRefresh(id);
     sendSuccess(res, { booking: updated }, 200);
   } catch (err: any) {
     sendError(res, 'INTERNAL_SERVER_ERROR', err.message, 500);
